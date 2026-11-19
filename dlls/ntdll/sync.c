@@ -1477,6 +1477,34 @@ static void ios_woa_split_note( LONG n, struct futex_queue *queue, struct futex_
     else
         ERR( "[woa-split] #%ld tid=%04lx addr=%p ours=%s listed=%d others=%d rev=bnet-woa-split\n",
              n, GetCurrentThreadId(), addr, queued ? "queued" : "dequeued", ours_listed, others );
+
+    /* bnet-woa-late (bnettest23): a waker removed our entry, so its alert should be on the way.  Wait up
+     * to 50 ms more for it: "late" = the waker was only slow between dequeue and NtAlertThreadByThreadId;
+     * "LOST" = the alert never reached this thread's unix wait.  Also print the tid the waker used
+     * (GetCurrentThreadId, the id stored in our entry) next to the 64-bit TEB's id, which is the slot the
+     * unix wait sleeps on.  Consuming the late alert here also saves the next wait a spurious wake. */
+    if (!queued && ios_woa_split_on())
+    {
+        LARGE_INTEGER t0, t1, late;
+        NTSTATUS st;
+        ULONG tid64 = 0;
+#ifndef _WIN64
+        {
+            ULONG teb64 = NtCurrentTeb()->GdiBatchCount;   /* WoW64: guest address of the 64-bit TEB */
+            if (teb64) tid64 = *(const volatile ULONG *)ULongToPtr( teb64 + 0x48 );   /* TEB64.ClientId.UniqueThread */
+        }
+#else
+        tid64 = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
+#endif
+        late.QuadPart = -50 * 10000;
+        NtQuerySystemTime( &t0 );
+        st = NtWaitForAlertByThreadId( addr, &late );
+        NtQuerySystemTime( &t1 );
+        ERR( "[woa-late] #%ld tid=%04lx teb64-tid=%04lx%s addr=%p -> %s after %ld us rev=bnet-woa-late\n",
+             n, GetCurrentThreadId(), tid64, tid64 && tid64 != GetCurrentThreadId() ? " **ID MISMATCH**" : "",
+             addr, st == STATUS_ALERTED ? "late alert ARRIVED" : "no alert within 50 ms (LOST or very late)",
+             (long)((t1.QuadPart - t0.QuadPart) / 10) );
+    }
 }
 
 /***********************************************************************
