@@ -4182,6 +4182,77 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD 
     return NULL;
 }
 
+/* madeira-bcd [ki-legacy-frame] (env MADEIRA_KI_LEGACY_FRAME = 0 turns it off).
+ *
+ * Wine 11.x grew the KiUserExceptionDispatcher frame from ARM64EC_NT_CONTEXT
+ * (0x4d0) to struct xcontext (0x670: + CONTEXT_EX + XSTATE), so for x64 code
+ * the ARM64 context now sits at rsp+0x670 and the EXCEPTION_RECORD at
+ * rsp+0xa20 instead of rsp+0x4d0 / rsp+0x880. Overwatch 2's loader hooks the
+ * x64 dispatcher (it sets Wow64PrepareForException and handles its own int3
+ * checks there). On bnettest23 (old frame) the hook handled the first int3 and
+ * resumed ("[pool-rip-fix] #8 ... invoke_arm64ec_syscall", then "[set-ctx]");
+ * on 0.2.47 (new frame) it declines the same int3 at Overwatch_loader+0x871be0,
+ * the loader's SEH handler writes a dump and the process ends 0x80000003.
+ * So when the x64 hook path is taken, hand x64 code the old frame: move the
+ * CONTEXT up by 0x1a0 so it ends right where the ARM64 context starts, and drop
+ * CONTEXT_XSTATE from it (its CONTEXT_EX is overwritten). Only the hooked path
+ * changes; the native dispatcher keeps the 11.x frame. Returns the shift.
+ * The 11.x frame also sets CONTEXT_XSTATE and fills CONTEXT_EX, which is the
+ * other suspected cause: MADEIRA_KI_LEGACY_FRAME = 2 keeps the new frame and only
+ * drops CONTEXT_XSTATE. */
+static LONG ki_legacy_frame_mode;   /* 0 not read yet, 1 off, 2 on (shift + no XSTATE), 3 XSTATE flag only */
+
+static ULONG_PTR __attribute__((used)) ki_legacy_frame_enter( struct xcontext *ctx )
+{
+    CONTEXT *moved;
+
+    if (!ki_legacy_frame_mode)
+    {
+        UNICODE_STRING name, value;
+        WCHAR buffer[2];
+
+        RtlInitUnicodeString( &name, L"MADEIRA_KI_LEGACY_FRAME" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        ki_legacy_frame_mode = 2;
+        if (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) && value.Length == sizeof(WCHAR))
+        {
+            if (buffer[0] == '0') ki_legacy_frame_mode = 1;
+            else if (buffer[0] == '2') ki_legacy_frame_mode = 3;
+        }
+    }
+    if (ki_legacy_frame_mode == 1) return 0;
+    if (ki_legacy_frame_mode == 3)
+    {
+        /* = 2: keep the 11.x frame, only drop CONTEXT_XSTATE (tells the two
+         * suspected causes apart). */
+        ctx->c.AMD64_Context.ContextFlags &= ~(CONTEXT_AMD64_XSTATE & ~CONTEXT_AMD64);
+        return 0;
+    }
+
+    moved = (CONTEXT *)((char *)ctx + sizeof(struct xcontext) - sizeof(ARM64EC_NT_CONTEXT));
+    memmove( moved, &ctx->c, sizeof(ARM64EC_NT_CONTEXT) );
+    moved->ContextFlags &= ~(CONTEXT_AMD64_XSTATE & ~CONTEXT_AMD64);
+    {
+        static LONG kl_n;
+        if (kl_n < 8 && InterlockedIncrement( &kl_n ) <= 8)
+            ERR( "[ki-legacy-frame] #%ld x64 hook gets the 0x4d0 frame: ctx %p -> %p rec at %p rev=ki-legacy-frame\n",
+                 kl_n, ctx, moved, (char *)moved + sizeof(ARM64EC_NT_CONTEXT) + 0x3b0 );
+    }
+    return sizeof(struct xcontext) - sizeof(ARM64EC_NT_CONTEXT);
+}
+
+/* The x64 hook returned instead of resuming (not expected; Windows gives it no
+ * return address). Put the CONTEXT back so the native dispatcher below sees a
+ * normal frame; XSTATE stays dropped. */
+static void __attribute__((used)) ki_legacy_frame_leave( struct xcontext *ctx )
+{
+    CONTEXT *moved = (CONTEXT *)((char *)ctx + sizeof(struct xcontext) - sizeof(ARM64EC_NT_CONTEXT));
+
+    memmove( &ctx->c, moved, sizeof(ARM64EC_NT_CONTEXT) );
+}
+
 /*******************************************************************
  *		KiUserExceptionDispatcher (NTDLL.@)
  */
@@ -4208,8 +4279,24 @@ void __attribute__((naked)) KiUserExceptionDispatcher( EXCEPTION_RECORD *rec, CO
           * optimization; label 1 (dispatch_exception) is the full, correct
           * ARM64EC SEH dispatcher. So if the slot is NULL, fall through to it. */
          "cbz x16, 1f\n\t"
-         "mov x9, x0\n\t"
-         "blr x16\n"
+         /* madeira-bcd [ki-legacy-frame]: x19/x20 hold the target and the
+          * dispatch helper across the C call, x21 the shift (x19-x22 are
+          * r12-r15 for x64 code, preserved if it ever returns). This function
+          * never returns, so the callee-saved registers are free here. */
+         "mov x19, x0\n\t"
+         "mov x20, x16\n\t"
+         "mov x0, sp\n\t"
+         "bl \"#ki_legacy_frame_enter\"\n\t"
+         "mov x21, x0\n\t"
+         "add sp, sp, x21\n\t"
+         "mov x9, x19\n\t"
+         "mov x16, x20\n\t"
+         "mov x0, x19\n\t"                /* x64 code sees rcx = target, as before */
+         "blr x16\n\t"
+         "sub sp, sp, x21\n\t"
+         "cbz x21, 1f\n\t"
+         "mov x0, sp\n\t"
+         "bl \"#ki_legacy_frame_leave\"\n"
          "1:\tadd x0, sp, #0x3b0+0x670\n\t" /* rec */
          "mov x1, sp\n\t"                   /* context */
          "bl #dispatch_exception\n\t"
