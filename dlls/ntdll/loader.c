@@ -6025,7 +6025,46 @@ void loader_init( CONTEXT *context, void **entry )
     else
     {
 #ifdef _WIN64
+#if defined(__aarch64__) || defined(__arm64ec__)
+        /* madeira-bcd [wow64-entry] (env MADEIRA_WOW64_WINDOW_ENTRY = 0 restores
+         * the plain upstream test). Wine 11.x only sends a new thread of a WoW64
+         * process into init_wow64 (the 32-bit side) when its entry is below 4 GB;
+         * a higher entry is taken for a native 64-bit thread and runs the 64-bit
+         * attach path. On iOS a 32-bit process lives in its own 4 GB-aligned host
+         * window, so a 32-bit thread entry is a host VA such as 0x727aec6690
+         * (Battle.net.exe on 0.2.45: "[thr-create] ... start=0x727aec6690"), the
+         * test fails, and the thread runs process_attach( node_ntdll ) with the
+         * 64-bit attach never done in a WoW64 process: "Unhandled exception code
+         * c0000005 ... addr 0x70ffd3230c" = process_attach, READ of 0x0. The TEB of
+         * every thread of such a process sits in the same window, so an entry in
+         * the TEB's 4 GB window is a 32-bit entry too. Elsewhere 32-bit entries and
+         * WoW64 TEBs are both below 4 GB, so the extra test changes nothing.
+         * aarch64 too, not only ARM64EC: the 0.2.45 crash symbolized in the
+         * aarch64 ntdll (loader_init -> process_attach). */
+        {
+            static LONG window_entry_mode;   /* 0 not read yet, 1 off, 2 on */
+            ULONG_PTR entry_va = (ULONG_PTR)*entry;
+
+            if (!window_entry_mode)
+            {
+                UNICODE_STRING name, value;
+                WCHAR buffer[2];
+
+                RtlInitUnicodeString( &name, L"MADEIRA_WOW64_WINDOW_ENTRY" );
+                value.Buffer = buffer;
+                value.Length = 0;
+                value.MaximumLength = sizeof(buffer);
+                window_entry_mode = (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) &&
+                                     value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+            }
+            if (NtCurrentTeb()->WowTebOffset &&
+                (!(entry_va >> 32) ||
+                 (window_entry_mode == 2 && (entry_va >> 32) == ((ULONG_PTR)NtCurrentTeb() >> 32))))
+                init_wow64( context );
+        }
+#else
         if (NtCurrentTeb()->WowTebOffset && !((ULONG_PTR)*entry >> 32)) init_wow64( context );
+#endif
 #endif
 #ifdef __arm64ec__
         {
