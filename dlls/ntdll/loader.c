@@ -3997,6 +3997,39 @@ static BOOL madeira_force_builtin_dll( const WCHAR *name )
     return FALSE;
 }
 
+#ifdef __arm64ec__
+/* iOS-Madeira: the mixed-arch fallback below loads sysx64\<basename> when a
+ * load fails. When the file is simply not there (STATUS_DLL_NOT_FOUND) and the
+ * name is relative with a folder in it, such as the
+ * "12on7\d3d12.dll" that Resident Evil Village probes for, Windows fails the
+ * load and the game takes its normal path. The fallback made that probe
+ * succeed with our d3d12, so the game took its Windows 7 path and asked for
+ * ID3D12DeviceDownlevel. Skip the fallback for such names.
+ * env MADEIRA_FOLDER_FALLBACK_SKIP=0 restores the old behaviour. */
+static BOOL madeira_skip_folder_fallback( const WCHAR *libname )
+{
+    static int enabled = -1;
+    static LONG logged;
+
+    if (!contains_path( libname )) return FALSE;
+    if (RtlDetermineDosPathNameType_U( libname ) != RtlPathTypeRelative) return FALSE;
+    if (enabled < 0)
+    {
+        UNICODE_STRING nm, val;
+        WCHAR buf[8];
+        RtlInitUnicodeString( &nm, L"MADEIRA_FOLDER_FALLBACK_SKIP" );
+        val.Buffer = buf; val.Length = 0; val.MaximumLength = sizeof(buf);
+        enabled = !(!RtlQueryEnvironmentVariable_U( NULL, &nm, &val ) &&
+                    val.Length == sizeof(WCHAR) && buf[0] == '0');
+    }
+    if (!enabled) return FALSE;
+    if (InterlockedIncrement( &logged ) <= 16)
+        ERR( "[folder-fallback] %s not found: no sysx64 fallback for a name with a folder (as on Windows)\n",
+             debugstr_w(libname) );
+    return TRUE;
+}
+#endif
+
 /***********************************************************************
  *	find_dll_file
  *
@@ -4077,9 +4110,11 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
      * back to C:\windows\sysx64, a farm of the full ARM64EC DLL set —
      * Windows' own SysWOW64 pattern. EC sessions' system32 already serves
      * EC binaries, so the retry only ever fires in mixed mode. */
-    if (status == STATUS_INVALID_IMAGE_FORMAT || status == STATUS_DLL_NOT_FOUND)
+    if ((status == STATUS_INVALID_IMAGE_FORMAT || status == STATUS_DLL_NOT_FOUND)
+        && !(status == STATUS_DLL_NOT_FOUND && madeira_skip_folder_fallback( libname )))
     {
         static const WCHAR sysx64W[] = L"\\??\\C:\\windows\\sysx64\\";
+        NTSTATUS first_status = status;
         WCHAR buf[MAX_PATH];
         UNICODE_STRING alt;
         const WCHAR *base = libname, *p;
@@ -4095,7 +4130,7 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
                 if (nt_name->Buffer) RtlFreeUnicodeString( nt_name );
                 if (RtlCreateUnicodeString( nt_name, buf ))
                 {
-                    ERR( "mixed-arch fallback: %s -> %s\n", debugstr_w(libname), debugstr_w(buf) );
+                    ERR( "mixed-arch fallback: %s -> %s (first load status %#lx)\n", debugstr_w(libname), debugstr_w(buf), (long)first_status );
                     status = STATUS_SUCCESS;
                 }
                 else status = STATUS_NO_MEMORY;
