@@ -26,6 +26,7 @@
 #include "ntstatus.h"
 #include "windef.h"
 #include "winbase.h"
+#include "winternl.h"
 #include "winerror.h"
 #include "msidefs.h"
 #include "winuser.h"
@@ -618,7 +619,10 @@ static DWORD custom_start_server(MSIPACKAGE *package, DWORD arch, USHORT machine
     swprintf(cmdline, ARRAY_SIZE(cmdline), L"%s -Embedding %d", path, GetCurrentProcessId());
 
     token = get_admin_token();
-    IsWow64Process2(GetCurrentProcess(), &process_machine, &native_machine);
+    /* madeira [guest-machine-x64]: msi needs the real native machine (to accept ARM64
+     * packages and to start msiexec for another machine), not the x64 answer that
+     * kernelbase's IsWow64Process2 gives x86/x64 programs. */
+    RtlWow64GetProcessMachines(GetCurrentProcess(), &process_machine, &native_machine);
 
     if (machine == IMAGE_FILE_MACHINE_AMD64 && native_machine != IMAGE_FILE_MACHINE_AMD64)
     {

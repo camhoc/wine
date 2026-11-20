@@ -1060,9 +1060,47 @@ BOOL WINAPI DECLSPEC_HOTPATCH IsProcessorFeaturePresent ( DWORD feature )
 /**********************************************************************
  *           IsWow64Process2   (kernelbase.@)
  */
+/* madeira [guest-machine-x64] (env MADEIRA_GUEST_MACHINE_X64 = 0 turns it off).
+ *
+ * The host is ARM64, so the native machine reported here is ARM64.  A launcher
+ * built for x86 or x64 that reads it may then pick the ARM64 build of what it
+ * installs, and native ARM64 Windows code cannot rely on x18 on this host.
+ * A caller whose own main image is x86 or x64 is told the native machine is
+ * AMD64, which is what it would see on the PC it was built for.  ARM64 callers
+ * and ntdll's own RtlWow64GetProcessMachines get the real answer. */
+static BOOL guest_machine_x64(void)
+{
+    static LONG mode;   /* 0 not read, 1 off, 2 on */
+    LONG value = mode;
+
+    if (!value)
+    {
+        WCHAR buf[4];
+        DWORD err = GetLastError();   /* an unset variable must not leave ERROR_ENVVAR_NOT_FOUND behind */
+        DWORD len = GetEnvironmentVariableW( L"MADEIRA_GUEST_MACHINE_X64", buf, ARRAY_SIZE(buf) );
+        USHORT own = RtlImageNtHeader( NtCurrentTeb()->Peb->ImageBaseAddress )->FileHeader.Machine;
+
+        SetLastError( err );
+        value = 2;
+        if (len == 1 && buf[0] == '0') value = 1;
+        else if (own != IMAGE_FILE_MACHINE_I386 && own != IMAGE_FILE_MACHINE_AMD64) value = 1;
+        mode = value;
+    }
+    return value == 2;
+}
+
 BOOL WINAPI DECLSPEC_HOTPATCH IsWow64Process2( HANDLE process, USHORT *machine, USHORT *native_machine )
 {
-    return set_ntstatus( RtlWow64GetProcessMachines( process, machine, native_machine ));
+    static LONG logged;
+
+    if (!set_ntstatus( RtlWow64GetProcessMachines( process, machine, native_machine ))) return FALSE;
+    if (native_machine && *native_machine == IMAGE_FILE_MACHINE_ARM64 && guest_machine_x64())
+    {
+        *native_machine = IMAGE_FILE_MACHINE_AMD64;
+        if (!InterlockedExchange( &logged, 1 ))
+            ERR( "[guest-machine-x64] IsWow64Process2: native machine reported as AMD64 to this x86/x64 program\n" );
+    }
+    return TRUE;
 }
 
 

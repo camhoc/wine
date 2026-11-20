@@ -1169,7 +1169,10 @@ static UINT parse_suminfo( MSISUMMARYINFO *si, MSIPACKAGE *package )
 static BOOL validate_package_platform( enum platform platform )
 {
     USHORT proc_machine, native_machine;
-    IsWow64Process2( GetCurrentProcess(), &proc_machine, &native_machine );
+    /* madeira [guest-machine-x64]: msi needs the real native machine (to accept ARM64
+     * packages and to start msiexec for another machine), not the x64 answer that
+     * kernelbase's IsWow64Process2 gives x86/x64 programs. */
+    RtlWow64GetProcessMachines( GetCurrentProcess(), &proc_machine, &native_machine );
     switch (platform)
     {
     case PLATFORM_INTEL:
