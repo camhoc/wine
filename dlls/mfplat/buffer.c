@@ -324,6 +324,13 @@ static HRESULT WINAPI memory_1d_2d_buffer_QueryInterface(IMFMediaBuffer *iface, 
     }
     else
     {
+        /* iOS-Madeira mf-sysmem-fallback (sample.c): a caller that wants the
+         * texture behind a buffer that had to be made in system memory */
+        extern LONG madeira_mf_sysmem_fallbacks;
+        static LONG asked;
+        if (IsEqualIID(riid, &IID_IMFDXGIBuffer) && madeira_mf_sysmem_fallbacks
+                && InterlockedIncrement(&asked) <= 4)
+            ERR("[mf-sysmem] IMFDXGIBuffer asked of system-memory buffer %p: the caller wants a GPU texture\n", buffer);
         WARN("Unsupported interface %s.\n", debugstr_guid(riid));
         *out = NULL;
         return E_NOINTERFACE;
