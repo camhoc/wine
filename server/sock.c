@@ -344,6 +344,42 @@ static int is_tcp_socket( struct sock *sock )
     return sock->type == WS_SOCK_STREAM && (sock->family == WS_AF_INET || sock->family == WS_AF_INET6);
 }
 
+/* madeira [tcp-rcvbuf-keep] (env MADEIRA_TCP_RCVBUF_KEEP = 0 turns it off).
+ *
+ * On Windows SO_RCVBUF sizes the application's buffer and the TCP receive
+ * window still scales by itself.  On Darwin a setsockopt(SO_RCVBUF) on a TCP
+ * socket pins the socket buffer at that size and stops the kernel growing it,
+ * so a downloader that asks for a small buffer is held to a few MB/s on a fast
+ * line.  For a TCP (stream, IPv4/IPv6) socket the request is therefore only
+ * remembered and reported back by SO_RCVBUF queries; the system buffer is not
+ * touched.  Datagram and other sockets are set as before, and so is the
+ * minimum applied when a socket is created.  Returns 1 when the request was
+ * kept back. */
+static int madeira_tcp_rcvbuf_keep( struct sock *sock, unsigned int asked )
+{
+#ifdef __APPLE__
+    static int mode = -1;   /* -1 not read, 0 off, 1 on */
+    static unsigned int logged;
+
+    if (mode < 0)
+    {
+        const char *e = getenv( "MADEIRA_TCP_RCVBUF_KEEP" );
+        mode = !(e && e[0] == '0' && !e[1]);
+    }
+    if (!mode) return 0;
+    if (!is_tcp_socket( sock )) return 0;
+    if (logged < 8)
+    {
+        logged++;
+        fprintf( stderr, "[tcp-rcvbuf-keep] a program asked SO_RCVBUF=%u on a TCP socket: remembered, "
+                 "system buffer left to grow (MADEIRA_TCP_RCVBUF_KEEP=0 sets it as before)\n", asked );
+    }
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 static int addr_compare( const void *key, const struct wine_rb_entry *entry )
 {
     const struct bound_addr *bound_addr = RB_ENTRY_VALUE(entry, struct bound_addr, entry);
@@ -3518,6 +3554,12 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
         }
         rcvbuf = *(DWORD *)get_req_data();
         set_rcvbuf = max( rcvbuf, MIN_RCVBUF );
+
+        if (madeira_tcp_rcvbuf_keep( sock, rcvbuf ))
+        {
+            sock->rcvbuf = rcvbuf;
+            return;
+        }
 
         if (!setsockopt( unix_fd, SOL_SOCKET, SO_RCVBUF, (char *)&set_rcvbuf, sizeof(set_rcvbuf) ))
             sock->rcvbuf = rcvbuf;
