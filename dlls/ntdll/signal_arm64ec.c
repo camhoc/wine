@@ -1469,10 +1469,258 @@ NTSTATUS SYSCALL_API NtAllocateVirtualMemoryEx( HANDLE process, PVOID *ret, SIZE
     return status;
 }
 
+/* madeira-bcd [subpage-sweep] (env MADEIRA_SUBPAGE_SWEEP = 0 turns it off).
+ *
+ * iOS pages are 16 KB; Windows pages are 4 KB. Wine gives a host page the union of its four
+ * 4 KB protections (virtual_ios.c get_host_page_vprot: "Return the union of the page protection
+ * bytes of all the pages making up the host page"). Overwatch 2's loader keeps its .text
+ * PAGE_NOACCESS per 4 KB page and decrypts a page when touching it faults. Once one 4 KB page of a
+ * host page is unlocked, its locked neighbours become readable while still ENCRYPTED, so a read
+ * never faults and the game uses garbage. 0.2.75 log e59342d7: a switch at Overwatch.exe
+ * 141C5AFBB read its jump table at 141C5B49C (page 141C5B000, bytes still encrypted, same host
+ * page as the decrypted 141C5A000) and jumped to Rcx=00000001533C7640 -> c0000005, 20 s in.
+ *
+ * Idea from NutsEmu's notes 0203/0205 (study only, our own code). Only while a thread is
+ * dispatching a REAL access violation on a PAGE_NOACCESS image page ("armed"): when that thread
+ * unlocks a 4 KB page of the image and other 4 KB pages of the same host page are still
+ * PAGE_NOACCESS in the same image, remember them; when the thread resumes from that dispatch
+ * (NtContinue, not alertable) at a pc in the same image, hand it a read access violation for each
+ * one still locked, so the game's handler unlocks (decrypts) them as it would on Windows when they
+ * are first touched. At most 8 raises per armed chain. Also logs re-locks that leave a host page
+ * mixed (evidence for a later step). */
+#define IOS_SP_HOST 0x4000   /* iOS host page size; the guest page is 4 KB */
+#define IOS_SP_SLOTS 64
+#define IOS_SP_CHAIN_MAX 8
+
+static struct ios_sp_slot
+{
+    LONG tid;              /* owner thread, 0 = free; only the owner writes the other fields */
+    LONG n;                /* queued pages */
+    LONG armed;            /* dispatching an AV on a locked page of alloc_base */
+    LONG chain;            /* raises since the last real AV */
+    ULONG_PTR alloc_base;  /* image the pages belong to */
+    ULONG_PTR armed_sp;    /* stack pointer of the faulting code; the dispatch runs below it */
+    ULONG_PTR last_page, last_rip;   /* the last synthetic AV, so its own dispatch is not "real" */
+    ULONG_PTR page[6];     /* the other 4 KB pages of at most two host pages */
+} ios_sp_slots[IOS_SP_SLOTS];
+static LONG ios_sp_mode;   /* 0 = unread, 1 = off, 2 = on */
+static LONG ios_sp_noted, ios_sp_raised, ios_sp_relocks, ios_sp_capped;
+
+static BOOL ios_sp_on(void)
+{
+    if (!ios_sp_mode)
+    {
+        UNICODE_STRING var, value;
+        WCHAR buffer[2];
+        RtlInitUnicodeString( &var, L"MADEIRA_SUBPAGE_SWEEP" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        ios_sp_mode = (!RtlQueryEnvironmentVariable_U( NULL, &var, &value ) &&
+                       value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+        ERR( "[subpage-sweep] %s (env.MADEIRA_SUBPAGE_SWEEP = 0 turns it off) rev=subpage-sweep-2\n",
+             ios_sp_mode == 2 ? "on" : "off" );
+    }
+    return ios_sp_mode == 2;
+}
+
+static struct ios_sp_slot *ios_sp_slot_get( BOOL create )
+{
+    LONG tid = (LONG)HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
+    unsigned i;
+
+    for (i = 0; i < IOS_SP_SLOTS; i++) if (ios_sp_slots[i].tid == tid) return &ios_sp_slots[i];
+    if (!create) return NULL;
+    for (i = 0; i < IOS_SP_SLOTS; i++)
+        if (!InterlockedCompareExchange( &ios_sp_slots[i].tid, tid, 0 ))
+        {
+            struct ios_sp_slot *slot = &ios_sp_slots[i];
+            slot->n = slot->armed = slot->chain = 0;
+            slot->alloc_base = slot->last_page = slot->last_rip = slot->armed_sp = 0;
+            return slot;
+        }
+    {
+        static LONG full;
+        if (InterlockedIncrement( &full ) <= 4) ERR( "[subpage-sweep] thread table full, no sweep\n" );
+    }
+    return NULL;
+}
+
+static void ios_sp_slot_free( struct ios_sp_slot *slot )
+{
+    slot->n = slot->armed = slot->chain = 0;
+    InterlockedExchange( &slot->tid, 0 );   /* claims only CAS 0 -> tid, so this is the owner's last write */
+}
+
+static BOOL ios_sp_query( ULONG_PTR addr, MEMORY_BASIC_INFORMATION *mbi )
+{
+    SIZE_T len = 0;
+    return !NtQueryVirtualMemory( GetCurrentProcess(), (void *)addr, MemoryBasicInformation,
+                                  mbi, sizeof(*mbi), &len ) && len >= sizeof(*mbi);
+}
+
+static BOOL ios_sp_locked_image_page( ULONG_PTR page, ULONG_PTR alloc_base, ULONG_PTR *base_out )
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!ios_sp_query( page, &mbi ) || mbi.State != MEM_COMMIT || mbi.Type != MEM_IMAGE ||
+        mbi.Protect != PAGE_NOACCESS) return FALSE;
+    if (base_out) *base_out = (ULONG_PTR)mbi.AllocationBase;
+    return !alloc_base || (ULONG_PTR)mbi.AllocationBase == alloc_base;
+}
+
+/* armed only while this code runs inside that dispatch, i.e. below the faulting stack pointer;
+ * a resume that skipped NtContinue (own register restore, thread death) leaves a stale arm,
+ * which this drops the next time it is looked at */
+static BOOL ios_sp_still_armed( struct ios_sp_slot *slot, const void *here )
+{
+    if (!slot->armed) return FALSE;
+    if ((ULONG_PTR)here < slot->armed_sp) return TRUE;
+    {
+        static LONG stale;
+        LONG k = InterlockedIncrement( &stale );
+        if (k <= 8 || !(k % 256))
+            ERR( "[subpage-sweep] stale arm dropped (sp %p not below %p, %ld queued)\n",
+                 here, (void *)slot->armed_sp, slot->n );
+    }
+    ios_sp_slot_free( slot );
+    return FALSE;
+}
+
+/* called from prepare_exception_arm64ec for every access violation */
+static void ios_sp_note_av( const EXCEPTION_RECORD *rec, ULONG_PTR sp )
+{
+    struct ios_sp_slot *slot;
+    ULONG_PTR addr, base = 0;
+
+    if (ios_sp_mode == 1 || rec->NumberParameters < 2) return;
+    addr = rec->ExceptionInformation[1];
+    if (!ios_sp_locked_image_page( addr & ~(ULONG_PTR)0xfff, 0, &base )) return;   /* not a locked image page */
+    if (!ios_sp_on() || !(slot = ios_sp_slot_get( TRUE ))) return;
+    if (slot->alloc_base != base) slot->n = 0;
+    slot->alloc_base = base;
+    slot->armed = 1;
+    slot->armed_sp = sp;
+    if (!(addr - (addr & 0xfff) == slot->last_page && (ULONG_PTR)rec->ExceptionAddress == slot->last_rip))
+        slot->chain = 0;   /* a real fault starts a new chain; our own raise continues it */
+}
+
+/* called after a successful protect in the current process; addr/size are the rounded results */
+static void ios_sp_note_protect( ULONG_PTR addr, SIZE_T size, ULONG new_prot, ULONG old )
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    ULONG_PTR host, q, alloc_base;
+    struct ios_sp_slot *slot;
+    BOOL unlock, relock;
+
+    if (!size || size >= IOS_SP_HOST || ios_sp_mode == 1) return;
+    unlock = old == PAGE_NOACCESS && (new_prot & 0xff) != PAGE_NOACCESS;
+    relock = old != PAGE_NOACCESS && (new_prot & 0xff) == PAGE_NOACCESS;
+    if (!unlock && !relock) return;
+    slot = ios_sp_slot_get( FALSE );
+    if (unlock && (!slot || !ios_sp_still_armed( slot, &mbi ))) return;   /* only inside a real locked-page AV's dispatch */
+    if (!ios_sp_on()) return;
+    if (!ios_sp_query( addr, &mbi ) || mbi.Type != MEM_IMAGE) return;
+    alloc_base = (ULONG_PTR)mbi.AllocationBase;
+
+    for (host = addr & ~(ULONG_PTR)(IOS_SP_HOST - 1); host < addr + size; host += IOS_SP_HOST)
+    {
+        if (relock)
+        {
+            /* evidence only: a re-lock next to a page that stays open leaves the host page readable */
+            for (q = host; q < host + IOS_SP_HOST; q += 0x1000)
+            {
+                if (q >= addr && q < addr + size) continue;
+                if (ios_sp_query( q, &mbi ) && mbi.State == MEM_COMMIT && mbi.Protect != PAGE_NOACCESS &&
+                    (ULONG_PTR)mbi.AllocationBase == alloc_base)
+                {
+                    LONG k = InterlockedIncrement( &ios_sp_relocks );
+                    if (k <= 16 || !(k % 256))
+                        ERR( "[subpage-sweep] relock #%ld %p+0x%lx next to open %p (prot %lx): host page %p stays readable\n",
+                             k, (void *)addr, (unsigned long)size, (void *)q, mbi.Protect, (void *)host );
+                    break;
+                }
+            }
+            continue;
+        }
+        if (slot->alloc_base != alloc_base) continue;   /* armed for another image */
+        for (q = host; q < host + IOS_SP_HOST; q += 0x1000)
+        {
+            LONG i;
+            BOOL have = FALSE;
+            if (q >= addr && q < addr + size) continue;
+            if (!ios_sp_locked_image_page( q, alloc_base, NULL )) continue;
+            for (i = 0; i < slot->n; i++) if (slot->page[i] == q) have = TRUE;
+            if (have || slot->n >= (LONG)ARRAY_SIZE(slot->page)) continue;
+            slot->page[slot->n++] = q;
+            {
+                LONG k = InterlockedIncrement( &ios_sp_noted );
+                if (k <= 32 || !(k % 256))
+                    ERR( "[subpage-sweep] #%ld unlock of %p (was NOACCESS, now %lx) leaves %p locked in host page %p: queued\n",
+                         k, (void *)addr, new_prot, (void *)q, (void *)host );
+            }
+        }
+    }
+}
+
+/* called from NtContinue/NtContinueEx: raise a read AV for the next still-locked queued page */
+static void ios_sp_continue( CONTEXT *context, BOOL alertable )
+{
+    struct ios_sp_slot *slot;
+    MEMORY_BASIC_INFORMATION mbi;
+
+    if (ios_sp_mode != 2 || !(slot = ios_sp_slot_get( FALSE ))) return;
+    if (alertable || !ios_sp_still_armed( slot, &mbi )) return;   /* APC resume etc.: not the end of a locked-page dispatch */
+    if (slot->n && ios_sp_query( context->Rip, &mbi ) && (ULONG_PTR)mbi.AllocationBase == slot->alloc_base)
+    {
+        while (slot->n)
+        {
+            ULONG_PTR page = slot->page[--slot->n];
+            EXCEPTION_RECORD rec;
+            LONG k;
+
+            if (!ios_sp_locked_image_page( page, slot->alloc_base, NULL )) continue;   /* unlocked meanwhile */
+            if (slot->chain >= IOS_SP_CHAIN_MAX)
+            {
+                k = InterlockedIncrement( &ios_sp_capped );
+                if (k <= 8 || !(k % 256))
+                    ERR( "[subpage-sweep] chain cap %d hit at %p (page %p still locked): stopping this chain\n",
+                         IOS_SP_CHAIN_MAX, (void *)context->Rip, (void *)page );
+                break;
+            }
+            memset( &rec, 0, sizeof(rec) );
+            rec.ExceptionCode = STATUS_ACCESS_VIOLATION;
+            rec.ExceptionAddress = (void *)context->Rip;
+            rec.NumberParameters = 2;
+            rec.ExceptionInformation[0] = EXCEPTION_READ_FAULT;
+            rec.ExceptionInformation[1] = page;
+            slot->chain++;
+            slot->last_page = page;
+            slot->last_rip = context->Rip;
+            k = InterlockedIncrement( &ios_sp_raised );
+            if (k <= 32 || !(k % 256))
+                ERR( "[subpage-sweep] raise #%ld AV READ of %p at Rip=%p (%ld left, chain %ld)\n",
+                     k, (void *)page, (void *)context->Rip, slot->n, slot->chain );
+            NtRaiseException( &rec, context, TRUE );   /* does not return when dispatch starts */
+            return;
+        }
+    }
+    if (slot->n)
+    {
+        static LONG dropped;
+        LONG k = InterlockedIncrement( &dropped );
+        if (k <= 8 || !(k % 256))
+            ERR( "[subpage-sweep] resume at %p outside the image: %ld queued page(s) dropped\n",
+                 (void *)context->Rip, slot->n );
+    }
+    ios_sp_slot_free( slot );   /* chain over: nothing queued, nothing left to raise */
+}
+
 NTSTATUS SYSCALL_API NtContinue( CONTEXT *context, BOOLEAN alertable )
 {
     ARM64_NT_CONTEXT arm_ctx;
     NTSTATUS status;
+
+    ios_sp_continue( context, alertable );   /* madeira-bcd [subpage-sweep] */
 
     if ((status = context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context ))) return status;
     return syscall_NtContinue( &arm_ctx, alertable );
@@ -1482,6 +1730,10 @@ NTSTATUS SYSCALL_API NtContinueEx( CONTEXT *context, KCONTINUE_ARGUMENT *args )
 {
     ARM64_NT_CONTEXT arm_ctx;
     NTSTATUS status;
+
+    /* [subpage-sweep]; a value <= 0xff is the legacy BOOLEAN alertable form */
+    ios_sp_continue( context, (ULONG_PTR)args <= 0xff ? (ULONG_PTR)args != 0
+                                                      : (args->ContinueFlags & 1 /* KCONTINUE_FLAG_TEST_ALERT */) != 0 );
 
     if ((status = context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context ))) return status;
     return syscall_NtContinueEx( &arm_ctx, args );
@@ -2396,6 +2648,8 @@ NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SI
                  st ? "  <== FAILED" : "",
                  is_current ? "" : "  (cross-process)" );
 
+            if (is_current && !st && old_prot)   /* madeira-bcd [subpage-sweep] */
+                ios_sp_note_protect( (ULONG_PTR)*addr_ptr, *size_ptr, new_prot, *old_prot );
             if (!is_current) send_cross_process_notification( process, CrossProcessPostVirtualProtect,
                                                              *addr_ptr, *size_ptr, 2, new_prot, st );
             else if (pNotifyMemoryProtect
@@ -2410,6 +2664,8 @@ NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SI
     }
 
     status = syscall_NtProtectVirtualMemory( process, addr_ptr, size_ptr, new_prot, old_prot );
+    if (is_current && !status && old_prot)   /* madeira-bcd [subpage-sweep] */
+        ios_sp_note_protect( (ULONG_PTR)*addr_ptr, *size_ptr, new_prot, *old_prot );
 
     if (!is_current) send_cross_process_notification( process, CrossProcessPostVirtualProtect,
                                                       *addr_ptr, *size_ptr, 2, new_prot, status );
@@ -3082,20 +3338,98 @@ static void ios_wild_exec_hex( const char *what, ULONG_PTR addr, SIZE_T len )
     }
 }
 
+/* wild-exec v3: 1 when the module at base is a Windows system DLL (its full path has \windows\).
+ * Fills sec (64 bytes) with "+0xRVA sect=<name> ch=<characteristics> exec=<0|1>", or "sect=none"
+ * when the RVA is in a gap between sections. Headers are read with NtReadVirtualMemory, so a bad
+ * header prints instead of faulting. */
+static int ios_wild_exec_sysdll( ULONG_PTR addr, ULONG_PTR base, char sec[64] )
+{
+    static const WCHAR win[] = {'\\','w','i','n','d','o','w','s','\\'};
+    LIST_ENTRY *mark, *e;
+    unsigned n = 0, i, j, len, nsec;
+    PEB *peb = NtCurrentTeb()->Peb;
+    int sys = 0;
+    IMAGE_DOS_HEADER dos;
+    IMAGE_NT_HEADERS64 nt;
+    IMAGE_SECTION_HEADER sh;
+    WCHAR path[260];
+    ULONG rva = (ULONG)(addr - base);
+    ULONG_PTR shoff;
+    SIZE_T got;
+
+    if (!peb || !peb->LdrData) return 0;
+    mark = &peb->LdrData->InLoadOrderModuleList;
+    for (e = mark->Flink; e && e != mark && n < 512; e = e->Flink, n++)
+    {
+        LDR_DATA_TABLE_ENTRY *m = CONTAINING_RECORD( e, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks );
+        if ((ULONG_PTR)m->DllBase != base) continue;
+        len = m->FullDllName.Length / sizeof(WCHAR);
+        if (len > ARRAY_SIZE(path)) len = ARRAY_SIZE(path);
+        if (!m->FullDllName.Buffer ||
+            NtReadVirtualMemory( GetCurrentProcess(), m->FullDllName.Buffer, path, len * sizeof(WCHAR), &got ) ||
+            got != len * sizeof(WCHAR)) break;
+        for (i = 0; !sys && i + ARRAY_SIZE(win) <= len; i++)
+        {
+            for (j = 0; j < ARRAY_SIZE(win); j++)
+            {
+                WCHAR c = path[i + j];
+                if (c >= 'A' && c <= 'Z') c += 32;
+                if (c != win[j]) break;
+            }
+            if (j == ARRAY_SIZE(win)) sys = 1;
+        }
+        break;
+    }
+    if (!sys) return 0;
+
+    sprintf( sec, " +0x%x sect=none", (unsigned)rva );
+    if (NtReadVirtualMemory( GetCurrentProcess(), (void *)base, &dos, sizeof(dos), &got ) || got != sizeof(dos) ||
+        dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0 || dos.e_lfanew > 0x1000 ||
+        NtReadVirtualMemory( GetCurrentProcess(), (void *)(base + dos.e_lfanew), &nt, sizeof(nt), &got ) ||
+        got != sizeof(nt) || nt.Signature != IMAGE_NT_SIGNATURE)
+    {
+        sprintf( sec, " +0x%x headers unreadable", (unsigned)rva );
+        return 1;
+    }
+    nsec = nt.FileHeader.NumberOfSections < 64 ? nt.FileHeader.NumberOfSections : 64;
+    shoff = base + dos.e_lfanew + FIELD_OFFSET( IMAGE_NT_HEADERS64, OptionalHeader ) +
+            nt.FileHeader.SizeOfOptionalHeader;
+    for (i = 0; i < nsec; i++)
+    {
+        ULONG vs;
+        if (NtReadVirtualMemory( GetCurrentProcess(), (void *)(shoff + i * sizeof(sh)), &sh, sizeof(sh), &got ) ||
+            got != sizeof(sh))
+        {
+            sprintf( sec, " +0x%x sect=? (header read failed)", (unsigned)rva );
+            break;
+        }
+        vs = sh.Misc.VirtualSize ? sh.Misc.VirtualSize : sh.SizeOfRawData;
+        if (rva >= sh.VirtualAddress && rva - sh.VirtualAddress < vs)
+        {
+            char nm[9];
+            memcpy( nm, sh.Name, 8 );
+            nm[8] = 0;
+            for (j = 0; j < 8 && nm[j]; j++) if (nm[j] < 32 || nm[j] > 126) nm[j] = '?';
+            /* longest: " +0x" 8 " sect=" 8 " ch=" 8 " exec=" 1 = 4+8+6+8+4+8+6+1 = 45 < 64 */
+            sprintf( sec, " +0x%x sect=%s ch=%08x exec=%d", (unsigned)rva, nm,
+                     (unsigned)sh.Characteristics, (sh.Characteristics & IMAGE_SCN_MEM_EXECUTE) ? 1 : 0 );
+            break;
+        }
+    }
+    return 1;
+}
+
 static void ios_wild_exec_probe( const EXCEPTION_RECORD *rec, const CONTEXT *ctx )
 {
     static LONG mode, reports;
     ULONG_PTR target, base = 0, stk[24], from;
     SIZE_T got = 0, i;
-    char name[40];
+    char name[40], sec[64] = "";
+    const char *where;
     LONG n;
 
-    if (rec->ExceptionCode != STATUS_ACCESS_VIOLATION || rec->NumberParameters < 2 ||
-        rec->ExceptionInformation[0] != EXCEPTION_EXECUTE_FAULT || !ctx) return;
-    target = rec->ExceptionInformation[1];
-    if (reports >= 4) return;   /* skip the unlocked module walk once the cap is used up */
-    if (ios_probe_module( target, &base, name, sizeof(name) )) return;   /* inside a module: normal */
-    if (!mode)
+    if (!ctx || reports >= 4) return;   /* skip the unlocked module walks once the cap is used up */
+    if (!mode)   /* v3: read the off switch before any module walk (int3s are frequent) */
     {
         UNICODE_STRING var, value;
         WCHAR buffer[2];
@@ -3106,11 +3440,35 @@ static void ios_wild_exec_probe( const EXCEPTION_RECORD *rec, const CONTEXT *ctx
         mode = (!RtlQueryEnvironmentVariable_U( NULL, &var, &value ) &&
                 value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
     }
-    if (mode != 2 || (n = InterlockedIncrement( &reports )) > 4) return;
+    if (mode != 2) return;
+    if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION && rec->NumberParameters >= 2 &&
+        rec->ExceptionInformation[0] == EXCEPTION_EXECUTE_FAULT)
+        target = rec->ExceptionInformation[1];
+    else if (rec->ExceptionCode == STATUS_BREAKPOINT || rec->ExceptionCode == STATUS_ILLEGAL_INSTRUCTION)
+        target = (ULONG_PTR)rec->ExceptionAddress;
+    else return;
+    if (ios_probe_module( target, &base, name, sizeof(name) ))
+    {
+        /* v3: inside a module is normal, except a Windows system DLL other than ntdll (the game's own
+         * loader raises int3 on purpose; system DLLs don't). 0.2.70 log ff1dc334: Overwatch died on
+         * "Unhandled exception code 80000003 flags 0 addr 0x70eedd7640" = win32u.dll+0x37640. */
+        if (!strcmp( name, "ntdll.dll" ) || !ios_wild_exec_sysdll( target, base, sec )) return;
+        where = "in system DLL ";
+    }
+    else if (rec->ExceptionCode != STATUS_ACCESS_VIOLATION) return;   /* v1/v2 scope: EXEC faults only */
+    else
+    {
+        where = "in no module";
+        name[0] = 0;
+    }
+    if ((n = InterlockedIncrement( &reports )) > 4) return;
 
-    ERR( "[wild-exec] #%ld tid=%04x target=%p (in no module) Rip=%p Rsp=%p Rbp=%p EFlags=%08x rev=wild-exec-2\n",
-         n, (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread, (void *)target,
+    ERR( "[wild-exec] #%ld tid=%04x code=%08x target=%p (%s%s%s) Rip=%p Rsp=%p Rbp=%p EFlags=%08x rev=wild-exec-3\n",
+         n, (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread, (unsigned)rec->ExceptionCode,
+         (void *)target, where, name, sec,
          (void *)ctx->Rip, (void *)ctx->Rsp, (void *)ctx->Rbp, (unsigned)ctx->EFlags );
+    if (rec->ExceptionCode != STATUS_ACCESS_VIOLATION)
+        ios_wild_exec_hex( "[target-0x20]", target - 0x20, 0x40 );   /* is it padding (cc cc) or real code? */
     ERR( "[wild-exec]   Rax=%p Rbx=%p Rcx=%p Rdx=%p Rsi=%p Rdi=%p\n", (void *)ctx->Rax, (void *)ctx->Rbx,
          (void *)ctx->Rcx, (void *)ctx->Rdx, (void *)ctx->Rsi, (void *)ctx->Rdi );
     ERR( "[wild-exec]   R8=%p R9=%p R10=%p R11=%p R12=%p R13=%p R14=%p R15=%p\n", (void *)ctx->R8,
@@ -3188,7 +3546,9 @@ static void ios_wild_exec_probe( const EXCEPTION_RECORD *rec, const CONTEXT *ctx
                 break;
             }
         }
-    ios_fatal_probe( ctx );
+    /* v3: only an EXEC fault spends ios_fatal_probe's 2-report budget; a breakpoint the game
+     * may still handle must not use up the real fatal's report */
+    if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION) ios_fatal_probe( ctx );
 }
 
 static void ios_tlswatch_pe_arm( const char *where );
@@ -3216,6 +3576,8 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
         ios_wild_exec_probe( rec, orig_context );   /* madeira-bcd [wild-exec], log only */
 
     }
+    else if (rec->ExceptionCode == STATUS_BREAKPOINT || rec->ExceptionCode == STATUS_ILLEGAL_INSTRUCTION)
+        ios_wild_exec_probe( rec, orig_context );   /* wild-exec v3: int3 / ud in a system DLL, log only */
 
     /* iOS-Madeira ml633: ESTABLISH THE GUEST-STACK WINDOW IN PHASE ONE TOO.
      * ec_stack_window_begin() was only called on the phase-two unwind path, yet phase
@@ -3962,6 +4324,7 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD 
 {
     if (rec->ExceptionCode == STATUS_EMULATION_SYSCALL) dispatch_syscall( arm_ctx );
     if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION) ccall_peek_fixup( rec, arm_ctx );
+    if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION) ios_sp_note_av( rec, arm_ctx->Sp );   /* madeira-bcd [subpage-sweep] */
     init_xcontext( context, arm_ctx );
     /* rtcs-diag: the first 6 non-syscall exceptions whose hook pointer is NULL or differs from the value stored at init. */
     if (rtcs_diag_enabled() && (!pResetToConsistentState || (void *)pResetToConsistentState != rtcs_diag_init) &&
