@@ -3045,6 +3045,37 @@ static void ios_fatal_probe( const CONTEXT *ctx )
  * fault's target is outside every module, print the full guest register set and the first 24
  * raw stack qwords (with module+offset when one matches), then the ml843 call-chain scan. Up to
  * 4 reports per process; nothing is changed. */
+/* wild-exec v2: hex dump of guest memory, 32 bytes per line, never faults (NtReadVirtualMemory).
+ * Each line is read on its own so a locked page after a readable one doesn't hide the readable part. */
+static void ios_wild_exec_hex( const char *what, ULONG_PTR addr, SIZE_T len )
+{
+    static const char hx[] = "0123456789abcdef";
+    unsigned char buf[32];
+    SIZE_T got, off, j;
+    char line[3 * 32 + 1];
+
+    if (len > 0x200) len = 0x200;
+    for (off = 0; off < len; off += 32)
+    {
+        SIZE_T want = len - off < 32 ? len - off : 32;
+        got = 0;
+        if (addr + off < 0x10000 ||
+            NtReadVirtualMemory( GetCurrentProcess(), (void *)(addr + off), buf, want, &got ) || !got)
+        {
+            ERR( "[wild-exec]   %s @%p: unreadable\n", what, (void *)(addr + off) );
+            continue;
+        }
+        for (j = 0; j < got; j++)
+        {
+            line[j * 3] = hx[buf[j] >> 4];
+            line[j * 3 + 1] = hx[buf[j] & 15];
+            line[j * 3 + 2] = ' ';
+        }
+        line[j * 3] = 0;
+        ERR( "[wild-exec]   %s @%p: %s\n", what, (void *)(addr + off), line );
+    }
+}
+
 static void ios_wild_exec_probe( const EXCEPTION_RECORD *rec, const CONTEXT *ctx )
 {
     static LONG mode, reports;
@@ -3071,7 +3102,7 @@ static void ios_wild_exec_probe( const EXCEPTION_RECORD *rec, const CONTEXT *ctx
     }
     if (mode != 2 || (n = InterlockedIncrement( &reports )) > 4) return;
 
-    ERR( "[wild-exec] #%ld tid=%04x target=%p (in no module) Rip=%p Rsp=%p Rbp=%p EFlags=%08x rev=wild-exec\n",
+    ERR( "[wild-exec] #%ld tid=%04x target=%p (in no module) Rip=%p Rsp=%p Rbp=%p EFlags=%08x rev=wild-exec-2\n",
          n, (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread, (void *)target,
          (void *)ctx->Rip, (void *)ctx->Rsp, (void *)ctx->Rbp, (unsigned)ctx->EFlags );
     ERR( "[wild-exec]   Rax=%p Rbx=%p Rcx=%p Rdx=%p Rsi=%p Rdi=%p\n", (void *)ctx->Rax, (void *)ctx->Rbx,
@@ -3091,6 +3122,65 @@ static void ios_wild_exec_probe( const EXCEPTION_RECORD *rec, const CONTEXT *ctx
                      (unsigned long long)(stk[i] - base) );
             else
                 ERR( "[wild-exec]   rsp%+04d = %p\n", (int)(i * 8) - 0x10, (void *)stk[i] );
+        }
+
+    /* v2: the data the registers point at (jump tables / decoded pointers), and the code of the
+     * function that made the jump: the first CALL-validated return address on the stack names its
+     * caller, and an E8 rel32 there names the callee's entry. Code pages the game keeps
+     * NOACCESS print "unreadable". */
+    ios_wild_exec_hex( "[rax-0x20]", (ULONG_PTR)ctx->Rax - 0x20, 0x60 );
+    ios_wild_exec_hex( "[rbx]", (ULONG_PTR)ctx->Rbx, 0x40 );
+    ios_wild_exec_hex( "[rdx]", (ULONG_PTR)ctx->Rdx, 0x40 );
+    ios_wild_exec_hex( "[r12]", (ULONG_PTR)ctx->R12, 0x40 );
+    {
+        /* optional extra address from the game's config: env.MADEIRA_WILD_EXEC_DUMP = <hex> (0x80 bytes) */
+        UNICODE_STRING var, value;
+        WCHAR buffer[24];
+        ULONG_PTR extra = 0;
+        unsigned k;
+        RtlInitUnicodeString( &var, L"MADEIRA_WILD_EXEC_DUMP" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        if (!RtlQueryEnvironmentVariable_U( NULL, &var, &value ))
+            for (k = 0; k < value.Length / sizeof(WCHAR); k++)
+            {
+                WCHAR c = buffer[k];
+                if (k == 1 && (c == 'x' || c == 'X') && buffer[0] == '0') { extra = 0; continue; }
+                if (c >= '0' && c <= '9') extra = extra * 16 + (c - '0');
+                else if (c >= 'a' && c <= 'f') extra = extra * 16 + (c - 'a' + 10);
+                else if (c >= 'A' && c <= 'F') extra = extra * 16 + (c - 'A' + 10);
+                else { extra = 0; break; }
+                if (k >= 17) { extra = 0; break; }   /* more than 16 hex digits */
+            }
+        if (extra) ios_wild_exec_hex( "[extra]", extra, 0x80 );
+        else if (value.Length) ERR( "[wild-exec]   MADEIRA_WILD_EXEC_DUMP ignored (want plain hex, e.g. 141C5CFC0)\n" );
+    }
+    if (got >= 8)
+        for (i = 2; i < got / sizeof(ULONG_PTR); i++)   /* 2 = Rsp itself (the dump starts at Rsp-0x10) */
+        {
+            unsigned char b[6];
+            SIZE_T g2 = 0;
+            ULONG_PTR ret = stk[i];
+            if (!ios_probe_module( ret, &base, name, sizeof(name) )) continue;
+            if (NtReadVirtualMemory( GetCurrentProcess(), (void *)(ret - 6), b, sizeof(b), &g2 ) || g2 != 6) continue;
+            if (b[1] == 0xE8)
+            {
+                LONG rel = (LONG)((ULONG)b[2] | ((ULONG)b[3] << 8) | ((ULONG)b[4] << 16) | ((ULONG)b[5] << 24));
+                ULONG_PTR callee = ret + (LONG_PTR)rel;
+                ERR( "[wild-exec]   caller ret %p (%s+0x%llx) at rsp+%03x calls %p directly\n", (void *)ret, name,
+                     (unsigned long long)(ret - base), (unsigned)((i - 2) * 8), (void *)callee );
+                ios_wild_exec_hex( "[caller]", ret - 0x40, 0x48 );
+                ios_wild_exec_hex( "[callee]", callee, 0x200 );
+                break;
+            }
+            if (b[0] == 0xFF && b[1] == 0x15)
+            {
+                ERR( "[wild-exec]   caller ret %p (%s+0x%llx) at rsp+%03x calls through [rip+disp32]\n", (void *)ret, name,
+                     (unsigned long long)(ret - base), (unsigned)((i - 2) * 8) );
+                ios_wild_exec_hex( "[caller]", ret - 0x40, 0x48 );
+                break;
+            }
         }
     ios_fatal_probe( ctx );
 }
