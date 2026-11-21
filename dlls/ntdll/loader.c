@@ -2908,6 +2908,164 @@ done:
 }
 
 
+
+#ifdef __arm64ec__
+/* iOS-Madeira [hotpatch-thunks] (env MADEIRA_ARM64X_HOTPATCH_THUNKS = 1; default off, set in
+ * a game's own file): GIVE OUR X64 EXPORT FORWARDERS THE NORMAL HOTPATCH SHAPE.
+ *
+ * In our ARM64EC builtins the linker emits each x64-view forwarder export as a bare
+ * "ff 25 jmp [iat]" in a 16-byte slot (kernel32 has 804, e.g. CloseHandle). Anti-tamper
+ * scanners read that as an inline hook. x86_64 Wine and Windows start such thunks with the
+ * hotpatch prologue "48 8d a4 24 00 00 00 00" (lea 0x0(%rsp),%rsp). When the switch is on,
+ * rewrite each such export in memory, at load, into prologue + the same jump (same IAT slot).
+ * With the switch off nothing is touched and the bytes stay as in the file.
+ * Idea and matching rules adapted from DroidDeck-Proton (LGPL-2.1) commits 269ca79 / 58b9af9
+ * (maxjivi05; research TimmyTurner51, https://github.com/TimmyTurner51/fh6-wine-fex), which do
+ * the same at build time in winebuild for Forza Horizon 6. */
+static BOOL hotpatch_thunks_enabled(void)
+{
+    static int on = -1;
+
+    if (on == -1)
+    {
+        UNICODE_STRING nm, val;
+        WCHAR buf[8];
+        RtlInitUnicodeString( &nm, L"MADEIRA_ARM64X_HOTPATCH_THUNKS" );
+        val.Buffer = buf; val.Length = 0; val.MaximumLength = sizeof(buf);
+        on = (!RtlQueryEnvironmentVariable_U( NULL, &nm, &val ) && val.Length == sizeof(WCHAR) && buf[0] == '1');
+    }
+    return on;
+}
+
+static BOOL hotpatch_in_range( ULONG rva, ULONG start, ULONG size )
+{
+    return size && rva >= start && rva - start < size;
+}
+
+/* the jump's slot must be an 8-aligned entry of the IAT or of a delay-load IAT */
+static BOOL hotpatch_is_import_slot( void *module, IMAGE_NT_HEADERS *nt, ULONG rva )
+{
+    const IMAGE_DATA_DIRECTORY *dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IAT];
+    const IMAGE_DELAYLOAD_DESCRIPTOR *desc;
+    ULONG size, i;
+
+    if (rva & 7) return FALSE;
+    if (nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IAT &&
+        hotpatch_in_range( rva, dir->VirtualAddress, dir->Size )) return TRUE;
+    if (!(desc = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, &size )))
+        return FALSE;
+    for (; size >= sizeof(*desc) && (desc->DllNameRVA || desc->ImportAddressTableRVA); desc++, size -= sizeof(*desc))
+    {
+        const IMAGE_THUNK_DATA64 *names;
+
+        if (!desc->ImportAddressTableRVA || !desc->ImportNameTableRVA) continue;
+        if (rva < desc->ImportAddressTableRVA || (rva - desc->ImportAddressTableRVA) % 8) continue;
+        if (desc->ImportNameTableRVA >= nt->OptionalHeader.SizeOfImage) continue;
+        names = get_rva( module, desc->ImportNameTableRVA );
+        for (i = 0; (char *)(names + i + 1) <= (char *)module + nt->OptionalHeader.SizeOfImage &&
+                    names[i].u1.Ordinal; i++)
+            if (rva == desc->ImportAddressTableRVA + 8 * i) return TRUE;
+    }
+    return FALSE;
+}
+
+static void hotpatch_x64_thunks( void *module, IMAGE_NT_HEADERS *nt, const UNICODE_STRING *name )
+{
+    static const BYTE prologue[8] = { 0x48, 0x8d, 0xa4, 0x24, 0, 0, 0, 0 };
+    const IMAGE_LOAD_CONFIG_DIRECTORY *cfg;
+    const IMAGE_ARM64EC_METADATA *md;
+    const IMAGE_CHPE_RANGE_ENTRY *map;
+    const IMAGE_EXPORT_DIRECTORY *exp;
+    const DWORD *funcs;
+    ULONG cfg_size, exp_size, exp_rva, image_size = nt->OptionalHeader.SizeOfImage;
+    ULONG i, j, count = 0, done = 0, low = ~0u, high = 0;
+    ULONG *todo;
+
+    if (!hotpatch_thunks_enabled()) return;
+    if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return;
+    if (!(cfg = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, &cfg_size ))) return;
+    cfg_size = min( cfg_size, cfg->Size );
+    if (cfg_size <= offsetof( IMAGE_LOAD_CONFIG_DIRECTORY, CHPEMetadataPointer ) ||
+        cfg->CHPEMetadataPointer <= (ULONG_PTR)module ||
+        cfg->CHPEMetadataPointer + sizeof(*md) > (ULONG_PTR)module + image_size) return;
+    md = (const IMAGE_ARM64EC_METADATA *)cfg->CHPEMetadataPointer;
+    if (!md->CodeMapCount || md->CodeMap >= image_size ||
+        md->CodeMapCount > (image_size - md->CodeMap) / sizeof(*map)) return;
+    map = get_rva( module, md->CodeMap );
+    if (!(exp = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_EXPORT, &exp_size ))) return;
+    exp_rva = (char *)exp - (char *)module;
+    if (!exp->NumberOfFunctions || exp->AddressOfFunctions >= image_size ||
+        exp->NumberOfFunctions > (image_size - exp->AddressOfFunctions) / sizeof(DWORD)) return;
+    funcs = get_rva( module, exp->AddressOfFunctions );
+    if (!(todo = RtlAllocateHeap( GetProcessHeap(), 0, exp->NumberOfFunctions * sizeof(*todo) ))) return;
+
+    for (i = 0; i < exp->NumberOfFunctions; i++)
+    {
+        ULONG rva = funcs[i], target;
+        const BYTE *code;
+        BYTE pad;
+        LONG rel;
+
+        if (!rva || (rva & 15) || rva > image_size - 16) continue;
+        if (hotpatch_in_range( rva, exp_rva, exp_size )) continue;  /* forwarder string */
+        for (j = 0; j < md->CodeMapCount; j++)
+        {
+            ULONG start = map[j].StartOffset & ~3u;
+            if ((map[j].StartOffset & 3) == 2 /* AMD64 */ && rva >= start &&
+                rva - start <= map[j].Length && map[j].Length - (rva - start) >= 16) break;
+        }
+        if (j == md->CodeMapCount) continue;
+        code = get_rva( module, rva );
+        if (code[0] != 0xff || code[1] != 0x25) continue;
+        pad = code[6];
+        if (pad && pad != 0xcc) continue;
+        for (j = 7; j < 16; j++) if (code[j] != pad) break;
+        if (j < 16) continue;
+        memcpy( &rel, code + 2, sizeof(rel) );
+        target = rva + 6 + rel;
+        if (!hotpatch_is_import_slot( module, nt, target )) continue;
+        todo[count++] = rva;
+        low = min( low, rva );
+        high = max( high, rva + 16 );
+    }
+
+    if (count)
+    {
+        void *addr = get_rva( module, low );
+        SIZE_T size = high - low;
+        ULONG old_prot;
+
+        if (!NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, PAGE_READWRITE, &old_prot ))
+        {
+            for (i = 0; i < count; i++)
+            {
+                BYTE *code = get_rva( module, todo[i] );
+                BYTE pad = code[6];
+                LONG rel;
+
+                /* several export names can share one thunk: rewrite it only once */
+                if (code[0] != 0xff || code[1] != 0x25) continue;
+                done++;
+                memcpy( &rel, code + 2, sizeof(rel) );
+                rel -= sizeof(prologue);
+                memcpy( code, prologue, sizeof(prologue) );
+                code[8] = 0xff;
+                code[9] = 0x25;
+                memcpy( code + 10, &rel, sizeof(rel) );
+                code[14] = code[15] = pad;
+            }
+            NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, old_prot, &old_prot );
+            NtFlushInstructionCache( NtCurrentProcess(), get_rva( module, low ), high - low );
+            ERR( "[hotpatch-thunks] %s: %lu x64 export thunks given the hotpatch prologue\n",
+                 debugstr_us( name ), done );
+        }
+        else ERR( "[hotpatch-thunks] %s: protect failed, left %lu thunks as they are\n",
+                  debugstr_us( name ), count );
+    }
+    RtlFreeHeap( GetProcessHeap(), 0, todo );
+}
+#endif
+
 /*************************************************************************
  *		build_module
  *
@@ -2944,6 +3102,9 @@ static NTSTATUS build_module( LPCWSTR load_path, const UNICODE_STRING *nt_name, 
     wm->system = system;
 
     update_load_config( *module );
+#ifdef __arm64ec__
+    if (is_builtin) hotpatch_x64_thunks( *module, nt, nt_name );
+#endif
 
     /* fixup imports */
 

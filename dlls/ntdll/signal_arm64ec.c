@@ -557,6 +557,12 @@ void *arm64ec_redirect_ptr( HMODULE module, void *ptr, const IMAGE_ARM64EC_METAD
             void *target = (char *)ptr + 14 + off;
             return xlate_ios_jit( target );
         }
+        /* Madeira [hotpatch-thunks]: step over the 8-byte hotpatch prologue
+         * (48 8d a4 24 00 00 00 00) the loader puts before forwarder jumps when
+         * env MADEIRA_ARM64X_HOTPATCH_THUNKS = 1. */
+        if (bytes[0] == 0x48 && bytes[1] == 0x8d && bytes[2] == 0xa4 && bytes[3] == 0x24 &&
+            !bytes[4] && !bytes[5] && !bytes[6] && !bytes[7] && bytes[8] == 0xff && bytes[9] == 0x25)
+            bytes += 8;
         /* (a) simple forwarder thunk */
         if (bytes[0] == 0xff && bytes[1] == 0x25)
         {
@@ -5388,7 +5394,7 @@ static void __attribute__((naked)) arm64x_check_call(void)
          /* check for fast-forward sequence */
          "ldr x17, .Lffwd_seq\n\t"
          "cmp x16, x17\n\t"
-         "b.ne .Lsyscall\n\t"
+         "b.ne .Lhotpatch\n\t"
          "ldr x16, [x11, #8]\n\t"
          "ldr x17, .Lffwd_seq + 8\n\t"
          "eor x17, x16, x17\n\t"            /* compare only first two bytes */
@@ -5398,6 +5404,19 @@ static void __attribute__((naked)) arm64x_check_call(void)
          "lsr x9, x16, #16\n\t"
          "add x11, x11, w9, sxtw\n\t"       /* add offset */
          "ret\n"
+         /* Madeira [hotpatch-thunks]: hotpatch prologue (lea 0x0(%rsp),%rsp) that the loader puts
+          * before x64 export thunks when env MADEIRA_ARM64X_HOTPATCH_THUNKS = 1; step over it to
+          * the jmp, only when an ff 25 jmp follows (idea: DroidDeck-Proton 269ca79) */
+         ".Lhotpatch:\n\t"
+         "ldr x17, .Lhotpatch_seq\n\t"
+         "cmp x16, x17\n\t"
+         "b.ne .Lsyscall\n\t"
+         "ldrh w17, [x11, #8]\n\t"
+         "mov w9, #0x25ff\n\t"             /* ff 25 */
+         "cmp w17, w9\n\t"
+         "b.ne .Lsyscall\n\t"
+         "add x11, x11, #8\n\t"
+         "b .Ljmp\n"
          /* check for syscall sequence */
          ".Lsyscall:\n\t"
          "ldr w17, .Lsyscall_seq\n\t"
@@ -5438,6 +5457,9 @@ static void __attribute__((naked)) arm64x_check_call(void)
          "ret\n"
          ".seh_endproc\n\t"
 
+         ".balign 8\n"                      /* keep the 8-byte literals aligned */
+         ".Lhotpatch_seq:\n\t"
+         ".byte 0x48, 0x8d, 0xa4, 0x24, 0, 0, 0, 0\n"  /* lea 0x0(%rsp),%rsp */
          ".Lffwd_seq:\n\t"
          ".byte 0x48, 0x8b, 0xc4\n\t"       /* mov  %rsp,%rax */
          ".byte 0x48, 0x89, 0x58, 0x20\n\t" /* mov  %rbx,0x20(%rax) */
