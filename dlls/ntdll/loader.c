@@ -2184,6 +2184,56 @@ static NTSTATUS MODULE_InitDLL( WINE_MODREF *wm, UINT reason, LPVOID lpReserved 
 }
 
 
+/* iOS-Madeira [win32u-first] (default on; env MADEIRA_WIN32U_ATTACH_FIRST = 0 turns it off):
+ * START win32u.dll BEFORE ANY OTHER DLL'S DllMain.
+ *
+ * win32u's syscall stubs call through its own __wine_syscall_dispatcher variable, and only
+ * win32u's DllMain fills it in (win32u/main.c DllMain). Upstream that is always early
+ * enough: gdi32 and user32 import win32u, so the dependency walk below starts win32u
+ * before anything that can reach a GDI/USER call.
+ *
+ * Our runtime links many delay imports as plain imports (build/wine-pe/build-modules.sh,
+ * UNDELAY; in every build since 0.2.37, e.g. sechost -> rpcrt4 -> wininet -> shell32 ->
+ * comctl32). That adds dependency cycles, and Wine's walk skips a module that is already
+ * in progress. So in Satisfactory's game process (0.2.70 log, Epic copy) the walk
+ * went gdi32 -> advapi32 -> sechost -> rpcrt4 -> ... -> comctl32 while gdi32 and user32
+ * were still in progress, ran comctl32's DllMain, whose CreateBitmap(8, 8, 1, 1, ...)
+ * reached NtGdiCreateBitmap (x8=0x10a7) in win32u with the dispatcher still NULL:
+ * "SEGV at pc=0x0", lr = win32u.dll+0x10184.
+ *
+ * win32u imports only ntdll and its DllMain only uses ntdll, so starting it first is
+ * safe in every order. With the switch off nothing changes. */
+static BOOL win32u_first_enabled(void)
+{
+    static int on = -1;
+
+    if (on == -1)
+    {
+        UNICODE_STRING nm, val;
+        WCHAR buf[8];
+        RtlInitUnicodeString( &nm, L"MADEIRA_WIN32U_ATTACH_FIRST" );
+        val.Buffer = buf; val.Length = 0; val.MaximumLength = sizeof(buf);
+        on = !(!RtlQueryEnvironmentVariable_U( NULL, &nm, &val ) && val.Length == sizeof(WCHAR) && buf[0] == '0');
+    }
+    return on;
+}
+
+static void attach_win32u_first( WINE_MODREF *wm, LPVOID lpReserved )
+{
+    static BOOL tried;  /* one attempt per process (each pseudo-process has its own ntdll) */
+    WINE_MODREF *w32u;
+    NTSTATUS st;
+
+    if (tried || !win32u_first_enabled()) return;
+    if (!(w32u = find_basename_module( L"win32u.dll" )) || w32u == wm) return;
+    if (w32u->ldr.Flags & (LDR_LOAD_IN_PROGRESS | LDR_PROCESS_ATTACHED | LDR_DONT_RESOLVE_REFS)) return;
+    tried = TRUE;
+    st = process_attach( w32u->ldr.DdagNode, lpReserved );
+    ERR( "[win32u-first] started win32u.dll before %s, status %08x (its DllMain sets the syscall dispatcher; off: env.MADEIRA_WIN32U_ATTACH_FIRST = 0)\n",
+         debugstr_us(&wm->ldr.BaseDllName), (unsigned int)st );
+}
+
+
 /*************************************************************************
  *		process_attach
  *
@@ -2235,6 +2285,10 @@ static NTSTATUS process_attach( LDR_DDAG_NODE *node, LPVOID lpReserved )
     if (    ( wm->ldr.Flags & LDR_LOAD_IN_PROGRESS )
          || ( wm->ldr.Flags & LDR_PROCESS_ATTACHED ) )
         return status;
+
+    attach_win32u_first( wm, lpReserved );
+    /* win32u's own dependency walk may have attached this module already (e.g. ntdll) */
+    if (wm->ldr.Flags & LDR_PROCESS_ATTACHED) return status;
 
     TRACE("(%s,%p) - START\n", debugstr_w(wm->ldr.BaseDllName.Buffer), lpReserved );
 
