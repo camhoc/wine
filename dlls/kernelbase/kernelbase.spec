@@ -2331,3 +2331,7 @@
 @ stub hwprintf
 @ stub time
 @ stub wprintf
+
+# iOS-Madeira bo3-kb-ntcreatesection (Nov 21 2026): real pass-through to ntdll (main.c kb_NtCreateSection).
+# -private = not in the import library. HIDDEN unless env.MADEIRA_KB_STUBS = 1; env.MADEIRA_KB_NTCS = 0 hides it alone.
+@ stdcall -private -arch=win64 NtCreateSection(ptr long ptr ptr long long long) kb_NtCreateSection

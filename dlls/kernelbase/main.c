@@ -558,6 +558,8 @@ static void kb_stubs_hide( HINSTANCE hinst )
 {
     WCHAR value[4];
     DWORD len = GetEnvironmentVariableW( L"MADEIRA_KB_STUBS", value, ARRAY_SIZE(value) );
+    BOOL hide_stubs = !(len == 1 && value[0] == '1');
+    BOOL hide_ntcs;
     BYTE *base = (BYTE *)hinst;
     IMAGE_EXPORT_DIRECTORY *exp;
     DWORD *names, *names_end, total_size, old_names, old_ords, old_dir;
@@ -566,15 +568,19 @@ static void kb_stubs_hide( HINSTANCE hinst )
     SIZE_T names_size, ords_size;
     void *addr;
 
-    if (len == 1 && value[0] == '1')
-    {
+    /* (bo3-kb-ntcreatesection) the NtCreateSection pass-through rides on the same switch, and
+     * env.MADEIRA_KB_NTCS = 0 hides it alone */
+    len = GetEnvironmentVariableW( L"MADEIRA_KB_NTCS", value, ARRAY_SIZE(value) );
+    hide_ntcs = hide_stubs || (len == 1 && value[0] == '0');
+    if (!hide_stubs)
         ERR( "[kb-stubs] %u extra kernelbase exports VISIBLE (env.MADEIRA_KB_STUBS = 1)\n",
              (unsigned)ARRAY_SIZE(kb_stub_names) );
-        return;
-    }
+    if (!hide_ntcs)
+        ERR( "[kb-ntcs] kernelbase NtCreateSection VISIBLE (env.MADEIRA_KB_NTCS = 0 hides it)\n" );
+    if (!hide_stubs && !hide_ntcs) return;
     if (!(exp = RtlImageDirectoryEntryToData( hinst, TRUE, IMAGE_DIRECTORY_ENTRY_EXPORT, &size )))
     {
-        ERR( "[kb-stubs] hide FAILED: no export directory, the extra stubs stay visible\n" );
+        ERR( "[kb-stubs] hide FAILED: no export directory, the extra exports stay visible\n" );
         return;
     }
     names = (DWORD *)(base + exp->AddressOfNames);
@@ -586,18 +592,18 @@ static void kb_stubs_hide( HINSTANCE hinst )
     total_size = sizeof(*exp);
     if (!VirtualProtect( addr, total_size, PAGE_READWRITE, &old_dir ))
     {
-        ERR( "[kb-stubs] hide FAILED: VirtualProtect(dir) error %lu, the extra stubs stay visible\n", GetLastError() );
+        ERR( "[kb-stubs] hide FAILED: VirtualProtect(dir) error %lu, the extra exports stay visible\n", GetLastError() );
         return;
     }
     if (!VirtualProtect( names, names_size, PAGE_READWRITE, &old_names ))
     {
-        ERR( "[kb-stubs] hide FAILED: VirtualProtect(names) error %lu, the extra stubs stay visible\n", GetLastError() );
+        ERR( "[kb-stubs] hide FAILED: VirtualProtect(names) error %lu, the extra exports stay visible\n", GetLastError() );
         VirtualProtect( addr, total_size, old_dir, &old_dir );
         return;
     }
     if (!VirtualProtect( ords, ords_size, PAGE_READWRITE, &old_ords ))
     {
-        ERR( "[kb-stubs] hide FAILED: VirtualProtect(ordinals) error %lu, the extra stubs stay visible\n", GetLastError() );
+        ERR( "[kb-stubs] hide FAILED: VirtualProtect(ordinals) error %lu, the extra exports stay visible\n", GetLastError() );
         VirtualProtect( names, names_size, old_names, &old_names );
         VirtualProtect( addr, total_size, old_dir, &old_dir );
         return;
@@ -606,8 +612,9 @@ static void kb_stubs_hide( HINSTANCE hinst )
     for (i = 0; names + i < names_end; i++)
     {
         const char *name = (const char *)(base + names[i]);
-        if (bsearch( &name, kb_stub_names, ARRAY_SIZE(kb_stub_names), sizeof(kb_stub_names[0]), kb_stub_cmp ))
+        if (hide_stubs && bsearch( &name, kb_stub_names, ARRAY_SIZE(kb_stub_names), sizeof(kb_stub_names[0]), kb_stub_cmp ))
             continue;
+        if (hide_ntcs && !strcmp( name, "NtCreateSection" )) continue;
         names[kept] = names[i];
         ords[kept] = ords[i];
         kept++;
@@ -617,6 +624,25 @@ static void kb_stubs_hide( HINSTANCE hinst )
     VirtualProtect( ords, ords_size, old_ords, &old_ords );
     VirtualProtect( names, names_size, old_names, &old_names );
     VirtualProtect( addr, total_size, old_dir, &old_dir );
+}
+
+/* iOS-Madeira bo3-kb-ntcreatesection (Nov 21 2026). Black Ops III's anti-tamper hashes kernelbase's
+ * export names (FNV-1a 64, lowercased) looking for "NtCreateSection", finds none, and calls the
+ * null result (proven from its block-ring log). This gives kernelbase a real function under that
+ * name that just calls ntdll's NtCreateSection. It is a real function, not a forwarder: a manual
+ * export walker would call a forwarder's "ntdll.NtCreateSection" string. Exported -private (never in
+ * the import library, so no other dll links to it) and HIDDEN by kb_stubs_hide unless
+ * env.MADEIRA_KB_STUBS = 1; env.MADEIRA_KB_NTCS = 0 hides it alone. The game's code is not touched. */
+NTSTATUS WINAPI kb_NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr,
+                                    const LARGE_INTEGER *size, ULONG protect, ULONG sec_flags, HANDLE file )
+{
+    static LONG logged;
+    NTSTATUS status = NtCreateSection( handle, access, attr, size, protect, sec_flags, file );
+
+    if (!InterlockedExchange( &logged, 1 ))
+        ERR( "[kb-ntcs] first call: access %#lx protect %#lx flags %#lx file %p -> status %#lx\n",
+             (unsigned long)access, (unsigned long)protect, (unsigned long)sec_flags, file, (unsigned long)status );
+    return status;
 }
 
 /***********************************************************************
@@ -633,7 +659,7 @@ BOOL WINAPI DllMain( HINSTANCE hinst, DWORD reason, LPVOID reserved )
         init_startup_info( NtCurrentTeb()->Peb->ProcessParameters );
         init_console();
         crash_report_init();   /* (crash-report) reads env.MADEIRA_CRASH_REPORT once */
-        kb_stubs_hide( hinst );   /* (bo3-kernelbase-stubs) env.MADEIRA_KB_STUBS = 1 shows the 497 extra stubs */
+        kb_stubs_hide( hinst );   /* (bo3-kernelbase-stubs, bo3-kb-ntcreatesection) env.MADEIRA_KB_STUBS = 1 shows the 497 stubs + NtCreateSection */
     }
     return TRUE;
 }
