@@ -1060,7 +1060,12 @@ BOOL WINAPI DECLSPEC_HOTPATCH IsProcessorFeaturePresent ( DWORD feature )
 /**********************************************************************
  *           IsWow64Process2   (kernelbase.@)
  */
-/* madeira [guest-machine-x64] (env MADEIRA_GUEST_MACHINE_X64 = 0 turns it off).
+/* madeira [guest-machine-x64] (off by default; env MADEIRA_GUEST_MACHINE_X64 = 1
+ * turns it on for one program, as a line in that program's own config).
+ *
+ * It was on by default in 0.2.70.  Unreal's prerequisite check then looked for
+ * the x64 Visual C++ runtime key where Madeira writes the arm64 one, and
+ * Satisfactory stopped at an install prompt, so it is opt-in now.
  *
  * The host is ARM64, so the native machine reported here is ARM64.  A launcher
  * built for x86 or x64 that reads it may then pick the ARM64 build of what it
@@ -1081,9 +1086,9 @@ static BOOL guest_machine_x64(void)
         USHORT own = RtlImageNtHeader( NtCurrentTeb()->Peb->ImageBaseAddress )->FileHeader.Machine;
 
         SetLastError( err );
-        value = 2;
-        if (len == 1 && buf[0] == '0') value = 1;
-        else if (own != IMAGE_FILE_MACHINE_I386 && own != IMAGE_FILE_MACHINE_AMD64) value = 1;
+        value = 1;
+        if (len == 1 && buf[0] == '1' &&
+            (own == IMAGE_FILE_MACHINE_I386 || own == IMAGE_FILE_MACHINE_AMD64)) value = 2;
         mode = value;
     }
     return value == 2;
