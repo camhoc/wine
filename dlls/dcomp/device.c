@@ -21,9 +21,9 @@
 #define COBJMACROS
 #include "windef.h"
 #include "winbase.h"
+#include "initguid.h"   /* madeira: before objidl.h so IID_IUnknown (used below) is defined here; dcomp has no uuid import */
 #include "objidl.h"
 #include "dxgi.h"
-#include "initguid.h"
 #include "dcomp.h"
 #include "wine/debug.h"
 
