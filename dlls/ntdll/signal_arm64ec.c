@@ -3752,9 +3752,60 @@ static void dispatch_syscall( ARM64_NT_CONTEXT *context )
 }
 
 
+/* madeira-bcd [ccall-peek] (env MADEIRA_CCALL_PEEK_FIXUP = 0 turns it off).
+ *
+ * arm64x_check_call reads the first bytes of an x64 call target to spot the
+ * fast-forward, syscall and "jmp [rip+x]" sequences. That is an optimisation
+ * only: a target that is not one of them takes the exit thunk and the emulator
+ * runs it. Overwatch 2 keeps Overwatch.exe .text PAGE_NOACCESS and decrypts a
+ * page when x64 code first faults on it. On 0.2.57 (log 90020f6b) the peek hit
+ * such a page from native ntdll code: "Exception: Code: C0000005 Address:
+ * 70F0179074 AV READ of 1405431E0", host insn f9400170 = ldr x16,[x11], view
+ * vprot 20 (NOACCESS). The loader's x64 hook can't handle a fault in native
+ * code (it stepped Rip by 2: "AV EXEC of 154101076") and the game died 0xc0000005.
+ * So a read fault on one of those peeks resumes at the exit-thunk path, as if
+ * the bytes matched nothing; the emulator then fetches the target itself and
+ * the fault is an ordinary x64 one at the target, which is what the guest's
+ * handler expects. x11 still holds the target at every peek (it is only
+ * overwritten by a load that completed). Only this ntdll's own peek range is
+ * matched; Pc and the labels are both addresses in the code copy that ran. */
+extern const char madeira_ccall_peek_begin[], madeira_ccall_peek_exit[];
+
+static void ccall_peek_fixup( EXCEPTION_RECORD *rec, ARM64_NT_CONTEXT *arm_ctx )
+{
+    static LONG mode;   /* 0 not read yet, 1 off, 2 on */
+    ULONG_PTR pc = arm_ctx->Pc;
+
+    if (pc < (ULONG_PTR)madeira_ccall_peek_begin || pc >= (ULONG_PTR)madeira_ccall_peek_exit) return;
+    if (rec->NumberParameters < 2 || rec->ExceptionInformation[0] != 0) return;   /* read faults only */
+    if (!mode)
+    {
+        UNICODE_STRING name, value;
+        WCHAR buffer[2];
+
+        RtlInitUnicodeString( &name, L"MADEIRA_CCALL_PEEK_FIXUP" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        mode = (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) &&
+                value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+    }
+    if (mode != 2) return;
+    {
+        static LONG n;
+        if (n < 16 && InterlockedIncrement( &n ) <= 16)
+            ERR( "[ccall-peek] #%ld read fault at %p on target %p (read of %p) -> exit thunk path rev=ccall-peek\n",
+                 n, (void *)pc, (void *)(ULONG_PTR)arm_ctx->X11, (void *)rec->ExceptionInformation[1] );
+    }
+    arm_ctx->Pc = (ULONG_PTR)madeira_ccall_peek_exit;
+    syscall_NtContinue( arm_ctx, FALSE );   /* returns only on failure: then dispatch as before */
+    arm_ctx->Pc = pc;
+}
+
 static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD *rec, struct xcontext *context, ARM64_NT_CONTEXT *arm_ctx )
 {
     if (rec->ExceptionCode == STATUS_EMULATION_SYSCALL) dispatch_syscall( arm_ctx );
+    if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION) ccall_peek_fixup( rec, arm_ctx );
     init_xcontext( context, arm_ctx );
     /* rtcs-diag: the first 6 non-syscall exceptions whose hook pointer is NULL or differs from the value stored at init. */
     if (rtcs_diag_enabled() && (!pResetToConsistentState || (void *)pResetToConsistentState != rtcs_diag_init) &&
@@ -5182,6 +5233,7 @@ static void __attribute__((naked)) arm64x_check_call(void)
          /* check if dest is aligned */
          "tst x11, #15\n\t"                 /* dest & 15 */
          "b.ne .Ljmp\n\t"
+         "madeira_ccall_peek_begin:\n\t"   /* [ccall-peek]: loads from [x11] start here */
          "ldr x16, [x11]\n\t"               /* dest code */
          /* check for fast-forward sequence */
          "ldr x17, .Lffwd_seq\n\t"
@@ -5228,6 +5280,7 @@ static void __attribute__((naked)) arm64x_check_call(void)
          "ldr x11, [x16, w9, sxtw]\n\t"
          "b \"#arm64x_check_call\"\n"       /* restart checks with jump destination */
          /* not a special sequence, call the exit thunk */
+         "madeira_ccall_peek_exit:\n\t"    /* [ccall-peek]: a faulting peek resumes here */
          ".Lexit:\n\t"
          "mov x9, x11\n\t"
          "mov x11, x10\n\t"
