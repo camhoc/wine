@@ -3036,6 +3036,65 @@ static void ios_fatal_probe( const CONTEXT *ctx )
          (unsigned)(got / sizeof(ULONG_PTR)), hits, printed - hits );
 }
 
+/* madeira-bcd [wild-exec] (env MADEIRA_WILD_EXEC_PROBE = 0 turns it off). Log only.
+ *
+ * Overwatch 2 on 0.2.60 (log 7747ade4) died on "AV EXEC of 1533C7640": x64 code went to an
+ * address that is in no loaded module of the process (it sits in JIT-pool space that earlier
+ * held another pseudo-process's DLL copies). The log has no guest registers or stack for it, so
+ * the producer (a ret, a call through a stale pointer, a table) can't be named. When an execute
+ * fault's target is outside every module, print the full guest register set and the first 24
+ * raw stack qwords (with module+offset when one matches), then the ml843 call-chain scan. Up to
+ * 4 reports per process; nothing is changed. */
+static void ios_wild_exec_probe( const EXCEPTION_RECORD *rec, const CONTEXT *ctx )
+{
+    static LONG mode, reports;
+    ULONG_PTR target, base = 0, stk[24], from;
+    SIZE_T got = 0, i;
+    char name[40];
+    LONG n;
+
+    if (rec->ExceptionCode != STATUS_ACCESS_VIOLATION || rec->NumberParameters < 2 ||
+        rec->ExceptionInformation[0] != EXCEPTION_EXECUTE_FAULT || !ctx) return;
+    target = rec->ExceptionInformation[1];
+    if (reports >= 4) return;   /* skip the unlocked module walk once the cap is used up */
+    if (ios_probe_module( target, &base, name, sizeof(name) )) return;   /* inside a module: normal */
+    if (!mode)
+    {
+        UNICODE_STRING var, value;
+        WCHAR buffer[2];
+        RtlInitUnicodeString( &var, L"MADEIRA_WILD_EXEC_PROBE" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        mode = (!RtlQueryEnvironmentVariable_U( NULL, &var, &value ) &&
+                value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+    }
+    if (mode != 2 || (n = InterlockedIncrement( &reports )) > 4) return;
+
+    ERR( "[wild-exec] #%ld tid=%04x target=%p (in no module) Rip=%p Rsp=%p Rbp=%p EFlags=%08x rev=wild-exec\n",
+         n, (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread, (void *)target,
+         (void *)ctx->Rip, (void *)ctx->Rsp, (void *)ctx->Rbp, (unsigned)ctx->EFlags );
+    ERR( "[wild-exec]   Rax=%p Rbx=%p Rcx=%p Rdx=%p Rsi=%p Rdi=%p\n", (void *)ctx->Rax, (void *)ctx->Rbx,
+         (void *)ctx->Rcx, (void *)ctx->Rdx, (void *)ctx->Rsi, (void *)ctx->Rdi );
+    ERR( "[wild-exec]   R8=%p R9=%p R10=%p R11=%p R12=%p R13=%p R14=%p R15=%p\n", (void *)ctx->R8,
+         (void *)ctx->R9, (void *)ctx->R10, (void *)ctx->R11, (void *)ctx->R12, (void *)ctx->R13,
+         (void *)ctx->R14, (void *)ctx->R15 );
+    /* from Rsp-0x10: after a ret the popped target sits at rsp-8 (if the dispatch frame left it) */
+    from = (ULONG_PTR)ctx->Rsp - 0x10;
+    if (NtReadVirtualMemory( GetCurrentProcess(), (void *)from, stk, sizeof(stk), &got ) || got < 8)
+        ERR( "[wild-exec]   stack at %p unreadable\n", (void *)from );
+    else
+        for (i = 0; i < got / sizeof(ULONG_PTR); i++)
+        {
+            if (ios_probe_module( stk[i], &base, name, sizeof(name) ))
+                ERR( "[wild-exec]   rsp%+04d = %p  %s+0x%llx\n", (int)(i * 8) - 0x10, (void *)stk[i], name,
+                     (unsigned long long)(stk[i] - base) );
+            else
+                ERR( "[wild-exec]   rsp%+04d = %p\n", (int)(i * 8) - 0x10, (void *)stk[i] );
+        }
+    ios_fatal_probe( ctx );
+}
+
 static void ios_tlswatch_pe_arm( const char *where );
 NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
 {
@@ -3058,6 +3117,7 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
         if (sehent_n < 60 && InterlockedIncrement( &sehent_n ) <= 60)
             ERR( "[seh-entry] ctx=%p Rsp=%p Rip=%p\n", orig_context,
                  (void *)(ULONG_PTR)orig_context->Rsp, (void *)(ULONG_PTR)orig_context->Rip );
+        ios_wild_exec_probe( rec, orig_context );   /* madeira-bcd [wild-exec], log only */
 
     }
 
