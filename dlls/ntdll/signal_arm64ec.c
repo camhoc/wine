@@ -1499,7 +1499,7 @@ static struct ios_sp_slot
     LONG armed;            /* dispatching an AV on a locked page of alloc_base */
     LONG chain;            /* raises since the last real AV */
     ULONG_PTR alloc_base;  /* image the pages belong to */
-    ULONG_PTR armed_sp;    /* stack pointer of the faulting code; the dispatch runs below it */
+    ULONG_PTR armed_sp;    /* v3: tick count when armed (name kept) */
     ULONG_PTR last_page, last_rip;   /* the last synthetic AV, so its own dispatch is not "real" */
     ULONG_PTR page[6];     /* the other 4 KB pages of at most two host pages */
 } ios_sp_slots[IOS_SP_SLOTS];
@@ -1518,7 +1518,7 @@ static BOOL ios_sp_on(void)
         value.MaximumLength = sizeof(buffer);
         ios_sp_mode = (!RtlQueryEnvironmentVariable_U( NULL, &var, &value ) &&
                        value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
-        ERR( "[subpage-sweep] %s (env.MADEIRA_SUBPAGE_SWEEP = 0 turns it off) rev=subpage-sweep-2\n",
+        ERR( "[subpage-sweep] %s (env.MADEIRA_SUBPAGE_SWEEP = 0 turns it off) rev=subpage-sweep-3\n",
              ios_sp_mode == 2 ? "on" : "off" );
     }
     return ios_sp_mode == 2;
@@ -1552,6 +1552,30 @@ static void ios_sp_slot_free( struct ios_sp_slot *slot )
     InterlockedExchange( &slot->tid, 0 );   /* claims only CAS 0 -> tid, so this is the owner's last write */
 }
 
+/* v3: the main exe's range from its PE header (no loader lock); 0.2.76 log af6b8f01 showed no
+ * queue at all, so the image test no longer depends on MEMORY_BASIC_INFORMATION.Type */
+static BOOL ios_sp_in_main_image( ULONG_PTR addr, ULONG_PTR *base_out )
+{
+    static ULONG_PTR lo, hi;
+    if (!hi)
+    {
+        ULONG_PTR base = (ULONG_PTR)NtCurrentTeb()->Peb->ImageBaseAddress;
+        IMAGE_DOS_HEADER dos;
+        IMAGE_NT_HEADERS64 nt;
+        SIZE_T got;
+        if (!base ||
+            NtReadVirtualMemory( GetCurrentProcess(), (void *)base, &dos, sizeof(dos), &got ) || got != sizeof(dos) ||
+            dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0 || dos.e_lfanew > 0x1000 ||
+            NtReadVirtualMemory( GetCurrentProcess(), (void *)(base + dos.e_lfanew), &nt, sizeof(nt), &got ) ||
+            got != sizeof(nt) || nt.Signature != IMAGE_NT_SIGNATURE) return FALSE;
+        lo = base;
+        __sync_synchronize();   /* publish lo before hi: readers test hi first */
+        hi = base + nt.OptionalHeader.SizeOfImage;
+    }
+    if (base_out) *base_out = lo;
+    return addr >= lo && addr < hi;
+}
+
 static BOOL ios_sp_query( ULONG_PTR addr, MEMORY_BASIC_INFORMATION *mbi )
 {
     SIZE_T len = 0;
@@ -1562,10 +1586,11 @@ static BOOL ios_sp_query( ULONG_PTR addr, MEMORY_BASIC_INFORMATION *mbi )
 static BOOL ios_sp_locked_image_page( ULONG_PTR page, ULONG_PTR alloc_base, ULONG_PTR *base_out )
 {
     MEMORY_BASIC_INFORMATION mbi;
-    if (!ios_sp_query( page, &mbi ) || mbi.State != MEM_COMMIT || mbi.Type != MEM_IMAGE ||
-        mbi.Protect != PAGE_NOACCESS) return FALSE;
-    if (base_out) *base_out = (ULONG_PTR)mbi.AllocationBase;
-    return !alloc_base || (ULONG_PTR)mbi.AllocationBase == alloc_base;
+    ULONG_PTR base;
+    if (!ios_sp_in_main_image( page, &base )) return FALSE;
+    if (!ios_sp_query( page, &mbi ) || mbi.State != MEM_COMMIT || mbi.Protect != PAGE_NOACCESS) return FALSE;
+    if (base_out) *base_out = base;
+    return !alloc_base || base == alloc_base;
 }
 
 /* armed only while this code runs inside that dispatch, i.e. below the faulting stack pointer;
@@ -1573,14 +1598,16 @@ static BOOL ios_sp_locked_image_page( ULONG_PTR page, ULONG_PTR alloc_base, ULON
  * which this drops the next time it is looked at */
 static BOOL ios_sp_still_armed( struct ios_sp_slot *slot, const void *here )
 {
+    /* v3: the x64 stack and this code's stack differ under FEX here (0.2.76: guest Rsp
+     * 0x707923FFA8, native sp 0x70ebd70000), so an sp test is meaningless; an arm lasts 500 ms */
     if (!slot->armed) return FALSE;
-    if ((ULONG_PTR)here < slot->armed_sp) return TRUE;
+    if (NtGetTickCount() - (ULONG)slot->armed_sp < 500) return TRUE;
     {
         static LONG stale;
         LONG k = InterlockedIncrement( &stale );
         if (k <= 8 || !(k % 256))
-            ERR( "[subpage-sweep] stale arm dropped (sp %p not below %p, %ld queued)\n",
-                 here, (void *)slot->armed_sp, slot->n );
+            ERR( "[subpage-sweep] stale arm dropped (armed %lu ms ago, %ld queued)\n",
+                 NtGetTickCount() - (ULONG)slot->armed_sp, slot->n );
     }
     ios_sp_slot_free( slot );
     return FALSE;
@@ -1594,12 +1621,22 @@ static void ios_sp_note_av( const EXCEPTION_RECORD *rec, ULONG_PTR sp )
 
     if (ios_sp_mode == 1 || rec->NumberParameters < 2) return;
     addr = rec->ExceptionInformation[1];
+    if (ios_sp_in_main_image( addr, NULL ))
+    {
+        static LONG seen;
+        MEMORY_BASIC_INFORMATION mbi;
+        if (seen < 16 && InterlockedIncrement( &seen ) <= 16 && ios_sp_on() && ios_sp_query( addr & ~(ULONG_PTR)0xfff, &mbi ))
+            ERR( "[subpage-sweep] av %lu of %p in main image: state %lx type %lx protect %lx base %p\n",
+                 (unsigned long)rec->ExceptionInformation[0], (void *)addr, mbi.State, mbi.Type, mbi.Protect,
+                 mbi.AllocationBase );
+    }
     if (!ios_sp_locked_image_page( addr & ~(ULONG_PTR)0xfff, 0, &base )) return;   /* not a locked image page */
     if (!ios_sp_on() || !(slot = ios_sp_slot_get( TRUE ))) return;
     if (slot->alloc_base != base) slot->n = 0;
     slot->alloc_base = base;
     slot->armed = 1;
-    slot->armed_sp = sp;
+    slot->armed_sp = NtGetTickCount();
+    (void)sp;
     if (!(addr - (addr & 0xfff) == slot->last_page && (ULONG_PTR)rec->ExceptionAddress == slot->last_rip))
         slot->chain = 0;   /* a real fault starts a new chain; our own raise continues it */
 }
@@ -1613,14 +1650,21 @@ static void ios_sp_note_protect( ULONG_PTR addr, SIZE_T size, ULONG new_prot, UL
     BOOL unlock, relock;
 
     if (!size || size >= IOS_SP_HOST || ios_sp_mode == 1) return;
+    if (ios_sp_in_main_image( addr, NULL ))
+    {
+        static LONG seen;
+        struct ios_sp_slot *s0;
+        if (seen < 48 && InterlockedIncrement( &seen ) <= 48 && ios_sp_on() && ((s0 = ios_sp_slot_get( FALSE )) || 1))
+            ERR( "[subpage-sweep] protect %p+0x%lx old %lx new %lx armed %d\n", (void *)addr,
+                 (unsigned long)size, old, new_prot, s0 ? (int)s0->armed : -1 );
+    }
     unlock = old == PAGE_NOACCESS && (new_prot & 0xff) != PAGE_NOACCESS;
     relock = old != PAGE_NOACCESS && (new_prot & 0xff) == PAGE_NOACCESS;
     if (!unlock && !relock) return;
     slot = ios_sp_slot_get( FALSE );
     if (unlock && (!slot || !ios_sp_still_armed( slot, &mbi ))) return;   /* only inside a real locked-page AV's dispatch */
     if (!ios_sp_on()) return;
-    if (!ios_sp_query( addr, &mbi ) || mbi.Type != MEM_IMAGE) return;
-    alloc_base = (ULONG_PTR)mbi.AllocationBase;
+    if (!ios_sp_in_main_image( addr, &alloc_base )) return;
 
     for (host = addr & ~(ULONG_PTR)(IOS_SP_HOST - 1); host < addr + size; host += IOS_SP_HOST)
     {
@@ -1630,8 +1674,8 @@ static void ios_sp_note_protect( ULONG_PTR addr, SIZE_T size, ULONG new_prot, UL
             for (q = host; q < host + IOS_SP_HOST; q += 0x1000)
             {
                 if (q >= addr && q < addr + size) continue;
-                if (ios_sp_query( q, &mbi ) && mbi.State == MEM_COMMIT && mbi.Protect != PAGE_NOACCESS &&
-                    (ULONG_PTR)mbi.AllocationBase == alloc_base)
+                if (ios_sp_in_main_image( q, NULL ) && ios_sp_query( q, &mbi ) && mbi.State == MEM_COMMIT &&
+                    mbi.Protect != PAGE_NOACCESS)
                 {
                     LONG k = InterlockedIncrement( &ios_sp_relocks );
                     if (k <= 16 || !(k % 256))
@@ -1670,7 +1714,7 @@ static void ios_sp_continue( CONTEXT *context, BOOL alertable )
 
     if (ios_sp_mode != 2 || !(slot = ios_sp_slot_get( FALSE ))) return;
     if (alertable || !ios_sp_still_armed( slot, &mbi )) return;   /* APC resume etc.: not the end of a locked-page dispatch */
-    if (slot->n && ios_sp_query( context->Rip, &mbi ) && (ULONG_PTR)mbi.AllocationBase == slot->alloc_base)
+    if (slot->n && ios_sp_in_main_image( context->Rip, NULL ))
     {
         while (slot->n)
         {

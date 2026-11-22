@@ -652,6 +652,39 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
         SERVER_END_REQ;
         break;
 
+    case TokenSecurityAttributes:
+        /* iOS-Madeira: env.MADEIRA_TOKEN_SECATTR = 1 answers with an EMPTY attribute set (what a
+         * token with no security attributes returns) instead of STATUS_NOT_IMPLEMENTED.
+         * Off (unset or 0) = old behaviour, falls through to the ERR below. */
+        {
+            const char *sw = getenv( "MADEIRA_TOKEN_SECATTR" );
+            if (sw && atoi( sw ))
+            {
+                struct token_secattr_empty
+                {
+                    USHORT Version;        /* 1 = TOKEN_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1 */
+                    USHORT Reserved;
+                    ULONG  AttributeCount; /* 0 */
+                    void  *Attributes;     /* NULL */
+                } *sa = info;
+                static BOOL logged;
+
+                if (retlen) *retlen = sizeof(*sa);
+                if (length < sizeof(*sa)) return STATUS_BUFFER_TOO_SMALL;
+                sa->Version = 1;
+                sa->Reserved = 0;
+                sa->AttributeCount = 0;
+                sa->Attributes = NULL;
+                if (!logged)
+                {
+                    logged = TRUE;
+                    ERR( "[token-secattr] TokenSecurityAttributes answered with an empty set (MADEIRA_TOKEN_SECATTR=1)\n" );
+                }
+                break;
+            }
+        }
+        /* fall through */
+
     default:
         ERR( "Unhandled token information class %s\n", debugstr_TokenInformationClass(class) );
         return STATUS_NOT_IMPLEMENTED;
