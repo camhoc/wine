@@ -4958,11 +4958,72 @@ NTSTATUS WINAPI NtDisplayString( UNICODE_STRING *string )
 /******************************************************************************
  *              NtRaiseHardError  (NTDLL.@)
  */
+/* madeira [hard-error-log] (env MADEIRA_HARD_ERROR_LOG = 0 turns it off; on by default). rev=hard-error-log-1.
+ *
+ * Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine patch 0084 "ntdll: NtRaiseHardError
+ * logs the message it was asked to show" (LGPL-2.1 for Wine parts, MIT for FEX parts). His commit: the function
+ * is a stub, so "a program that reports a fatal error through it (a MessageBox with MB_SERVICE_NOTIFICATION)
+ * exits with nothing shown". Diagnostic only: the status, every parameter, and the text of each string parameter
+ * (params_mask bit set: a UNICODE_STRING pointer) go to the log; the return value is unchanged. Ours, beyond his:
+ * ERR instead of FIXME (seen whatever WINEDEBUG says), the caller's pointers are checked readable before they are
+ * read, long strings are logged in pieces instead of being cut at debugstr's limit, and the non-string parameters
+ * are logged too (for STATUS_SERVICE_NOTIFICATION, params[2] is the MessageBox type). The unix image outlives a
+ * session on iOS, so the switch is read on every call and the rev line printed whenever its value changes. */
+static BOOL hard_error_log_on(void)
+{
+    static LONG last = -1;
+    const char *env = getenv( "MADEIRA_HARD_ERROR_LOG" );
+    LONG on = !(env && env[0] == '0' && !env[1]);
+
+    if (InterlockedExchange( &last, on ) != on)
+        ERR( "[hard-error-log] rev=hard-error-log-1 %s\n", on ? "on" : "off (MADEIRA_HARD_ERROR_LOG=0)" );
+    return on;
+}
+
+static void hard_error_log( NTSTATUS status, ULONG count, ULONG params_mask, void **params,
+                            HARDERROR_RESPONSE_OPTION option )
+{
+    ULONG i;
+
+    ERR( "[hard-error-log] NtRaiseHardError status %#08x, %u parameter(s), string mask %#x, option %u\n",
+         (int)status, (int)count, (int)params_mask, option );
+    if (!params || !count) return;
+    if (count > 32) count = 32;
+    if (!virtual_check_buffer_for_read( params, count * sizeof(*params) ))
+    {
+        ERR( "[hard-error-log]   parameters at %p are not readable\n", params );
+        return;
+    }
+    for (i = 0; i < count; i++)
+    {
+        const UNICODE_STRING *str = params[i];
+        USHORT pos, len;
+
+        if (!(params_mask & (1u << i)))
+        {
+            ERR( "[hard-error-log]   param %u: %#lx\n", (int)i, (ULONG_PTR)params[i] );
+            continue;
+        }
+        if (!str || !virtual_check_buffer_for_read( str, sizeof(*str) ) ||
+            (str->Length && !virtual_check_buffer_for_read( str->Buffer, str->Length )))
+        {
+            ERR( "[hard-error-log]   param %u: string at %p is not readable\n", (int)i, str );
+            continue;
+        }
+        len = str->Length / sizeof(WCHAR);
+        if (!len) ERR( "[hard-error-log]   param %u: L\"\"\n", (int)i );
+        for (pos = 0; pos < len; pos += 200)
+            ERR( "[hard-error-log]   param %u%s: %s\n", (int)i, pos ? " (cont.)" : "",
+                 debugstr_wn( str->Buffer + pos, min( len - pos, 200 ) ) );
+    }
+}
+
 NTSTATUS WINAPI NtRaiseHardError( NTSTATUS status, ULONG count,
                                   ULONG params_mask, void **params,
                                   HARDERROR_RESPONSE_OPTION option, HARDERROR_RESPONSE *response )
 {
     FIXME( "%#08x %u %#x %p %u %p: stub\n", status, count, params_mask, params, option, response );
+    if (hard_error_log_on()) hard_error_log( status, count, params_mask, params, option );
     return STATUS_NOT_IMPLEMENTED;
 }
 
