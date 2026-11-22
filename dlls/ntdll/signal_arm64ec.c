@@ -62,6 +62,7 @@ static void     (WINAPI *pBTCpu64IosSetMonoBridge)(unsigned long long);  /* ml64
  * raw base+RVA lookup — see the registration comment below. */
 static unsigned int (WINAPI *pBTCpu64IosReleaseThreadHolds)(void*, unsigned long long*, unsigned int*, unsigned int*);
 static void     (WINAPI *pBTCpu64NotifyMemoryDirty)(void*,SIZE_T);
+static unsigned int (WINAPI *pBTCpu64IosDebugRegs)(unsigned int,ULONG64*);  /* madeira [dr-pass]; iOS-only */
 static void     (WINAPI *pBTCpu64NotifyReadFile)(HANDLE,void*,SIZE_T,BOOL,NTSTATUS);
 static void     (WINAPI *pBeginSimulation)(void);
 static void     (WINAPI *pFlushInstructionCacheHeavy)(const void*,SIZE_T);
@@ -146,6 +147,9 @@ struct ec_thread_state
 {
     struct ec_stack_window win;
     int root_used;          /* ml633: terminal root frame accepted once per walk */
+    /* madeira [pfaf-keep]: x86 PF/AF of the context last passed to NtContinue / NtSetContextThread(self) */
+    ULONG_PTR pfaf_rip, pfaf_rsp;
+    ULONG pfaf_bits, pfaf_valid;
 };
 static struct ec_thread_state ec_state_fallback;
 static inline struct ec_thread_state *ec_state( void )
@@ -859,6 +863,7 @@ NTSTATUS arm64ec_process_init_dispatchers( HMODULE module )
                                       RtlFindExportedRoutineByName( module, #name ), metadata )
     GET_PTR( BTCpu64FlushInstructionCache );
     GET_PTR( BTCpu64IosAddAliasMapping );  /* iOS-only; NULL on non-iOS hosts. */
+    GET_PTR( BTCpu64IosDebugRegs );  /* madeira [dr-pass]; iOS-only, NULL elsewhere. */
     GET_PTR( BTCpu64IosReleaseThreadHolds );  /* iOS-only; ml618 leaked-hold release. */
     GET_PTR( BTCpu64IosSetMonoBridge );  /* iOS-only; ml648 Mono backpatcher bridge. */
     GET_PTR( BTCpu64IsProcessorFeaturePresent );
@@ -1759,12 +1764,173 @@ static void ios_sp_continue( CONTEXT *context, BOOL alertable )
     ios_sp_slot_free( slot );   /* chain over: nothing queued, nothing left to raise */
 }
 
+/* madeira [pfaf-keep] (env MADEIRA_EC_PFAF_KEEP = 0 turns it off, here and in xtajit64). rev=pfaf-keep-2.
+ *
+ * An ARM64EC context has room for NZCV (+SS) of the x86 EFLAGS only, so PF and AF were lost both
+ * ways: the guest's exception handler always saw PF=AF=0, and the code it resumed (same RIP or the
+ * new RIP it chose) ran with whatever PF/AF the handler code computed last (xtajit64
+ * SyncThreadContext takes them from the live JIT state). Overwatch 2's protector steps obfuscated
+ * code through int3 exceptions, its handler picking the next RIP each time (0.2.79 log 80f5a778:
+ * "[set-ctx] ml946 ... req pc=0x70eaa91e92" after "Exception: Code: 80000003 Address: 70EAA91E93"),
+ * and decrypts pages on fault. Online: GameNative/proton-wine PR #47 and GameNative/FEX patch 0001
+ * (Dmage22, MIT/LGPL): Blizzard's loader resumes a decrypt fault on a `jp`; they carry PF/AF in
+ * CPSR bits 26/27 both ways. Here: out to the guest the same way (xtajit64 sets the bits, unwind.h
+ * cpsr_to_eflags maps them); back WITHOUT CPSR bits, because on this port the unix syscall frame
+ * masks the cpsr with cpsr_user_mask (bit 27 lost) and writes it to the host PSTATE. Instead the
+ * x64 context's PF/AF are stashed per thread here and put into ContextAmd64 by dispatch_emulation
+ * when the resume RIP/RSP match, with reserved EFLAGS bit 15 set to tell xtajit64 they are real. */
+static LONG ios_pfaf_mode, ios_pfaf_logged;   /* 0 not read, 1 off, 2 on */
+
+static BOOL ios_pfaf_enabled(void)
+{
+    if (!ios_pfaf_mode)
+    {
+        UNICODE_STRING var, value;
+        WCHAR buffer[2];
+        RtlInitUnicodeString( &var, L"MADEIRA_EC_PFAF_KEEP" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        ios_pfaf_mode = (!RtlQueryEnvironmentVariable_U( NULL, &var, &value ) &&
+                         value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+        ERR( "[pfaf-keep] rev=pfaf-keep-2 %s\n", ios_pfaf_mode == 2 ? "on" : "off (MADEIRA_EC_PFAF_KEEP=0)" );
+    }
+    return ios_pfaf_mode == 2;
+}
+
+static void ios_pfaf_stash( const CONTEXT *context )
+{
+    struct ec_thread_state *st;
+
+    if ((context->ContextFlags & CONTEXT_AMD64_CONTROL) != CONTEXT_AMD64_CONTROL || !ios_pfaf_enabled()) return;
+    st = ec_state();
+    if (st == &ec_state_fallback) return;   /* not an EC thread */
+    /* an alertable resume can run an APC first, whose own NtContinue carries the same rip/rsp but
+     * PF/AF lost in the ARM round trip: keep the first, real values */
+    if (st->pfaf_valid && st->pfaf_rip == context->Rip && st->pfaf_rsp == context->Rsp) return;
+    st->pfaf_rip = context->Rip;
+    st->pfaf_rsp = context->Rsp;
+    st->pfaf_bits = context->EFlags & 0x14;
+    st->pfaf_valid = 1;
+}
+
+/* dispatch_emulation: the thread resumes x64 code from this context */
+static void ios_pfaf_apply( CONTEXT *context )
+{
+    struct ec_thread_state *st;
+
+    if (ios_pfaf_mode != 2) return;
+    st = ec_state();
+    if (st == &ec_state_fallback || !st->pfaf_valid) return;
+    st->pfaf_valid = 0;
+    if (st->pfaf_rip != context->Rip || st->pfaf_rsp != context->Rsp) return;
+    context->EFlags = (context->EFlags & ~0x14) | st->pfaf_bits | 0x8000;   /* bit 15: PF/AF valid */
+    if (st->pfaf_bits)
+    {
+        LONG n = InterlockedIncrement( &ios_pfaf_logged );
+        if (n <= 16 || !(n % 5000))
+            ERR( "[pfaf-keep] resume rip=%p with PF/AF=%lx n=%ld\n", (void *)context->Rip, st->pfaf_bits, n );
+    }
+}
+
+/* madeira [dr-pass] (env MADEIRA_EC_DEBUG_REGS = 0 turns it off). rev=dr-pass-1.
+ *
+ * x64 debug registers (Dr0-Dr3, Dr6, Dr7) for emulated code. context_x64_to_arm() has nowhere to
+ * put them, so until now a SetThreadContext / NtContinue with CONTEXT_DEBUG_REGISTERS silently
+ * dropped them and a GetThreadContext or an exception context returned whatever was in memory.
+ * FEX keeps them in its per-thread state and already turns instruction breakpoints into
+ * EXCEPTION_SINGLE_STEP; this hands them over (xtajit64 BTCpu64IosDebugRegs). Current thread
+ * only; another thread's debug registers are logged, not applied.
+ * Online: FEX #6099 ("needs Debug Register support" for the Overwatch loader on ARM64EC),
+ * MetalSharp-Wine 4614051 (passes them on NtContinue / NtSetContextThread / NtGetContextThread).
+ * Our own code. */
+static LONG ios_dr_mode, ios_dr_logged;   /* mode: 0 not read, 1 off, 2 on */
+
+static BOOL ios_dr_enabled(void)
+{
+    if (!ios_dr_mode)
+    {
+        UNICODE_STRING var, value;
+        WCHAR buffer[2];
+        RtlInitUnicodeString( &var, L"MADEIRA_EC_DEBUG_REGS" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        ios_dr_mode = (!RtlQueryEnvironmentVariable_U( NULL, &var, &value ) &&
+                       value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+        ERR( "[dr-pass] rev=dr-pass-1 %s, xtajit64 export %s\n", ios_dr_mode == 2 ? "on" : "off (MADEIRA_EC_DEBUG_REGS=0)",
+             pBTCpu64IosDebugRegs ? "found" : "missing" );
+    }
+    return ios_dr_mode == 2 && pBTCpu64IosDebugRegs;
+}
+
+static BOOL ios_dr_log_ok(void)
+{
+    LONG n = InterlockedIncrement( &ios_dr_logged );
+    return n <= 32 || !(n % 1000);
+}
+
+static BOOL ios_dr_is_self( HANDLE handle )
+{
+    THREAD_BASIC_INFORMATION tbi;
+
+    if (handle == GetCurrentThread()) return TRUE;
+    if (NtQueryInformationThread( handle, ThreadBasicInformation, &tbi, sizeof(tbi), NULL )) return FALSE;
+    return tbi.ClientId.UniqueThread == NtCurrentTeb()->ClientId.UniqueThread;
+}
+
+/* the x64 context's debug registers -> FEX, for the current thread */
+static void ios_dr_apply( const CONTEXT *context, const char *why )
+{
+    ULONG64 regs[6], old[6];
+
+    if ((context->ContextFlags & CONTEXT_AMD64_DEBUG_REGISTERS) != CONTEXT_AMD64_DEBUG_REGISTERS) return;
+    if (!ios_dr_enabled()) return;
+    regs[0] = context->Dr0; regs[1] = context->Dr1; regs[2] = context->Dr2; regs[3] = context->Dr3;
+    regs[4] = context->Dr6; regs[5] = context->Dr7;
+    if (!pBTCpu64IosDebugRegs( 0, old )) return;
+    if (!memcmp( regs, old, sizeof(regs) )) return;
+    pBTCpu64IosDebugRegs( 1, regs );
+    if (ios_dr_log_ok())
+        ERR( "[dr-pass] %s tid=%04lx rip=%p dr0=%p dr1=%p dr2=%p dr3=%p dr6=%p dr7=%p (was dr7=%p) eflags=%08lx\n",
+             why, HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ), (void *)context->Rip,
+             (void *)regs[0], (void *)regs[1], (void *)regs[2], (void *)regs[3], (void *)regs[4], (void *)regs[5],
+             (void *)old[5], (ULONG)context->EFlags );
+}
+
+/* x86 RF (resume flag) is not emulated: resuming ON an enabled instruction breakpoint with RF set
+ * would fire it again. Logged so a loop shows up in the log. */
+static void ios_dr_check_rf( const CONTEXT *context )
+{
+    ULONG64 regs[6];
+    int i;
+
+    if (!(context->EFlags & 0x10000) || !ios_dr_enabled() || !pBTCpu64IosDebugRegs( 0, regs ) || !(regs[5] & 0xff)) return;
+    for (i = 0; i < 4; i++)
+        if (((regs[5] >> (2 * i)) & 3) && !((regs[5] >> (16 + 4 * i)) & 3) && regs[i] == context->Rip && ios_dr_log_ok())
+            ERR( "[dr-pass] RF resume on breakpoint %d at %p: RF is not emulated, it will fire again\n", i, (void *)context->Rip );
+}
+
+/* FEX -> the x64 context, for the current thread */
+static void ios_dr_fill( CONTEXT *context )
+{
+    ULONG64 regs[6];
+
+    if (!ios_dr_enabled() || !pBTCpu64IosDebugRegs( 0, regs )) return;
+    context->Dr0 = regs[0]; context->Dr1 = regs[1]; context->Dr2 = regs[2]; context->Dr3 = regs[3];
+    context->Dr6 = regs[4]; context->Dr7 = regs[5];
+    context->ContextFlags |= CONTEXT_AMD64_DEBUG_REGISTERS;
+}
+
 NTSTATUS SYSCALL_API NtContinue( CONTEXT *context, BOOLEAN alertable )
 {
     ARM64_NT_CONTEXT arm_ctx;
     NTSTATUS status;
 
     ios_sp_continue( context, alertable );   /* madeira-bcd [subpage-sweep] */
+    ios_dr_apply( context, "continue" );     /* madeira [dr-pass] */
+    ios_pfaf_stash( context );               /* madeira [pfaf-keep] */
+    ios_dr_check_rf( context );
 
     if ((status = context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context ))) return status;
     return syscall_NtContinue( &arm_ctx, alertable );
@@ -1778,6 +1944,9 @@ NTSTATUS SYSCALL_API NtContinueEx( CONTEXT *context, KCONTINUE_ARGUMENT *args )
     /* [subpage-sweep]; a value <= 0xff is the legacy BOOLEAN alertable form */
     ios_sp_continue( context, (ULONG_PTR)args <= 0xff ? (ULONG_PTR)args != 0
                                                       : (args->ContinueFlags & 1 /* KCONTINUE_FLAG_TEST_ALERT */) != 0 );
+    ios_dr_apply( context, "continue-ex" );  /* madeira [dr-pass] */
+    ios_pfaf_stash( context );               /* madeira [pfaf-keep] */
+    ios_dr_check_rf( context );
 
     if ((status = context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context ))) return status;
     return syscall_NtContinueEx( &arm_ctx, args );
@@ -2229,8 +2398,18 @@ NTSTATUS SYSCALL_API NtGetContextThread( HANDLE handle, CONTEXT *context )
     }
 
     status = syscall_NtGetContextThread( handle, &arm_ctx );
-    if (!status) context_arm_to_x64( (ARM64EC_NT_CONTEXT *)context, &arm_ctx,
-                                     ctx_flags_arm_to_x64( arm_ctx.ContextFlags ) | (context->ContextFlags & CONTEXT_AMD64_XSTATE));
+    if (!status)
+    {
+        ULONG want = context->ContextFlags;   /* madeira [dr-pass] */
+        context_arm_to_x64( (ARM64EC_NT_CONTEXT *)context, &arm_ctx,
+                            ctx_flags_arm_to_x64( arm_ctx.ContextFlags ) | (context->ContextFlags & CONTEXT_AMD64_XSTATE));
+        if ((want & CONTEXT_AMD64_DEBUG_REGISTERS) == CONTEXT_AMD64_DEBUG_REGISTERS && ios_dr_enabled())
+        {
+            if (ios_dr_is_self( handle )) ios_dr_fill( context );
+            else if (ios_dr_log_ok())
+                ERR( "[dr-pass] get of another thread's debug registers (handle %p) not filled\n", handle );
+        }
+    }
 
     /* ml715: WHAT THE CALLER ACTUALLY RECEIVES.
      *
@@ -2332,6 +2511,86 @@ static BOOL ios_map_exec_view_enabled( void )
     return mode == 2;
 }
 
+/* Madeira ec-raw-image-metadata (Black Ops III, 0.2.79 run).
+ *
+ * An ARM64EC (or ARM64X) image's code reaches the emulator only through the
+ * __os_arm64x_* pointer slots named in its CHPE metadata: every exit thunk,
+ * indirect call and entry-thunk return loads one of them. Only the loader fills
+ * them (update_load_config -> arm64ec_update_hybrid_metadata). An application that
+ * maps an image section itself, without the loader, gets a view whose slots are all
+ * 0, so its first outgoing call or return jumps to address 0. Black Ops III's
+ * protector does exactly that with gdi32.dll (Wine bug 48171): the 0.2.79 run logs
+ * "[map-notify] SKIP (no ArbitraryUserPointer) addr=0000000071ED590000" and then
+ * "Unhandled exception code c0000005 flags 0 addr 0x0" in gdi32.dll+0x706a0.
+ * On x64 Windows gdi32 is plain x64 with nothing to fill, so such a copy works.
+ *
+ * Fill the slots for views that were mapped without the loader, with the same
+ * values the loader writes (they are process-wide, not per module). Loader views
+ * carry an ArbitraryUserPointer and are left to update_load_config.
+ * The idea was found in DroidDeck-Proton PR #34 (BSD-3-Clause repo), which copies
+ * the slots from the loaded instance in unix virtual.c; this is our own code and
+ * fills them directly instead. Off: env MADEIRA_EC_RAW_IMAGE_METADATA=0. */
+static BOOL ios_ec_raw_image_metadata_enabled( void )
+{
+    static LONG mode;  /* 0 not read yet, 1 off, 2 on (default) */
+
+    if (!mode)
+    {
+        UNICODE_STRING name, value;
+        WCHAR buffer[2];
+
+        RtlInitUnicodeString( &name, L"MADEIRA_EC_RAW_IMAGE_METADATA" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        mode = (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) &&
+                value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+    }
+    return mode == 2;
+}
+
+static void ios_fill_raw_image_metadata( HANDLE handle, void *addr, SIZE_T size )
+{
+    static LONG fill_n, skip_n;  /* separate caps, so skips cannot hide the fill line */
+    SECTION_IMAGE_INFORMATION info;
+    IMAGE_NT_HEADERS *nt;
+    IMAGE_LOAD_CONFIG_DIRECTORY *cfg;
+    ULONG cfg_size;
+    ULONG_PTR rva;
+    LONG n;
+
+    if (!ios_ec_raw_image_metadata_enabled()) return;
+    if (NtQuerySection( handle, SectionImageInformation, &info, sizeof(info), NULL )) return;
+    if (!(nt = RtlImageNtHeader( addr ))) return;
+    if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return;
+    if (nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64) return;
+    if (nt->OptionalHeader.SizeOfImage > size) goto skip;  /* partial view */
+    if (!(cfg = RtlImageDirectoryEntryToData( addr, TRUE, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, &cfg_size )))
+        goto skip;
+    cfg_size = min( cfg_size, cfg->Size );
+    if (cfg_size <= offsetof( IMAGE_LOAD_CONFIG_DIRECTORY, CHPEMetadataPointer )) goto skip;
+    if (!cfg->CHPEMetadataPointer) goto skip;  /* plain x64 image: nothing to fill */
+    /* The unix side relocates a view to image_info->map_addr and stores that base in
+     * OptionalHeader.ImageBase (upstream: the first view's base; iOS virtual_ios.c forces
+     * it to this view's own address). Either way the pointer and ImageBase move together,
+     * so the pointer is turned back into an RVA and used against THIS view. */
+    rva = cfg->CHPEMetadataPointer - nt->OptionalHeader.ImageBase;
+    if (rva >= nt->OptionalHeader.SizeOfImage ||
+        rva + sizeof(IMAGE_ARM64EC_METADATA) > nt->OptionalHeader.SizeOfImage) goto skip;
+
+    n = InterlockedIncrement( &fill_n );
+    if (n <= 16)
+        ERR( "[ec-raw-meta] #%d fill hybrid pointers in raw view %p (size %p, metadata rva %lx)"
+             " (MADEIRA_EC_RAW_IMAGE_METADATA=0 turns this off)\n",
+             (int)n, addr, (void *)size, (unsigned long)rva );
+    arm64ec_update_hybrid_metadata( addr, nt, (const IMAGE_ARM64EC_METADATA *)((char *)addr + rva) );
+    return;
+
+skip:
+    n = InterlockedIncrement( &skip_n );
+    if (n <= 16) ERR( "[ec-raw-meta] #%d no fill for x64 image view %p (size %p)\n", (int)n, addr, (void *)size );
+}
+
 static void notify_map_view_of_section( HANDLE handle, void *addr, SIZE_T size, ULONG alloc,
                                         ULONG protect, NTSTATUS *ret_status )
 {
@@ -2379,6 +2638,7 @@ static void notify_map_view_of_section( HANDLE handle, void *addr, SIZE_T size, 
         }
         if (skip_aup < 20)
         { skip_aup++; ERR( "[map-notify] SKIP (no ArbitraryUserPointer) addr=%p size=%p\n", addr, (void *)size ); }
+        ios_fill_raw_image_metadata( handle, addr, size );
         return;
     }
     if (NtQuerySection( handle, SectionImageInformation, &info, sizeof(info), NULL ))
@@ -2735,6 +2995,13 @@ NTSTATUS SYSCALL_API NtRaiseException( EXCEPTION_RECORD *rec, CONTEXT *context, 
     NTSTATUS status;
 
     if ((status = context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context ))) return status;
+    /* madeira [pfaf-keep]: carry PF/AF to the handler of a raise from x64 context (e.g. [subpage-sweep]'s
+     * read AVs); bit 26 survives the unix frame's cpsr_user_mask, bit 27 (AF) does not. */
+    if (ios_pfaf_enabled() && (context->ContextFlags & CONTEXT_AMD64_CONTROL) == CONTEXT_AMD64_CONTROL)
+    {
+        if (context->EFlags & 0x04) arm_ctx.Cpsr |= 0x04000000;
+        if (context->EFlags & 0x10) arm_ctx.Cpsr |= 0x08000000;
+    }
     return syscall_NtRaiseException( rec, &arm_ctx, first_chance );
 }
 
@@ -2764,6 +3031,17 @@ NTSTATUS SYSCALL_API NtSetContextThread( HANDLE handle, const CONTEXT *context )
     NTSTATUS status;
 
     if ((status = context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context ))) return status;
+    /* madeira [dr-pass] */
+    if ((context->ContextFlags & CONTEXT_AMD64_DEBUG_REGISTERS) == CONTEXT_AMD64_DEBUG_REGISTERS && ios_dr_enabled())
+    {
+        if (ios_dr_is_self( handle )) ios_dr_apply( context, "set-self" );
+        else if ((context->Dr7 & 0xff) && ios_dr_log_ok())
+            ERR( "[dr-pass] set of another thread's debug registers (handle %p dr0=%p dr7=%p) not applied\n",
+                 handle, (void *)context->Dr0, (void *)context->Dr7 );
+    }
+    if (ios_pfaf_enabled() && (context->ContextFlags & CONTEXT_AMD64_CONTROL) == CONTEXT_AMD64_CONTROL &&
+        ios_dr_is_self( handle ))
+        ios_pfaf_stash( context );   /* madeira [pfaf-keep] */
     return syscall_NtSetContextThread( handle, &arm_ctx );
 }
 
@@ -4376,6 +4654,7 @@ void dispatch_emulation( ARM64_NT_CONTEXT *arm_ctx )
     struct xcontext *context = (void *)get_arm64ec_cpu_area()->ContextAmd64;
 
     init_xcontext( context, arm_ctx );
+    ios_pfaf_apply( (CONTEXT *)&context->c );   /* madeira [pfaf-keep] */
     pBeginSimulation();
 }
 __ASM_GLOBAL_FUNC( "#KiUserEmulationDispatcher",
@@ -4462,6 +4741,7 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD 
     ios_xr_record( rec, arm_ctx->Sp );   /* madeira-bcd [exc-ring], before note_av so the arm is not counted */
     if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION) ios_sp_note_av( rec, arm_ctx->Sp );   /* madeira-bcd [subpage-sweep] */
     init_xcontext( context, arm_ctx );
+    ios_dr_fill( (CONTEXT *)&context->c );   /* madeira [dr-pass]: real x64 exception contexts carry Dr0-Dr7 */
     /* rtcs-diag: the first 6 non-syscall exceptions whose hook pointer is NULL or differs from the value stored at init. */
     if (rtcs_diag_enabled() && (!pResetToConsistentState || (void *)pResetToConsistentState != rtcs_diag_init) &&
         rec->ExceptionCode != STATUS_EMULATION_SYSCALL && rtcs_diag_hits < 6 && InterlockedIncrement( &rtcs_diag_hits ) <= 6)

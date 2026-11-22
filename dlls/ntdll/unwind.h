@@ -75,6 +75,12 @@ static inline UINT cpsr_to_eflags( UINT cpsr )
     if (cpsr & 0x20000000) ret |= 0x0001;  /* carry */
     if (cpsr & 0x40000000) ret |= 0x0040;  /* zero */
     if (cpsr & 0x80000000) ret |= 0x0080;  /* negative */
+    /* madeira [pfaf-keep]: xtajit64 puts x86 PF/AF in the RES0 bits 26/27 of contexts it hands to
+     * the guest, and ntdll's NtRaiseException wrapper sets them from an x64 context (both only with
+     * MADEIRA_EC_PFAF_KEEP on). eflags_to_cpsr does not
+     * map them back on purpose: the way back is the per-thread stash in signal_arm64ec.c. */
+    if (cpsr & 0x04000000) ret |= 0x0004;  /* parity */
+    if (cpsr & 0x08000000) ret |= 0x0010;  /* aux carry */
     return ret;
 }
 
