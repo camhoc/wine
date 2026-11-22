@@ -2591,6 +2591,64 @@ skip:
     if (n <= 16) ERR( "[ec-raw-meta] #%d no fill for x64 image view %p (size %p)\n", (int)n, addr, (void *)size );
 }
 
+/* Madeira section-views (Overwatch 2, 0.2.82 run). Ported from MetalSharp-Wine
+ * patches/wine/0132 (Avery Felts, AGPL-3.0; idea also in GameNative's FEX patch 0001/0003
+ * and proton-wine #47). Overwatch_loader.dll re-maps itself as a pagefile-backed section:
+ * an RW alias at 70D0DC0000 and RX views at its base, and our log shows neither reaches
+ * the emulator ("[map-notify] SKIP (no ArbitraryUserPointer) addr=00000070D0DC0000
+ * size=0000000002440000"). A write through the RW alias changes code FEX translated from
+ * the RX view without any fault FEX can see, so the stale translation keeps running.
+ * Hand every view of a DATA section (not an image) to the emulator with its section handle
+ * and offset; xtajit64 groups views of one section and checks their code per instruction.
+ * Image sections and every existing path below are unchanged. MADEIRA_EC_SECTION_VIEWS=0
+ * turns it off. */
+static BOOL ios_section_views_enabled( void )
+{
+    static LONG mode; /* 0 not read, 1 off, 2 on */
+
+    if (!mode)
+    {
+        static const WCHAR nameW[] = {'M','A','D','E','I','R','A','_','E','C','_','S','E','C','T','I','O','N','_','V','I','E','W','S',0};
+        WCHAR buffer[8];
+        UNICODE_STRING name, value;
+
+        RtlInitUnicodeString( &name, nameW );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        mode = (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) &&
+                value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+        ERR( "[section-views] rev=section-views-1 %s\n", mode == 2 ? "on" : "off (MADEIRA_EC_SECTION_VIEWS=0)" );
+    }
+    return mode == 2;
+}
+
+static void ios_notify_data_section_view( HANDLE handle, void *addr, SIZE_T size, ULONG alloc,
+                                          ULONG protect, const LARGE_INTEGER *offset )
+{
+    SECTION_IMAGE_INFORMATION info;
+    NTSTATUS status;
+    static LONG logged;
+
+    if (!pNotifyMapViewOfSection || !handle || !addr || !size) return;
+    if (!ios_section_views_enabled()) return;
+    /* only a section the server says is not an image; any other failure (e.g. no SECTION_QUERY
+     * access on an image handle) keeps the old behaviour */
+    status = NtQuerySection( handle, SectionImageInformation, &info, sizeof(info), NULL );
+    if (status != STATUS_SECTION_NOT_IMAGE)
+    {
+        static LONG odd;
+        if (status && InterlockedIncrement( &odd ) <= 8)
+            ERR( "[section-views] view addr=%p size=%p not sent: NtQuerySection status %x\n", addr, (void *)size, (int)status );
+        return;
+    }
+    if (InterlockedIncrement( &logged ) <= 32)
+        ERR( "[section-views] data view addr=%p size=%p offset=%s prot=%x\n", addr, (void *)size,
+             wine_dbgstr_longlong( offset ? offset->QuadPart : 0 ), protect );
+    /* xtajit64 always answers STATUS_SUCCESS for a data view; never unmap on its answer. */
+    pNotifyMapViewOfSection( handle, addr, (void *)(ULONG_PTR)(offset ? offset->QuadPart : 0), size, alloc, protect );
+}
+
 static void notify_map_view_of_section( HANDLE handle, void *addr, SIZE_T size, ULONG alloc,
                                         ULONG protect, NTSTATUS *ret_status )
 {
@@ -2804,6 +2862,7 @@ NTSTATUS SYSCALL_API NtMapViewOfSection( HANDLE handle, HANDLE process, PVOID *a
                             is_cur, area, insc_before, entered );
         if (entered)
         {
+            ios_notify_data_section_view( handle, *addr_ptr, *size_ptr, alloc_type, protect, offset );
             notify_map_view_of_section( handle, *addr_ptr, *size_ptr, alloc_type, protect, &status );
             leave_syscall_callback();
         }
@@ -2833,6 +2892,7 @@ NTSTATUS SYSCALL_API NtMapViewOfSectionEx( HANDLE handle, HANDLE process, PVOID 
                             is_cur, area, insc_before, entered );
         if (entered)
         {
+            ios_notify_data_section_view( handle, *addr_ptr, *size_ptr, alloc_type, protect, offset );
             notify_map_view_of_section( handle, *addr_ptr, *size_ptr, alloc_type, protect, &status );
             leave_syscall_callback();
         }
