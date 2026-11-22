@@ -2077,6 +2077,55 @@ static RUNTIME_FUNCTION *find_function_info( ULONG_PTR pc, ULONG_PTR base,
 }
 
 
+#ifdef __arm64ec__
+/* madeira [crashmailer-dump] (signal_arm64ec.c): unwinds the game makes from, or right after, an exception
+ * handler, with a check of the nonvolatile registers they restore. Log only. */
+extern int ios_cmd_unwind_pre( ULONG kind, ULONG_PTR base, ULONG_PTR pc, const CONTEXT *context );
+extern void ios_cmd_unwind_post( int tok, const CONTEXT *context, NTSTATUS status, const KNONVOLATILE_CONTEXT_POINTERS *ptrs,
+                                 ULONG_PTR target, ULONG_PTR frame );
+static NTSTATUS WINAPI rtl_virtual_unwind2_x64( ULONG type, ULONG_PTR base, ULONG_PTR pc,
+                                                RUNTIME_FUNCTION *function, CONTEXT *context,
+                                                BOOLEAN *mach_frame_unwound, void **data,
+                                                ULONG_PTR *frame_ret, KNONVOLATILE_CONTEXT_POINTERS *ctx_ptr,
+                                                ULONG_PTR *limit_low, ULONG_PTR *limit_high,
+                                                PEXCEPTION_ROUTINE *handler_ret, ULONG flags );
+
+/**********************************************************************
+ *              RtlVirtualUnwind2   (NTDLL.@)
+ */
+NTSTATUS WINAPI RtlVirtualUnwind2( ULONG type, ULONG_PTR base, ULONG_PTR pc,
+                                   RUNTIME_FUNCTION *function, CONTEXT *context,
+                                   BOOLEAN *mach_frame_unwound, void **data,
+                                   ULONG_PTR *frame_ret, KNONVOLATILE_CONTEXT_POINTERS *ctx_ptr,
+                                   ULONG_PTR *limit_low, ULONG_PTR *limit_high,
+                                   PEXCEPTION_ROUTINE *handler_ret, ULONG flags )
+{
+    KNONVOLATILE_CONTEXT_POINTERS ptrs;
+    NTSTATUS status;
+    unsigned int i;
+    int tok = ios_cmd_unwind_pre( 1, base, pc, context );
+
+    if (tok < 0) return rtl_virtual_unwind2_x64( type, base, pc, function, context, mach_frame_unwound, data,
+                                                 frame_ret, ctx_ptr, limit_low, limit_high, handler_ret, flags );
+    /* our own pointer block, so the check also runs when the caller passes none; the caller's gets the
+     * entries the unwind filled, as it would have */
+    memset( &ptrs, 0, sizeof(ptrs) );
+    status = rtl_virtual_unwind2_x64( type, base, pc, function, context, mach_frame_unwound, data,
+                                      frame_ret, &ptrs, limit_low, limit_high, handler_ret, flags );
+    if (ctx_ptr)
+    {
+        for (i = 0; i < 16; i++)
+        {
+            if (ptrs.IntegerContext[i]) ctx_ptr->IntegerContext[i] = ptrs.IntegerContext[i];
+            if (ptrs.FloatingContext[i]) ctx_ptr->FloatingContext[i] = ptrs.FloatingContext[i];
+        }
+    }
+    ios_cmd_unwind_post( tok, context, status, &ptrs, 0, frame_ret ? *frame_ret : 0 );
+    return status;
+}
+#define RtlVirtualUnwind2 rtl_virtual_unwind2_x64
+#endif
+
 /**********************************************************************
  *              RtlVirtualUnwind2   (NTDLL.@)
  */
@@ -2322,6 +2371,9 @@ NTSTATUS WINAPI RtlVirtualUnwind2( ULONG type, ULONG_PTR base, ULONG_PTR pc,
     *data = &handler_data->handler + 1;
     return STATUS_SUCCESS;
 }
+#ifdef __arm64ec__
+#undef RtlVirtualUnwind2   /* madeira [crashmailer-dump]: RtlVirtualUnwind goes through the wrapper above */
+#endif
 
 
 /**********************************************************************

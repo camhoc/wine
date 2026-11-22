@@ -184,6 +184,12 @@ static inline LONG call_vectored_handler( EXCEPTION_POINTERS *ptr, PVECTORED_EXC
 }
 #endif
 
+#ifdef __arm64ec__
+/* madeira [crashmailer-dump] (signal_arm64ec.c): which handler took each exception */
+extern LONG ios_cmd_handler( const EXCEPTION_RECORD *rec, ULONG kind, const void *handler, LONG ret, int phase );
+extern void ios_cmd_internal_leave( LONG old );
+#endif
+
 /**********************************************************************
  *           call_vectored_handlers
  *
@@ -249,7 +255,16 @@ static LONG call_vectored_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
          * 0xf8 an ARM64_NT_CONTEXT holds Lr, and at Rsp's 0x98 it holds X19). */
         CONTEXT veh_saved = *context;
 #endif
+#ifdef __arm64ec__
+        {
+            LONG cmd_saved = ios_cmd_handler( rec, 1, func, 0, 0 );   /* madeira [crashmailer-dump] */
+            ret = call_vectored_handler( &except_ptrs, func );
+            ios_cmd_handler( rec, 1, func, ret, 1 );
+            ios_cmd_internal_leave( cmd_saved );
+        }
+#else
         ret = call_vectored_handler( &except_ptrs, func );
+#endif
 #ifdef __arm64ec__
         if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION)
         {

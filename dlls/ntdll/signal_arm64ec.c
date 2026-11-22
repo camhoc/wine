@@ -63,6 +63,7 @@ static void     (WINAPI *pBTCpu64IosSetMonoBridge)(unsigned long long);  /* ml64
 static unsigned int (WINAPI *pBTCpu64IosReleaseThreadHolds)(void*, unsigned long long*, unsigned int*, unsigned int*);
 static void     (WINAPI *pBTCpu64NotifyMemoryDirty)(void*,SIZE_T);
 static unsigned int (WINAPI *pBTCpu64IosDebugRegs)(unsigned int,ULONG64*);  /* madeira [dr-pass]; iOS-only */
+static unsigned int (WINAPI *pBTCpu64IosCrashMailerData)(unsigned int,void*,unsigned int);  /* madeira [crashmailer-dump]; iOS-only */
 static void     (WINAPI *pBTCpu64NotifyReadFile)(HANDLE,void*,SIZE_T,BOOL,NTSTATUS);
 static void     (WINAPI *pBeginSimulation)(void);
 static void     (WINAPI *pFlushInstructionCacheHeavy)(const void*,SIZE_T);
@@ -866,6 +867,7 @@ NTSTATUS arm64ec_process_init_dispatchers( HMODULE module )
                                       RtlFindExportedRoutineByName( module, #name ), metadata )
     GET_PTR( BTCpu64FlushInstructionCache );
     GET_PTR( BTCpu64IosAddAliasMapping );  /* iOS-only; NULL on non-iOS hosts. */
+    GET_PTR( BTCpu64IosCrashMailerData );  /* madeira [crashmailer-dump]; iOS-only, NULL elsewhere. */
     GET_PTR( BTCpu64IosDebugRegs );  /* madeira [dr-pass]; iOS-only, NULL elsewhere. */
     GET_PTR( BTCpu64IosReleaseThreadHolds );  /* iOS-only; ml618 leaked-hold release. */
     GET_PTR( BTCpu64IosSetMonoBridge );  /* iOS-only; ml648 Mono backpatcher bridge. */
@@ -1189,7 +1191,7 @@ DEFINE_SYSCALL(NtConvertBetweenAuxiliaryCounterAndPerformanceCounter, (ULONG fla
 DEFINE_SYSCALL(NtCreateDebugObject, (HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr, ULONG flags))
 DEFINE_SYSCALL(NtCreateDirectoryObject, (HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr))
 DEFINE_WRAPPED_SYSCALL(NtCreateEvent, (HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr, EVENT_TYPE type, BOOLEAN state))
-DEFINE_SYSCALL(NtCreateFile, (HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr, IO_STATUS_BLOCK *io, LARGE_INTEGER *alloc_size, ULONG attributes, ULONG sharing, ULONG disposition, ULONG options, void *ea_buffer, ULONG ea_length))
+DEFINE_WRAPPED_SYSCALL(NtCreateFile, (HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr, IO_STATUS_BLOCK *io, LARGE_INTEGER *alloc_size, ULONG attributes, ULONG sharing, ULONG disposition, ULONG options, void *ea_buffer, ULONG ea_length))
 DEFINE_SYSCALL(NtCreateIoCompletion, (HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr, ULONG threads))
 DEFINE_SYSCALL(NtCreateJobObject, (HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr))
 DEFINE_SYSCALL(NtCreateKey, (HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr, ULONG index, const UNICODE_STRING *class, ULONG options, ULONG *dispos))
@@ -1211,7 +1213,7 @@ DEFINE_SYSCALL(NtCreateThreadEx, (HANDLE *handle, ACCESS_MASK access, OBJECT_ATT
 DEFINE_SYSCALL(NtCreateTimer, (HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr, TIMER_TYPE type))
 DEFINE_SYSCALL(NtCreateToken, (HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr, TOKEN_TYPE type, LUID *token_id, LARGE_INTEGER *expire, TOKEN_USER *user, TOKEN_GROUPS *groups, TOKEN_PRIVILEGES *privs, TOKEN_OWNER *owner, TOKEN_PRIMARY_GROUP *group, TOKEN_DEFAULT_DACL *dacl, TOKEN_SOURCE *source))
 DEFINE_SYSCALL(NtCreateTransaction, (HANDLE *handle, ACCESS_MASK mask, OBJECT_ATTRIBUTES *obj_attr, GUID *guid, HANDLE tm, ULONG options, ULONG isol_level, ULONG isol_flags, PLARGE_INTEGER timeout, UNICODE_STRING *description))
-DEFINE_SYSCALL(NtCreateUserProcess, (HANDLE *process_handle_ptr, HANDLE *thread_handle_ptr, ACCESS_MASK process_access, ACCESS_MASK thread_access, OBJECT_ATTRIBUTES *process_attr, OBJECT_ATTRIBUTES *thread_attr, ULONG process_flags, ULONG thread_flags, RTL_USER_PROCESS_PARAMETERS *params, PS_CREATE_INFO *info, PS_ATTRIBUTE_LIST *ps_attr))
+DEFINE_WRAPPED_SYSCALL(NtCreateUserProcess, (HANDLE *process_handle_ptr, HANDLE *thread_handle_ptr, ACCESS_MASK process_access, ACCESS_MASK thread_access, OBJECT_ATTRIBUTES *process_attr, OBJECT_ATTRIBUTES *thread_attr, ULONG process_flags, ULONG thread_flags, RTL_USER_PROCESS_PARAMETERS *params, PS_CREATE_INFO *info, PS_ATTRIBUTE_LIST *ps_attr))
 DEFINE_SYSCALL(NtDebugActiveProcess, (HANDLE process, HANDLE debug))
 DEFINE_SYSCALL(NtDebugContinue, (HANDLE handle, CLIENT_ID *client, NTSTATUS status))
 DEFINE_WRAPPED_SYSCALL(NtDelayExecution, (BOOLEAN alertable, const LARGE_INTEGER *timeout))
@@ -1298,8 +1300,8 @@ DEFINE_SYSCALL(NtQueryFullAttributesFile, (const OBJECT_ATTRIBUTES *attr, FILE_N
 DEFINE_SYSCALL(NtQueryInformationAtom, (RTL_ATOM atom, ATOM_INFORMATION_CLASS class, void *ptr, ULONG size, ULONG *retsize))
 DEFINE_SYSCALL(NtQueryInformationFile, (HANDLE handle, IO_STATUS_BLOCK *io, void *ptr, ULONG len, FILE_INFORMATION_CLASS class))
 DEFINE_SYSCALL(NtQueryInformationJobObject, (HANDLE handle, JOBOBJECTINFOCLASS class, void *info, ULONG len, ULONG *ret_len))
-DEFINE_SYSCALL(NtQueryInformationProcess, (HANDLE handle, PROCESSINFOCLASS class, void *info, ULONG size, ULONG *ret_len))
-DEFINE_SYSCALL(NtQueryInformationThread, (HANDLE handle, THREADINFOCLASS class, void *data, ULONG length, ULONG *ret_len))
+DEFINE_WRAPPED_SYSCALL(NtQueryInformationProcess, (HANDLE handle, PROCESSINFOCLASS class, void *info, ULONG size, ULONG *ret_len))
+DEFINE_WRAPPED_SYSCALL(NtQueryInformationThread, (HANDLE handle, THREADINFOCLASS class, void *data, ULONG length, ULONG *ret_len))
 DEFINE_SYSCALL(NtQueryInformationToken, (HANDLE token, TOKEN_INFORMATION_CLASS class, void *info, ULONG length, ULONG *retlen))
 DEFINE_SYSCALL(NtQueryInstallUILanguage, (LANGID *lang))
 DEFINE_SYSCALL(NtQueryIoCompletion, (HANDLE handle, IO_COMPLETION_INFORMATION_CLASS class, void *buffer, ULONG len, ULONG *ret_len))
@@ -1307,7 +1309,7 @@ DEFINE_SYSCALL(NtQueryKey, (HANDLE handle, KEY_INFORMATION_CLASS info_class, voi
 DEFINE_SYSCALL(NtQueryLicenseValue, (const UNICODE_STRING *name, ULONG *type, void *data, ULONG length, ULONG *retlen))
 DEFINE_SYSCALL(NtQueryMultipleValueKey, (HANDLE key, KEY_MULTIPLE_VALUE_INFORMATION *info, ULONG count, void *buffer, ULONG length, ULONG *retlen))
 DEFINE_SYSCALL(NtQueryMutant, (HANDLE handle, MUTANT_INFORMATION_CLASS class, void *info, ULONG len, ULONG *ret_len))
-DEFINE_SYSCALL(NtQueryObject, (HANDLE handle, OBJECT_INFORMATION_CLASS info_class, void *ptr, ULONG len, ULONG *used_len))
+DEFINE_WRAPPED_SYSCALL(NtQueryObject, (HANDLE handle, OBJECT_INFORMATION_CLASS info_class, void *ptr, ULONG len, ULONG *used_len))
 DEFINE_SYSCALL(NtQueryPerformanceCounter, (LARGE_INTEGER *counter, LARGE_INTEGER *frequency))
 DEFINE_SYSCALL(NtQuerySection, (HANDLE handle, SECTION_INFORMATION_CLASS class, void *ptr, SIZE_T size, SIZE_T *ret_size))
 DEFINE_SYSCALL(NtQuerySecurityObject, (HANDLE handle, SECURITY_INFORMATION info, PSECURITY_DESCRIPTOR descr, ULONG length, ULONG *retlen))
@@ -1316,12 +1318,12 @@ DEFINE_SYSCALL(NtQuerySymbolicLinkObject, (HANDLE handle, UNICODE_STRING *target
 DEFINE_SYSCALL(NtQuerySystemEnvironmentValue, (UNICODE_STRING *name, WCHAR *buffer, ULONG length, ULONG *retlen))
 DEFINE_SYSCALL(NtQuerySystemEnvironmentValueEx, (UNICODE_STRING *name, GUID *vendor, void *buffer, ULONG *retlen, ULONG *attrib))
 DEFINE_WRAPPED_SYSCALL(NtQuerySystemInformation, (SYSTEM_INFORMATION_CLASS class, void *info, ULONG size, ULONG *ret_size))
-DEFINE_SYSCALL(NtQuerySystemInformationEx, (SYSTEM_INFORMATION_CLASS class, void *query, ULONG query_len, void *info, ULONG size, ULONG *ret_size))
+DEFINE_WRAPPED_SYSCALL(NtQuerySystemInformationEx, (SYSTEM_INFORMATION_CLASS class, void *query, ULONG query_len, void *info, ULONG size, ULONG *ret_size))
 DEFINE_SYSCALL(NtQuerySystemTime, (LARGE_INTEGER *time))
 DEFINE_SYSCALL(NtQueryTimer, (HANDLE handle, TIMER_INFORMATION_CLASS class, void *info, ULONG len, ULONG *ret_len))
 DEFINE_SYSCALL(NtQueryTimerResolution, (ULONG *min_res, ULONG *max_res, ULONG *current_res))
 DEFINE_SYSCALL(NtQueryValueKey, (HANDLE handle, const UNICODE_STRING *name, KEY_VALUE_INFORMATION_CLASS info_class, void *info, DWORD length, DWORD *result_len))
-DEFINE_SYSCALL(NtQueryVirtualMemory, (HANDLE process, LPCVOID addr, MEMORY_INFORMATION_CLASS info_class, PVOID buffer, SIZE_T len, SIZE_T *res_len))
+DEFINE_WRAPPED_SYSCALL(NtQueryVirtualMemory, (HANDLE process, LPCVOID addr, MEMORY_INFORMATION_CLASS info_class, PVOID buffer, SIZE_T len, SIZE_T *res_len))
 DEFINE_SYSCALL(NtQueryVolumeInformationFile, (HANDLE handle, IO_STATUS_BLOCK *io, void *buffer, ULONG length, FS_INFORMATION_CLASS info_class))
 DEFINE_SYSCALL(NtQueueApcThread, (HANDLE handle, PNTAPCFUNC func, ULONG_PTR arg1, ULONG_PTR arg2, ULONG_PTR arg3))
 DEFINE_SYSCALL(NtQueueApcThreadEx, (HANDLE handle, HANDLE reserve_handle, PNTAPCFUNC func, ULONG_PTR arg1, ULONG_PTR arg2, ULONG_PTR arg3))
@@ -1365,8 +1367,8 @@ DEFINE_SYSCALL(NtSetInformationFile, (HANDLE handle, IO_STATUS_BLOCK *io, void *
 DEFINE_SYSCALL(NtSetInformationJobObject, (HANDLE handle, JOBOBJECTINFOCLASS class, void *info, ULONG len))
 DEFINE_SYSCALL(NtSetInformationKey, (HANDLE key, int class, void *info, ULONG length))
 DEFINE_SYSCALL(NtSetInformationObject, (HANDLE handle, OBJECT_INFORMATION_CLASS info_class, void *ptr, ULONG len))
-DEFINE_SYSCALL(NtSetInformationProcess, (HANDLE handle, PROCESSINFOCLASS class, void *info, ULONG size))
-DEFINE_SYSCALL(NtSetInformationThread, (HANDLE handle, THREADINFOCLASS class, const void *data, ULONG length))
+DEFINE_WRAPPED_SYSCALL(NtSetInformationProcess, (HANDLE handle, PROCESSINFOCLASS class, void *info, ULONG size))
+DEFINE_WRAPPED_SYSCALL(NtSetInformationThread, (HANDLE handle, THREADINFOCLASS class, const void *data, ULONG length))
 DEFINE_SYSCALL(NtSetInformationToken, (HANDLE token, TOKEN_INFORMATION_CLASS class, void *info, ULONG length))
 DEFINE_SYSCALL(NtSetInformationVirtualMemory, (HANDLE process, VIRTUAL_MEMORY_INFORMATION_CLASS info_class, ULONG_PTR count, PMEMORY_RANGE_ENTRY addresses, PVOID ptr, ULONG size))
 DEFINE_SYSCALL(NtSetIntervalProfile, (ULONG interval, KPROFILE_SOURCE source))
@@ -1410,6 +1412,13 @@ DEFINE_SYSCALL(NtWriteFileGather, (HANDLE file, HANDLE event, PIO_APC_ROUTINE ap
 DEFINE_SYSCALL(NtWriteRequestData, (HANDLE handle, LPC_MESSAGE *request, ULONG id, void *buffer, ULONG len, ULONG *retlen))
 DEFINE_SYSCALL(NtWriteVirtualMemory, (HANDLE process, void *addr, const void *buffer, SIZE_T size, SIZE_T *bytes_written))
 DEFINE_WRAPPED_SYSCALL(NtYieldExecution, (void))
+
+/* madeira [crashmailer-dump]: defined after [exc-ring] */
+enum { IOS_CMD_QIP = 1, IOS_CMD_QSI, IOS_CMD_QSIX, IOS_CMD_QIT, IOS_CMD_SIT, IOS_CMD_QO, IOS_CMD_CLOSE, IOS_CMD_SIP };
+static void ios_cmd_q_hook( ULONG fn, HANDLE handle, ULONG cls, NTSTATUS status, const void *data, ULONG len,
+                            const ULONG *retlen );
+static void ios_cmd_getctx( HANDLE handle, const CONTEXT *context, ULONG want, NTSTATUS status );
+void ios_cmd_continue(void);
 
 NTSTATUS SYSCALL_API NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR zero_bits,
                                               SIZE_T *size_ptr, ULONG type, ULONG protect )
@@ -2091,6 +2100,7 @@ NTSTATUS SYSCALL_API NtContinue( CONTEXT *context, BOOLEAN alertable )
     ARM64_NT_CONTEXT arm_ctx;
     NTSTATUS status;
 
+    ios_cmd_continue();                      /* madeira [crashmailer-dump]: a handler that continues is done */
     ios_sp_continue( context, alertable );   /* madeira-bcd [subpage-sweep] */
     ios_dr_apply( context, "continue" );     /* madeira [dr-pass] */
     ios_pfaf_stash( context );               /* madeira [pfaf-keep] */
@@ -2106,6 +2116,7 @@ NTSTATUS SYSCALL_API NtContinueEx( CONTEXT *context, KCONTINUE_ARGUMENT *args )
     ARM64_NT_CONTEXT arm_ctx;
     NTSTATUS status;
 
+    ios_cmd_continue();   /* madeira [crashmailer-dump] */
     /* [subpage-sweep]; a value <= 0xff is the legacy BOOLEAN alertable form */
     ios_sp_continue( context, (ULONG_PTR)args <= 0xff ? (ULONG_PTR)args != 0
                                                       : (args->ContinueFlags & 1 /* KCONTINUE_FLAG_TEST_ALERT */) != 0 );
@@ -2484,7 +2495,11 @@ NTSTATUS SYSCALL_API NtClose( HANDLE handle )
                 break;
             }
     }
-    return syscall_NtClose( handle );
+    {
+        NTSTATUS status = syscall_NtClose( handle );
+        if (status) ios_cmd_q_hook( IOS_CMD_CLOSE, handle, 0, status, NULL, 0, NULL );   /* madeira [crashmailer-dump] */
+        return status;
+    }
 }
 
 NTSTATUS SYSCALL_API NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr, ULONG type )
@@ -2548,6 +2563,7 @@ NTSTATUS SYSCALL_API NtGetContextThread( HANDLE handle, CONTEXT *context )
 {
     /* madeira [xstate-revert]: as in Wine 11.21, a CONTEXT_XSTATE request is not served
      * (the XSTATE bit is dropped from the request and from the result). */
+    const ULONG cmd_want = context->ContextFlags;   /* madeira [crashmailer-dump] */
     const ULONG xsr_want = ios_xstate_revert() ? (context->ContextFlags & ~(CONTEXT_AMD64_XSTATE & ~CONTEXT_AMD64))
                                                : context->ContextFlags;
     ARM64_NT_CONTEXT arm_ctx = { .ContextFlags = ctx_flags_x64_to_arm( xsr_want ) };
@@ -2612,6 +2628,7 @@ NTSTATUS SYSCALL_API NtGetContextThread( HANDLE handle, CONTEXT *context )
                  status ? 0 : (unsigned int)ec->ContextFlags );
         }
     }
+    ios_cmd_getctx( handle, context, cmd_want, status );   /* madeira [crashmailer-dump] */
     return status;
 }
 
@@ -3216,6 +3233,7 @@ NTSTATUS SYSCALL_API NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class, v
     NTSTATUS status = syscall_NtQuerySystemInformation( class, info, size, ret_size );
 
     if (!status && class == SystemCpuInformation && pUpdateProcessorInformation) pUpdateProcessorInformation( info );
+    ios_cmd_q_hook( IOS_CMD_QSI, NULL, class, status, info, size, ret_size );   /* madeira [crashmailer-dump] */
     return status;
 }
 
@@ -3299,15 +3317,19 @@ static struct ios_xr_ent
 {
     ULONG code, tid, tick, reps;
     ULONG_PTR addr, p0, p1, sp;
+    ULONG_PTR handler;   /* [crashmailer-dump]: the handler that took it (or the last that ran) */
+    LONG hret;
+    USHORT hkind, nh;
 } ios_xr[IOS_XR_N];
 static LONG ios_xr_mode, ios_xr_next, ios_xr_decrypt, ios_xr_printed;   /* next is used as unsigned */
 
-static void ios_xr_record( const EXCEPTION_RECORD *rec, ULONG_PTR sp )
+/* returns the ring index of the entry (or of the one it was folded into), -1 when not recorded */
+static LONG ios_xr_record( const EXCEPTION_RECORD *rec, ULONG_PTR sp )
 {
     struct ios_xr_ent *e;
     ULONG tid, i, n;
 
-    if (ios_xr_mode == 1) return;
+    if (ios_xr_mode == 1) return -1;
     if (!ios_xr_mode)
     {
         UNICODE_STRING var, value;
@@ -3318,14 +3340,14 @@ static void ios_xr_record( const EXCEPTION_RECORD *rec, ULONG_PTR sp )
         value.MaximumLength = sizeof(buffer);
         ios_xr_mode = (!RtlQueryEnvironmentVariable_U( NULL, &var, &value ) &&
                        value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
-        if (ios_xr_mode == 1) return;
+        if (ios_xr_mode == 1) return -1;
     }
-    if (rec->ExceptionCode == STATUS_EMULATION_SYSCALL) return;
+    if (rec->ExceptionCode == STATUS_EMULATION_SYSCALL) return -1;
     if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION && rec->NumberParameters >= 2 &&
         ios_sp_locked_image_page( rec->ExceptionInformation[1] & ~(ULONG_PTR)0xfff, 0, NULL ))
     {
         InterlockedIncrement( &ios_xr_decrypt );
-        return;
+        return -1;
     }
     tid = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
     n = (ULONG)ios_xr_next;
@@ -3340,7 +3362,8 @@ static void ios_xr_record( const EXCEPTION_RECORD *rec, ULONG_PTR sp )
         {
             InterlockedIncrement( (LONG *)&e->reps );
             e->tick = NtGetTickCount();
-            return;
+            e->hkind &= 0xff;   /* [crashmailer-dump]: let this repeat's handler be noted */
+            return (LONG)((n - i) % IOS_XR_N);
         }
     }
     n = (ULONG)InterlockedIncrement( &ios_xr_next ) - 1;
@@ -3353,6 +3376,10 @@ static void ios_xr_record( const EXCEPTION_RECORD *rec, ULONG_PTR sp )
     e->tid = tid;
     e->tick = NtGetTickCount();
     e->reps = 0;
+    e->handler = 0;
+    e->hret = 0;
+    e->hkind = e->nh = 0;
+    return (LONG)(n % IOS_XR_N);
 }
 
 static void ios_xr_dump( const char *why, LONG exit_code )
@@ -3372,6 +3399,1460 @@ static void ios_xr_dump( const char *why, LONG exit_code )
              (void *)e->sp, e->reps + 1 );
     }
 }
+
+
+/* madeira [crashmailer-dump] (env MADEIRA_EC_CRASHMAILER_DUMP = 0 turns it off). rev=crashmailer-dump-1. LOG ONLY.
+ *
+ * Overwatch 2 raises int 0x2c (STATUS_ASSERTION_FAILURE) at Overwatch_loader.dll+0x441960, handles it, runs ~7 s
+ * more and then its main thread starts "...\ErrorReporting\x64\CrashMailer_64.exe" "Overwatch". Why it decided to
+ * is not in the log. When NtCreateUserProcess is called for an image whose name contains "CrashMailer"
+ * (case-insensitive), this prints, once per process and before the process is created:
+ *   1. the calling thread's x64 state: unwound from here through the EC frames to the x64 caller (exact for rip,
+ *      rsp, the nonvolatile GPRs and xmm6-15), plus FEX's stored state for the thread (BTCpu64IosCrashMailerData);
+ *   2. a scan of up to 2048 stack slots from that rsp to the stack base: every value inside an executable section of
+ *      a loaded image (at most 24), with module+rva and the code from ret-512 to ret+64;
+ *   3. +-64 bytes around every register value and around the first 8 callers' frames (slot and saved rbp);
+ *   4. the last 64 [exc-ring] exceptions with the VEH/SEH/KiUserExceptionDispatcher-hook handler that took each one
+ *      and its return value, the x64 contexts of the last 12, and FEX's ring of delivered contexts;
+ *   5. the calling thread's last 4096 translated blocks (the ml1205 block ring; FEX turns it on for Overwatch.exe);
+ *   6. rings of the last 256 information queries (NtQueryInformationProcess/Thread, NtQuerySystemInformation(Ex),
+ *      NtSetInformationThread/Process, NtQueryObject, failed NtClose), the last 64 NtQueryVirtualMemory calls with
+ *      per-class counts, the last answer to each debugger-related query, the debugger fields of the PEB, the
+ *      process heap and KUSER_SHARED_DATA, unwinds made by exception handlers and NtGetContextThread calls on
+ *      other threads;
+ *   7. the CrashMailer command line, the last NtCreateFile calls, the process's open file handles and the files
+ *      under the game folder (and TEMP) changed in the last 60 s.
+ * The rings only record (no logging, no locks, no allocation); everything is printed by the dump. The dump reads
+ * memory only through NtQueryVirtualMemory-checked NtReadVirtualMemory, calls the syscalls through private stubs
+ * (a game hook on an ntdll export is not run, and the rings do not record the dump's own queries), takes no loader
+ * lock and allocates nothing. About 2000 lines. The FEX side reads the same variable. */
+#define IOS_CMD "[crashmailer-dump] "
+
+#define DEFINE_IOS_CMD_SYSCALL(name,args) \
+    static NTSTATUS __attribute__((naked)) ioscmd_##name args { __ASM_SYSCALL_FUNC( __id_##name, ioscmd_##name ); }
+DEFINE_IOS_CMD_SYSCALL(NtReadVirtualMemory, (HANDLE process, const void *addr, void *buffer, SIZE_T size, SIZE_T *bytes_read))
+DEFINE_IOS_CMD_SYSCALL(NtOpenFile, (HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr, IO_STATUS_BLOCK *io, ULONG sharing, ULONG options))
+DEFINE_IOS_CMD_SYSCALL(NtQueryDirectoryFile, (HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc_routine, void *apc_context, IO_STATUS_BLOCK *io, void *buffer, ULONG length, FILE_INFORMATION_CLASS info_class, BOOLEAN single_entry, UNICODE_STRING *mask, BOOLEAN restart_scan))
+DEFINE_IOS_CMD_SYSCALL(NtQuerySystemTime, (LARGE_INTEGER *time))
+#undef DEFINE_IOS_CMD_SYSCALL
+
+static LONG ios_cmd_mode;      /* 0 not read yet, 1 off, 2 on */
+static LONG ios_cmd_dumping;   /* the dump runs: the rings stop recording */
+static LONG ios_cmd_done;
+
+/* Read once, from LdrInitializeThunk of the first thread (before loader_init(), one thread, no lock: the
+ * ios_xstate_revert() pattern). The rings only look at the cached mode, so they never take the PEB lock. */
+static void ios_cmd_read_switch(void)
+{
+    UNICODE_STRING var, value;
+    WCHAR buffer[2];
+    PEB *peb = NtCurrentTeb()->Peb;
+    WCHAR *env;
+
+    if (ios_cmd_mode) return;
+    if (!peb->FastPebLock && !peb->ProcessParameters) return;
+    env = peb->FastPebLock ? NULL : peb->ProcessParameters->Environment;
+    RtlInitUnicodeString( &var, L"MADEIRA_EC_CRASHMAILER_DUMP" );
+    value.Buffer = buffer;
+    value.Length = 0;
+    value.MaximumLength = sizeof(buffer);
+    ios_cmd_mode = (!RtlQueryEnvironmentVariable_U( env, &var, &value ) &&
+                    value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+}
+
+static inline BOOL ios_cmd_rec(void)
+{
+    return ios_cmd_mode == 2 && !ios_cmd_dumping;
+}
+
+static inline ULONG ios_cmd_tid(void)
+{
+    return HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
+}
+
+/* per-thread state, hashed by thread id (a collision only mislabels a log line) */
+static struct ios_cmd_thr
+{
+    LONG tid;
+    LONG depth;      /* VEH/SEH handlers being run on this thread */
+    LONG internal;   /* ntdll's own dispatch/unwind code is running (its unwinds are not the game's) */
+    ULONG exc_tick;  /* last exception delivered to this thread */
+} ios_cmd_thr[256];
+
+static struct ios_cmd_thr *ios_cmd_thr_get( BOOL claim )
+{
+    ULONG tid = ios_cmd_tid();
+    struct ios_cmd_thr *t = &ios_cmd_thr[(tid >> 2) & 255];
+
+    if ((ULONG)t->tid == tid) return t;
+    if (!claim) return NULL;
+    t->depth = t->internal = 0;
+    t->exc_tick = 0;
+    t->tid = tid;
+    return t;
+}
+
+LONG ios_cmd_internal_enter(void)
+{
+    struct ios_cmd_thr *t;
+    LONG old;
+
+    if (ios_cmd_mode != 2 || !(t = ios_cmd_thr_get( TRUE ))) return 0;
+    old = t->internal;
+    t->internal = 1;
+    return old;
+}
+
+void ios_cmd_internal_leave( LONG old )
+{
+    struct ios_cmd_thr *t;
+
+    if (ios_cmd_mode == 2 && (t = ios_cmd_thr_get( FALSE ))) t->internal = old;
+}
+
+/* ---- 4. handlers, x64 contexts ---- */
+
+/* kind: 1 VEH, 2 SEH, 3 TEB-list handler, 4 hooked KiUserExceptionDispatcher */
+#define IOS_CMD_NORET 0x7fffffff   /* the handler was entered and has not returned (yet) */
+
+/* Before (phase 0) and after (phase 1) a guest-visible handler call; phase 2 only notes a handler (the hooked
+ * KiUserExceptionDispatcher, which runs outside ntdll's dispatch). Phase 0 returns the internal flag to restore. */
+LONG ios_cmd_handler( const EXCEPTION_RECORD *rec, ULONG kind, const void *handler, LONG ret, int phase )
+{
+    struct ios_cmd_thr *t;
+    LONG saved = 0;
+    ULONG tid, n, i;
+
+    if (ios_cmd_mode != 2) return 0;
+    if ((t = ios_cmd_thr_get( TRUE )))
+    {
+        if (!phase)
+        {
+            saved = t->internal;
+            t->internal = 0;
+            t->depth++;
+        }
+        else if (phase == 1 && t->depth > 0) t->depth--;   /* the caller restores internal (ios_cmd_internal_leave) */
+    }
+    if (!rec || ios_xr_mode != 2 || ios_cmd_dumping) return saved;
+    tid = ios_cmd_tid();
+    n = (ULONG)ios_xr_next;
+    /* the handler belongs to this thread's newest ring entry with this code (the address may have been rewritten
+     * by ResetToConsistentState since it was recorded) */
+    for (i = 1; i <= 16 && i <= n; i++)
+    {
+        struct ios_xr_ent *e = &ios_xr[(n - i) % IOS_XR_N];
+
+        if (e->tid != tid || e->code != rec->ExceptionCode) continue;
+        if (phase != 1) e->nh++;
+        /* keep the handler that took it: VEH -1 (continue execution), SEH 0 (continue execution) or one that
+         * never returned (it unwound or continued itself); otherwise the last one that ran */
+        if (!(e->hkind & 0x100))
+        {
+            e->hkind = (USHORT)kind;
+            e->handler = (ULONG_PTR)handler;
+            e->hret = phase == 1 ? ret : IOS_CMD_NORET;
+            if (phase && ((kind == 1 && ret == EXCEPTION_CONTINUE_EXECUTION) ||
+                          ((kind == 2 || kind == 3) && ret == ExceptionContinueExecution)))
+                e->hkind |= 0x100;
+        }
+        break;
+    }
+    return saved;
+}
+
+#define IOS_CMD_XCTX_N 16
+static struct ios_cmd_xctx
+{
+    LONG xr;   /* [exc-ring] index + 1, 0 while written */
+    ULONG tid, code, ctxflags, eflags, mxcsr;
+    USHORT fcw, pad;
+    ULONG_PTR addr;
+    ULONG64 gpr[16], rip, dr[6];
+    M128A xmm[16];
+} ios_cmd_xctx[IOS_CMD_XCTX_N];
+static LONG ios_cmd_xctx_next;
+
+static void ios_cmd_exc_ctx( LONG xr, const EXCEPTION_RECORD *rec, const CONTEXT *c )
+{
+    struct ios_cmd_xctx *x;
+    struct ios_cmd_thr *t;
+    LONG n;
+
+    if (!ios_cmd_rec()) return;
+    if ((t = ios_cmd_thr_get( TRUE ))) t->exc_tick = NtGetTickCount();
+    if (xr < 0) return;
+    n = InterlockedIncrement( &ios_cmd_xctx_next ) - 1;
+    x = &ios_cmd_xctx[(ULONG)n % IOS_CMD_XCTX_N];
+    x->xr = 0;
+    x->tid = ios_cmd_tid();
+    x->code = rec->ExceptionCode;
+    x->addr = (ULONG_PTR)rec->ExceptionAddress;
+    x->ctxflags = c->ContextFlags;
+    x->eflags = c->EFlags;
+    x->mxcsr = c->MxCsr;
+    x->fcw = c->FltSave.ControlWord;
+    memcpy( x->gpr, &c->Rax, sizeof(x->gpr) );   /* Rax..R15 are contiguous in CONTEXT */
+    x->rip = c->Rip;
+    x->dr[0] = c->Dr0; x->dr[1] = c->Dr1; x->dr[2] = c->Dr2; x->dr[3] = c->Dr3;
+    x->dr[4] = c->Dr6; x->dr[5] = c->Dr7;
+    memcpy( x->xmm, &c->Xmm0, sizeof(x->xmm) );
+    x->xr = xr + 1;
+}
+
+/* ---- 6. information queries ---- */
+
+static const char * const ios_cmd_qname[] = { "?", "QueryInformationProcess", "QuerySystemInformation",
+    "QuerySystemInformationEx", "QueryInformationThread", "SetInformationThread", "QueryObject", "Close(bad)",
+    "SetInformationProcess" };
+
+#define IOS_CMD_Q_N 256
+static struct ios_cmd_q
+{
+    ULONG seq, tick, tid, fn, cls, status, len, retlen;
+    ULONG_PTR handle;
+    UCHAR data[32];
+} ios_cmd_q[IOS_CMD_Q_N];
+static LONG ios_cmd_q_next;
+
+/* the last answer to each debugger-related query */
+static const struct { ULONG fn, cls; const char *name; } ios_cmd_dbgq[] =
+{
+    { IOS_CMD_QIP, 7, "ProcessDebugPort" },
+    { IOS_CMD_QIP, 0x1e, "ProcessDebugObjectHandle" },
+    { IOS_CMD_QIP, 0x1f, "ProcessDebugFlags" },
+    { IOS_CMD_QSI, 0x23, "SystemKernelDebuggerInformation" },
+    { IOS_CMD_QSI, 0x95, "SystemKernelDebuggerInformationEx" },
+    { IOS_CMD_QIT, 0x11, "ThreadHideFromDebugger(query)" },
+    { IOS_CMD_SIT, 0x11, "ThreadHideFromDebugger(set)" },
+    { IOS_CMD_SIP, 0x1f, "ProcessDebugFlags(set)" },
+};
+static struct { LONG count; ULONG status, tid, len, tick; UCHAR data[16]; } ios_cmd_dbga[ARRAY_SIZE(ios_cmd_dbgq)];
+
+/* data: for a query the result (copied only on success or buffer overflow, when the kernel side wrote it), for a
+ * set the input (copied only on success: a failed set may never have read it, and the caller's pointer can be bad).
+ * The copy never crosses the page of data[0], which the kernel side has just accessed. */
+static void ios_cmd_q_record( ULONG fn, HANDLE handle, ULONG cls, NTSTATUS status, const void *data,
+                              ULONG len, const ULONG *retlen_ptr )
+{
+    struct ios_cmd_q *q;
+    ULONG n, copy = 0, retlen = 0, i;
+    BOOL wrote = !status || status == STATUS_BUFFER_OVERFLOW;
+    BOOL is_set = fn == IOS_CMD_SIT || fn == IOS_CMD_SIP;
+
+    if (wrote && retlen_ptr) retlen = *retlen_ptr;
+    if (data && (is_set ? !status : wrote))
+    {
+        copy = len;
+        if (!is_set && retlen_ptr && retlen < copy) copy = retlen;
+        if (copy > sizeof(q->data)) copy = sizeof(q->data);
+        if (copy > 0x1000 - ((ULONG_PTR)data & 0xfff)) copy = 0x1000 - ((ULONG_PTR)data & 0xfff);
+    }
+    n = (ULONG)InterlockedIncrement( &ios_cmd_q_next );
+    q = &ios_cmd_q[(n - 1) % IOS_CMD_Q_N];
+    q->seq = 0;
+    q->tick = NtGetTickCount();
+    q->tid = ios_cmd_tid();
+    q->fn = fn;
+    q->cls = cls;
+    q->status = status;
+    q->len = len;
+    q->retlen = retlen_ptr ? retlen : ~0u;
+    q->handle = (ULONG_PTR)handle;
+    memset( q->data, 0, sizeof(q->data) );
+    if (copy) memcpy( q->data, data, copy );
+    q->seq = n;
+
+    for (i = 0; i < ARRAY_SIZE(ios_cmd_dbgq); i++)
+    {
+        if (ios_cmd_dbgq[i].fn != fn || ios_cmd_dbgq[i].cls != cls) continue;
+        InterlockedIncrement( &ios_cmd_dbga[i].count );
+        ios_cmd_dbga[i].status = status;
+        ios_cmd_dbga[i].tid = q->tid;
+        ios_cmd_dbga[i].len = len;
+        ios_cmd_dbga[i].tick = q->tick;
+        memset( ios_cmd_dbga[i].data, 0, sizeof(ios_cmd_dbga[i].data) );
+        if (copy) memcpy( ios_cmd_dbga[i].data, data, min( copy, sizeof(ios_cmd_dbga[i].data) ) );
+        break;
+    }
+}
+
+static void ios_cmd_q_hook( ULONG fn, HANDLE handle, ULONG cls, NTSTATUS status, const void *data, ULONG len,
+                            const ULONG *retlen )
+{
+    if (ios_cmd_rec()) ios_cmd_q_record( fn, handle, cls, status, data, len, retlen );
+}
+
+#define IOS_CMD_VM_N 64
+static LONG ios_cmd_vm_count[16];
+static struct ios_cmd_vm
+{
+    ULONG seq, tick, tid, cls, status, state, protect, type;
+    ULONG_PTR addr, base, size;
+    HANDLE process;
+} ios_cmd_vm[IOS_CMD_VM_N];
+static LONG ios_cmd_vm_next;
+
+static void ios_cmd_vm_record( HANDLE process, const void *addr, ULONG cls, NTSTATUS status, const void *buffer )
+{
+    struct ios_cmd_vm *v;
+    ULONG n;
+
+    InterlockedIncrement( &ios_cmd_vm_count[cls < 15 ? cls : 15] );
+    n = (ULONG)InterlockedIncrement( &ios_cmd_vm_next );
+    v = &ios_cmd_vm[(n - 1) % IOS_CMD_VM_N];
+    v->seq = 0;
+    v->tick = NtGetTickCount();
+    v->tid = ios_cmd_tid();
+    v->cls = cls;
+    v->status = status;
+    v->addr = (ULONG_PTR)addr;
+    v->process = process;
+    v->base = v->size = 0;
+    v->state = v->protect = v->type = 0;
+    if (!status && cls == MemoryBasicInformation && buffer)
+    {
+        const MEMORY_BASIC_INFORMATION *mbi = buffer;
+        v->base = (ULONG_PTR)mbi->BaseAddress;
+        v->size = mbi->RegionSize;
+        v->state = mbi->State;
+        v->protect = mbi->Protect;
+        v->type = mbi->Type;
+    }
+    v->seq = n;
+}
+
+/* NtGetContextThread on another thread */
+#define IOS_CMD_GC_N 16
+static struct ios_cmd_gc
+{
+    ULONG seq, tick, tid, target, suspend, want, status, ctxflags, eflags;
+    ULONG_PTR handle;
+    ULONG64 gpr[16], rip, dr[6];
+} ios_cmd_gc[IOS_CMD_GC_N];
+static LONG ios_cmd_gc_next;
+
+/* unwinds made by the game outside ntdll's own dispatch: inside a VEH/SEH handler, or within 100 ms of an
+ * exception on that thread (a hooked KiUserExceptionDispatcher runs outside both) */
+#define IOS_CMD_UNW_N 16
+static struct ios_cmd_unw
+{
+    ULONG seq, tick, tid, kind, depth, since_exc, status, match, checked;
+    ULONG_PTR base, pc, target, frame;
+    ULONG64 pre[10], post[10];   /* rip rsp rbx rbp rsi rdi r12 r13 r14 r15 */
+    M128A x6[2], x7[2];          /* pre, post */
+} ios_cmd_unw[IOS_CMD_UNW_N];
+static LONG ios_cmd_unw_next, ios_cmd_unw_total;
+
+static void ios_cmd_nonvol( const CONTEXT *c, ULONG64 *r )
+{
+    r[0] = c->Rip; r[1] = c->Rsp; r[2] = c->Rbx; r[3] = c->Rbp; r[4] = c->Rsi;
+    r[5] = c->Rdi; r[6] = c->R12; r[7] = c->R13; r[8] = c->R14; r[9] = c->R15;
+}
+
+/* kind 1 RtlVirtualUnwind(2), 2 RtlUnwindEx. Returns a token for ios_cmd_unwind_post(), or -1 (not recorded). */
+int ios_cmd_unwind_pre( ULONG kind, ULONG_PTR base, ULONG_PTR pc, const CONTEXT *context )
+{
+    struct ios_cmd_thr *t;
+    struct ios_cmd_unw *u;
+    ULONG now, since, n;
+
+    if (!ios_cmd_rec() || !(t = ios_cmd_thr_get( FALSE )) || t->internal) return -1;
+    now = NtGetTickCount();
+    since = t->exc_tick ? now - t->exc_tick : ~0u;
+    if (t->depth <= 0 && since > 100) return -1;
+    InterlockedIncrement( &ios_cmd_unw_total );
+    n = (ULONG)InterlockedIncrement( &ios_cmd_unw_next );
+    u = &ios_cmd_unw[(n - 1) % IOS_CMD_UNW_N];
+    u->seq = 0;
+    u->tick = now;
+    u->tid = ios_cmd_tid();
+    u->kind = kind;
+    u->depth = t->depth;
+    u->since_exc = since;
+    u->base = base;
+    u->pc = pc;
+    u->target = u->frame = 0;
+    u->status = 0;
+    u->match = u->checked = 0;
+    ios_cmd_nonvol( context, u->pre );
+    memcpy( &u->x6[0], &context->Xmm6, sizeof(M128A) );
+    memcpy( &u->x7[0], &context->Xmm7, sizeof(M128A) );
+    memset( u->post, 0, sizeof(u->post) );
+    u->seq = n;
+    return (int)((n - 1) % IOS_CMD_UNW_N);
+}
+
+/* ptrs (may be NULL): where the unwinder took each register from. A restored register "matches" when its new value
+ * equals the memory it was restored from. The unwinder has just read those slots, so they are read directly (no
+ * syscalls on this path). */
+void ios_cmd_unwind_post( int tok, const CONTEXT *context, NTSTATUS status, const KNONVOLATILE_CONTEXT_POINTERS *ptrs,
+                          ULONG_PTR target, ULONG_PTR frame )
+{
+    static const int gpr_idx[8] = { 3, 5, 6, 7, 12, 13, 14, 15 };   /* rbx rbp rsi rdi r12-r15 in IntegerContext */
+    struct ios_cmd_unw *u;
+    int i;
+
+    if (tok < 0 || tok >= IOS_CMD_UNW_N) return;
+    u = &ios_cmd_unw[tok];
+    u->status = status;
+    u->target = target;
+    u->frame = frame;
+    ios_cmd_nonvol( context, u->post );
+    memcpy( &u->x6[1], &context->Xmm6, sizeof(M128A) );
+    memcpy( &u->x7[1], &context->Xmm7, sizeof(M128A) );
+    if (!ptrs || status) return;
+    for (i = 0; i < 8; i++)
+    {
+        if (!ptrs->IntegerContext[gpr_idx[i]]) continue;
+        u->checked |= 1u << i;
+        if (*ptrs->IntegerContext[gpr_idx[i]] == u->post[i + 2]) u->match |= 1u << i;
+    }
+    for (i = 6; i <= 7; i++)
+    {
+        const M128A *now = i == 6 ? &context->Xmm6 : &context->Xmm7;
+        if (!ptrs->FloatingContext[i]) continue;
+        u->checked |= 1u << (i + 2);
+        if (!memcmp( ptrs->FloatingContext[i], now, sizeof(*now) )) u->match |= 1u << (i + 2);
+    }
+}
+
+void ios_cmd_continue(void)
+{
+    struct ios_cmd_thr *t;
+
+    if (ios_cmd_mode == 2 && (t = ios_cmd_thr_get( FALSE ))) t->depth = t->internal = 0;
+}
+
+/* ---- 7. NtCreateFile ---- */
+#define IOS_CMD_F_N 64
+#define IOS_CMD_FW_N 32
+struct ios_cmd_file
+{
+    ULONG seq, tick, tid, access, dispo, options, status;
+    ULONG_PTR root, handle;
+    USHORT len;
+    WCHAR name[118];
+};
+static struct ios_cmd_file ios_cmd_f[IOS_CMD_F_N], ios_cmd_fw[IOS_CMD_FW_N];
+static LONG ios_cmd_f_next, ios_cmd_fw_next;
+
+static void ios_cmd_file_record( const HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr, ULONG dispo,
+                                 ULONG options, NTSTATUS status )
+{
+    BOOL name_ok = !status || status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND ||
+                   status == STATUS_ACCESS_DENIED || status == STATUS_SHARING_VIOLATION ||
+                   status == STATUS_OBJECT_NAME_COLLISION || status == STATUS_FILE_IS_A_DIRECTORY ||
+                   status == STATUS_NOT_A_DIRECTORY;
+    BOOL write = (access & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL | DELETE)) ||
+                 dispo == FILE_CREATE || dispo == FILE_SUPERSEDE || dispo == FILE_OVERWRITE || dispo == FILE_OVERWRITE_IF;
+    int pass;
+
+    for (pass = 0; pass < (write ? 2 : 1); pass++)
+    {
+        struct ios_cmd_file *f;
+        ULONG n;
+
+        if (!pass)
+        {
+            n = (ULONG)InterlockedIncrement( &ios_cmd_f_next );
+            f = &ios_cmd_f[(n - 1) % IOS_CMD_F_N];
+        }
+        else
+        {
+            n = (ULONG)InterlockedIncrement( &ios_cmd_fw_next );
+            f = &ios_cmd_fw[(n - 1) % IOS_CMD_FW_N];
+        }
+        f->seq = 0;
+        f->tick = NtGetTickCount();
+        f->tid = ios_cmd_tid();
+        f->access = access;
+        f->dispo = dispo;
+        f->options = options;
+        f->status = status;
+        f->root = attr && name_ok ? (ULONG_PTR)attr->RootDirectory : 0;
+        f->handle = !status && handle ? (ULONG_PTR)*handle : 0;
+        f->len = 0;
+        if (name_ok && attr && attr->ObjectName && attr->ObjectName->Buffer)
+        {
+            USHORT len = attr->ObjectName->Length / sizeof(WCHAR);
+            /* keep the end of a long path: the file name is the interesting part */
+            const WCHAR *src = attr->ObjectName->Buffer;
+            if (len > ARRAY_SIZE(f->name)) { src += len - ARRAY_SIZE(f->name); len = ARRAY_SIZE(f->name); }
+            memcpy( f->name, src, len * sizeof(WCHAR) );
+            f->len = len;
+        }
+        f->seq = n;
+    }
+}
+
+/* ---- the dump ---- */
+
+static const char ios_cmd_hexd[] = "0123456789abcdef";
+
+/* TRUE when [addr, addr+len) is committed, readable and not a guard page (reading one would clear its guard bit). */
+static BOOL ios_cmd_readable( ULONG_PTR addr, SIZE_T len, ULONG *bad )
+{
+    ULONG_PTR page, end = addr + len;
+
+    if (bad) *bad = 0;
+    if (addr < 0x10000 || end < addr || end > 0x800000000000ULL)
+    {
+        if (bad) *bad = 0xfffffffd;
+        return FALSE;
+    }
+    for (page = addr & ~(ULONG_PTR)0xfff; page < end;)
+    {
+        MEMORY_BASIC_INFORMATION mbi;
+        ULONG_PTR next;
+
+        if (syscall_NtQueryVirtualMemory( NtCurrentProcess(), (void *)page, MemoryBasicInformation,
+                                          &mbi, sizeof(mbi), NULL ))
+        {
+            if (bad) *bad = 0xffffffff;
+            return FALSE;
+        }
+        if (mbi.State != MEM_COMMIT || !mbi.Protect || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+        {
+            if (bad) *bad = mbi.State != MEM_COMMIT ? 0xfffffffe : mbi.Protect;
+            return FALSE;
+        }
+        next = (ULONG_PTR)mbi.BaseAddress + mbi.RegionSize;
+        if (next <= page) return FALSE;
+        page = next;
+    }
+    return TRUE;
+}
+
+static SIZE_T ios_cmd_read( ULONG_PTR addr, void *buf, SIZE_T len )
+{
+    SIZE_T got = 0;
+
+    if (!len || !ios_cmd_readable( addr, len, NULL )) return 0;
+    if (ioscmd_NtReadVirtualMemory( NtCurrentProcess(), (void *)addr, buf, len, &got )) return 0;
+    return got;
+}
+
+static void ios_cmd_hex( char *out, const UCHAR *b, SIZE_T len, SIZE_T got )
+{
+    SIZE_T i, o = 0;
+
+    for (i = 0; i < len; i++)
+    {
+        if (i < got)
+        {
+            out[o++] = ios_cmd_hexd[b[i] >> 4];
+            out[o++] = ios_cmd_hexd[b[i] & 15];
+        }
+        else
+        {
+            out[o++] = '?';
+            out[o++] = '?';
+        }
+        out[o++] = (i % 8 == 7) ? '|' : ' ';
+    }
+    out[o] = 0;
+}
+
+/* one line: up to 64 bytes at addr */
+static void ios_cmd_hexline( const char *what, ULONG_PTR addr, SIZE_T len )
+{
+    UCHAR b[64];
+    char out[64 * 3 + 1];
+    SIZE_T got;
+    ULONG bad;
+
+    if (len > sizeof(b)) len = sizeof(b);
+    if (!ios_cmd_readable( addr, len, &bad ))
+    {
+        ERR( IOS_CMD "  %s %p: not read (state/protect %08lx)\n", what, (void *)addr, bad );
+        return;
+    }
+    got = ios_cmd_read( addr, b, len );
+    ios_cmd_hex( out, b, len, got );
+    ERR( IOS_CMD "  %s %p: %s\n", what, (void *)addr, out );
+}
+
+/* loaded images seen by the dump: base, size, name and executable sections */
+static struct ios_cmd_mod
+{
+    ULONG_PTR base, size;
+    ULONG nsec;
+    ULONG sec[16][2];   /* rva, size of the executable sections */
+    char name[48];
+} ios_cmd_mods[64];
+static unsigned int ios_cmd_nmods;
+
+static struct ios_cmd_mod *ios_cmd_module( ULONG_PTR addr )
+{
+    static struct { UNICODE_STRING str; WCHAR buf[300]; } fn;
+    MEMORY_BASIC_INFORMATION mbi;
+    IMAGE_DOS_HEADER dos;
+    IMAGE_NT_HEADERS64 nt;
+    struct ios_cmd_mod *m;
+    ULONG_PTR base, sec_addr;
+    unsigned int i, j, nsec;
+    SIZE_T got = 0;
+
+    if (addr < 0x10000 || addr >= 0x800000000000ULL) return NULL;
+    if (syscall_NtQueryVirtualMemory( NtCurrentProcess(), (void *)addr, MemoryBasicInformation, &mbi, sizeof(mbi), NULL ) ||
+        mbi.Type != MEM_IMAGE || !mbi.AllocationBase)
+        return NULL;
+    base = (ULONG_PTR)mbi.AllocationBase;
+    for (i = 0; i < ios_cmd_nmods; i++)
+        if (ios_cmd_mods[i].base == base) return addr - base < ios_cmd_mods[i].size ? &ios_cmd_mods[i] : NULL;
+    if (ios_cmd_nmods >= ARRAY_SIZE(ios_cmd_mods)) return NULL;
+    if (ios_cmd_read( base, &dos, sizeof(dos) ) != sizeof(dos) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
+        dos.e_lfanew <= 0 || dos.e_lfanew > 0x10000 ||
+        ios_cmd_read( base + dos.e_lfanew, &nt, sizeof(nt) ) != sizeof(nt) || nt.Signature != IMAGE_NT_SIGNATURE)
+        return NULL;
+    m = &ios_cmd_mods[ios_cmd_nmods];
+    memset( m, 0, sizeof(*m) );
+    m->base = base;
+    m->size = nt.OptionalHeader.SizeOfImage;
+    nsec = nt.FileHeader.NumberOfSections;
+    sec_addr = base + dos.e_lfanew + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) + nt.FileHeader.SizeOfOptionalHeader;
+    for (i = 0; i < nsec && i < 96 && m->nsec < ARRAY_SIZE(m->sec); i++)
+    {
+        IMAGE_SECTION_HEADER sec;
+        if (ios_cmd_read( sec_addr + i * sizeof(sec), &sec, sizeof(sec) ) != sizeof(sec)) break;
+        if (!(sec.Characteristics & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE))) continue;
+        m->sec[m->nsec][0] = sec.VirtualAddress;
+        m->sec[m->nsec][1] = max( sec.Misc.VirtualSize, sec.SizeOfRawData );
+        m->nsec++;
+    }
+    strcpy( m->name, "?" );
+    if (!syscall_NtQueryVirtualMemory( NtCurrentProcess(), (void *)base, MemoryMappedFilenameInformation,
+                                       &fn, sizeof(fn) - sizeof(WCHAR), &got ) &&
+        fn.str.Buffer && fn.str.Length)
+    {
+        unsigned int len = fn.str.Length / sizeof(WCHAR), start = 0;
+        for (j = 0; j < len; j++) if (fn.str.Buffer[j] == '\\') start = j + 1;
+        for (j = 0; start + j < len && j < sizeof(m->name) - 1; j++)
+        {
+            WCHAR ch = fn.str.Buffer[start + j];
+            m->name[j] = ch >= 0x20 && ch < 0x7f ? (char)ch : '?';
+        }
+        m->name[j] = 0;
+    }
+    ios_cmd_nmods++;
+    return addr - base < m->size ? m : NULL;
+}
+
+static BOOL ios_cmd_in_exec( const struct ios_cmd_mod *m, ULONG_PTR addr )
+{
+    ULONG rva = (ULONG)(addr - m->base), i;
+
+    for (i = 0; i < m->nsec; i++)
+        if (rva >= m->sec[i][0] && rva - m->sec[i][0] < m->sec[i][1]) return TRUE;
+    return FALSE;
+}
+
+/* "module+0xrva" for addr (a JIT-pool alias is shown by its PE address), or "-" */
+static const char *ios_cmd_where( ULONG_PTR addr, char *buf, SIZE_T size )
+{
+    ULONG_PTR pe = (ULONG_PTR)xlate_ios_jit_rev( (void *)addr );
+    struct ios_cmd_mod *m = ios_cmd_module( pe );
+
+    if (!m) return "-";
+    if (size < sizeof(((struct ios_cmd_mod *)0)->name) + 32) return "-";
+    sprintf( buf, "%s+0x%lx%s%s", m->name, (ULONG)(pe - m->base), ios_cmd_in_exec( m, pe ) ? "" : "(data)",
+              pe != addr ? "(pool)" : "" );
+    return buf;
+}
+
+static BOOL ios_cmd_is_x64_code( ULONG_PTR addr )
+{
+    ULONG_PTR pe = (ULONG_PTR)xlate_ios_jit_rev( (void *)addr );
+    return !RtlIsEcCode( pe ) && !RtlIsEcCode( addr );
+}
+
+/* 1. unwind from here through the EC frames to the first x64 frame: the caller's context at its call. Returns
+ * the number of EC frames unwound, or -1. */
+static int __attribute__((noinline)) ios_cmd_x64_context( CONTEXT *ctx )
+{
+    TEB *teb = NtCurrentTeb();
+    ULONG_PTR lo = (ULONG_PTR)teb->DeallocationStack, hi = (ULONG_PTR)teb->Tib.StackBase;
+    int i;
+
+    RtlCaptureContext( ctx );
+    for (i = 0; i < 64; i++)
+    {
+        ULONG_PTR pc = ctx->Rip, sp = ctx->Rsp, lpc, base = 0, frame = 0;
+        RUNTIME_FUNCTION *func;
+        PEXCEPTION_ROUTINE handler;
+        void *data;
+
+        if (!pc || sp < lo || sp >= hi) return -1;
+        if (ios_cmd_is_x64_code( pc )) return i;
+        lpc = (ULONG_PTR)xlate_ios_jit_rev( (void *)pc ) - 4;   /* a return address: look up the call */
+        func = RtlLookupFunctionEntry( lpc, &base, NULL );
+        if (RtlVirtualUnwind2( UNW_FLAG_NHANDLER, base, lpc, func, ctx, NULL, &data, &frame,
+                               NULL, NULL, NULL, &handler, 0 ))
+            return -1;
+        if (ctx->Rsp < sp || (ctx->Rsp == sp && ctx->Rip == pc)) return -1;
+    }
+    return -1;
+}
+
+struct ios_cmd_fex_thread   /* mirrors IosCmFexThread in FEX's ARM64EC Module.cpp */
+{
+    ULONG64 version, rip, gregs[16], eflags, fcw, ftw, mxcsr, dr[6], xmm[16][2], ring_seq, block_ring;
+};
+struct ios_cmd_fex_exc      /* mirrors IosCmFexExc */
+{
+    ULONG64 seq;
+    UINT tid, code, eflags, live_tf;
+    ULONG64 x[31], sp, pc;
+    UINT cpsr, fpcr, fpsr, ctxflags;
+    ULONG64 v[32][2];
+};
+C_ASSERT( sizeof(struct ios_cmd_fex_thread) == 8 * 62 );
+C_ASSERT( sizeof(struct ios_cmd_fex_exc) == 816 );
+
+static void ios_cmd_regs( const char *what, const ULONG64 *g )   /* g: rax rcx rdx rbx rsp rbp rsi rdi r8-r15 */
+{
+    ERR( IOS_CMD "%s rax=%I64x rcx=%I64x rdx=%I64x rbx=%I64x rsp=%I64x rbp=%I64x rsi=%I64x rdi=%I64x\n",
+         what, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7] );
+    ERR( IOS_CMD "%s r8=%I64x r9=%I64x r10=%I64x r11=%I64x r12=%I64x r13=%I64x r14=%I64x r15=%I64x\n",
+         what, g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15] );
+}
+
+static void ios_cmd_xmm( const char *what, const ULONG64 (*x)[2], int first, int count )
+{
+    int i;
+    for (i = first; i < first + count; i += 4)
+        ERR( IOS_CMD "%s xmm%d=%016I64x%016I64x xmm%d=%016I64x%016I64x xmm%d=%016I64x%016I64x xmm%d=%016I64x%016I64x\n",
+             what, i, x[i][1], x[i][0], i + 1, x[i + 1][1], x[i + 1][0], i + 2, x[i + 2][1], x[i + 2][0],
+             i + 3, x[i + 3][1], x[i + 3][0] );
+}
+
+static const char *ios_cmd_hkind( ULONG kind )
+{
+    switch (kind & 0xff)
+    {
+    case 1: return "VEH";
+    case 2: return "SEH";
+    case 3: return "TEB-SEH";
+    case 4: return "KiUserExceptionDispatcher-hook";
+    default: return "none-seen";
+    }
+}
+
+/* the target of a hooked KiUserExceptionDispatcher thunk: jmp rel32, jmp [rip+x], mov rax/r11,imm64 + jmp */
+static ULONG_PTR ios_cmd_hook_target( const UCHAR *p )
+{
+    ULONG_PTR t = 0;
+    UCHAR b[16];
+
+    if (ios_cmd_read( (ULONG_PTR)p, b, sizeof(b) ) != sizeof(b)) return 0;
+    if (b[0] == 0xe9) return (ULONG_PTR)p + 5 + *(const INT *)(b + 1);
+    if (b[0] == 0xff && b[1] == 0x25)
+    {
+        ios_cmd_read( (ULONG_PTR)p + 6 + *(const INT *)(b + 2), &t, sizeof(t) );
+        return t;
+    }
+    if (b[0] == 0x48 && b[1] == 0xb8) return *(const ULONG_PTR *)(b + 2);
+    if (b[0] == 0x49 && b[1] == 0xbb) return *(const ULONG_PTR *)(b + 2);
+    return 0;
+}
+
+/* prepare_exception_arm64ec hands the exception to a hooked KiUserExceptionDispatcher thunk */
+static void ios_cmd_note_ki( const EXCEPTION_RECORD *rec, const void *thunk )
+{
+    static UCHAR last[16];
+    static ULONG_PTR target;
+
+    if (!ios_cmd_rec()) return;
+    if (memcmp( last, thunk, sizeof(last) ))   /* decode again only when the hook changed */
+    {
+        memcpy( last, thunk, sizeof(last) );
+        target = ios_cmd_hook_target( (const UCHAR *)thunk );
+    }
+    ios_cmd_handler( rec, 4, (const void *)target, 0, 2 );
+}
+
+static BOOL ios_cmd_wcsistr( const WCHAR *s, SIZE_T len, const char *needle )
+{
+    SIZE_T n = strlen( needle ), i, j;
+
+    for (i = 0; i + n <= len; i++)
+    {
+        for (j = 0; j < n; j++)
+        {
+            WCHAR c = s[i + j];
+            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+            if (c != (WCHAR)needle[j]) break;
+        }
+        if (j == n) return TRUE;
+    }
+    return FALSE;
+}
+
+/* a string of process parameters (offsets when the block is not normalized), copied with checked reads */
+static USHORT ios_cmd_pstr( const RTL_USER_PROCESS_PARAMETERS *p, const UNICODE_STRING *s, WCHAR *out, USHORT max )
+{
+    ULONG_PTR addr;
+    USHORT len;
+
+    if (!s->Buffer || !s->Length) return 0;
+    addr = (p->Flags & PROCESS_PARAMS_FLAG_NORMALIZED) ? (ULONG_PTR)s->Buffer : (ULONG_PTR)p + (ULONG_PTR)s->Buffer;
+    len = min( s->Length / sizeof(WCHAR), max );
+    return ios_cmd_read( addr, out, len * sizeof(WCHAR) ) == len * sizeof(WCHAR) ? len : 0;
+}
+
+static void ios_cmd_wline( const char *what, const WCHAR *s, SIZE_T len )
+{
+    SIZE_T i;
+
+    if (!len) ERR( IOS_CMD "%s (none)\n", what );
+    for (i = 0; i < len; i += 160)
+        ERR( IOS_CMD "%s%s %s\n", what, i ? " (cont.)" : "", debugstr_wn( s + i, min( 160, len - i ) ) );
+}
+
+static union { SYSTEM_HANDLE_INFORMATION_EX info; UCHAR buf[256 * 1024]; } ios_cmd_handles;
+static struct ios_cmd_fex_exc ios_cmd_fexr[64];
+static ULONG64 ios_cmd_blk[4096];
+static ULONG_PTR ios_cmd_dirbuf[4][8192 / sizeof(ULONG_PTR)];
+
+/* 7. files changed in the last 60 s under a folder (depth <= max_depth) */
+static void ios_cmd_scan_dir( HANDLE root, const WCHAR *name, USHORT name_chars, WCHAR *rel, USHORT rel_len,
+                              int depth, int max_depth, LONGLONG since, LONGLONG now, int *scanned, int *shown )
+{
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING us;
+    IO_STATUS_BLOCK io;
+    HANDLE dir;
+    struct { USHORT off, len; } subs[24];
+    WCHAR subnames[24][64];
+    int nsub = 0, k;
+    BOOLEAN restart = TRUE;
+    void *buf = ios_cmd_dirbuf[depth];
+
+    us.Buffer = (WCHAR *)name;
+    us.Length = us.MaximumLength = name_chars * sizeof(WCHAR);
+    InitializeObjectAttributes( &attr, &us, OBJ_CASE_INSENSITIVE, root, NULL );
+    if (ioscmd_NtOpenFile( &dir, FILE_LIST_DIRECTORY | SYNCHRONIZE, &attr, &io,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT ))
+        return;
+    while (*scanned < 6000 &&
+           !ioscmd_NtQueryDirectoryFile( dir, NULL, NULL, NULL, &io, buf, sizeof(ios_cmd_dirbuf[0]),
+                                         FileDirectoryInformation, FALSE, NULL, restart ))
+    {
+        FILE_DIRECTORY_INFORMATION *fi = buf;
+        restart = FALSE;
+        for (;;)
+        {
+            USHORT n = fi->FileNameLength / sizeof(WCHAR);
+            const WCHAR *fname = fi->FileName;
+            BOOL dot = (n == 1 && fname[0] == '.') || (n == 2 && fname[0] == '.' && fname[1] == '.');
+
+            if (!dot)
+            {
+                (*scanned)++;
+                if (fi->FileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                {
+                    if (!(fi->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && depth < max_depth &&
+                        nsub < ARRAY_SIZE(subs) && n <= ARRAY_SIZE(subnames[0]))
+                    {
+                        memcpy( subnames[nsub], fname, n * sizeof(WCHAR) );
+                        subs[nsub].len = n;
+                        nsub++;
+                    }
+                }
+                else if ((fi->LastWriteTime.QuadPart >= since || fi->CreationTime.QuadPart >= since) && *shown < 48)
+                {
+                    LONGLONG t = max( fi->LastWriteTime.QuadPart, fi->CreationTime.QuadPart );
+                    (*shown)++;
+                    ERR( IOS_CMD "recent -%I64ds size=%I64d attr=%lx %s\\%s\n", (now - t) / 10000000,
+                         fi->EndOfFile.QuadPart, fi->FileAttributes, debugstr_wn( rel, rel_len ),
+                         debugstr_wn( fname, n ) );
+                }
+            }
+            if (!fi->NextEntryOffset) break;
+            fi = (FILE_DIRECTORY_INFORMATION *)((char *)fi + fi->NextEntryOffset);
+        }
+    }
+    for (k = 0; k < nsub; k++)
+    {
+        USHORT len = rel_len;
+        if (len + 1 + subs[k].len > 259) continue;
+        rel[len++] = '\\';
+        memcpy( rel + len, subnames[k], subs[k].len * sizeof(WCHAR) );
+        len += subs[k].len;
+        ios_cmd_scan_dir( dir, subnames[k], subs[k].len, rel, len, depth + 1, max_depth, since, now, scanned, shown );
+    }
+    syscall_NtClose( dir );
+}
+
+static void ios_cmd_scan_root( const char *what, const WCHAR *dos_dir, USHORT dir_chars, int max_depth,
+                               LONGLONG since, LONGLONG now )
+{
+    WCHAR nt[300], rel[260];
+    int scanned = 0, shown = 0;
+
+    if (!dir_chars || dir_chars > 290) return;
+    memcpy( nt, L"\\??\\", 4 * sizeof(WCHAR) );
+    memcpy( nt + 4, dos_dir, dir_chars * sizeof(WCHAR) );
+    ERR( IOS_CMD "recent files under %s %s (changed or created in the last 60 s, depth %d):\n", what,
+         debugstr_wn( dos_dir, dir_chars ), max_depth );
+    rel[0] = '.';
+    ios_cmd_scan_dir( NULL, nt, dir_chars + 4, rel, 1, 0, max_depth, since, now, &scanned, &shown );
+    ERR( IOS_CMD "recent: %d entries scanned, %d shown\n", scanned, shown );
+}
+
+static void ios_cmd_dump( const RTL_USER_PROCESS_PARAMETERS *params, const WCHAR *image, USHORT image_len,
+                          ULONG process_flags, ULONG thread_flags )
+{
+    static WCHAR cmdline[2048], cwd[300];
+    static const char * const gpr_names[16] = { "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                                                "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15" };
+    struct ios_cmd_fex_thread fex;
+    TEB *teb = NtCurrentTeb();
+    PEB *peb = teb->Peb;
+    ULONG_PTR stack_lo = (ULONG_PTR)teb->DeallocationStack, stack_hi = (ULONG_PTR)teb->Tib.StackBase;
+    ULONG_PTR caller_slot[24], caller_val[24], rsp;
+    ULONG now = NtGetTickCount(), n, first, i;
+    ULONG64 g[16];
+    CONTEXT ctx;
+    char w1[96], w2[96];
+    int frames, ncallers = 0, k;
+    BOOL have_fex;
+    LARGE_INTEGER sys_now;
+    USHORT len;
+
+    ERR( IOS_CMD "rev=crashmailer-dump-1 NtCreateUserProcess for %s (tid %04lx, pid %04lx, tick %lu); "
+         "MADEIRA_EC_CRASHMAILER_DUMP=0 turns this off\n", debugstr_wn( image, image_len ), ios_cmd_tid(),
+         HandleToULong( teb->ClientId.UniqueProcess ), now );
+    len = ios_cmd_pstr( params, &params->CommandLine, cmdline, ARRAY_SIZE(cmdline) );
+    ios_cmd_wline( "child command line", cmdline, len );
+    len = ios_cmd_pstr( params, &params->CurrentDirectory.DosPath, cwd, ARRAY_SIZE(cwd) );
+    ios_cmd_wline( "child current dir", cwd, len );
+    ERR( IOS_CMD "child process_flags=%lx thread_flags=%lx params->Flags=%lx\n", process_flags, thread_flags, params->Flags );
+
+    /* 1. x64 state */
+    memset( &ctx, 0, sizeof(ctx) );
+    frames = ios_cmd_x64_context( &ctx );
+    if (frames < 0)
+    {
+        /* no unwind: the first stack value that is x64 code in an image is the caller's return address */
+        ULONG_PTR sp = ctx.Rsp && ctx.Rsp >= stack_lo && ctx.Rsp < stack_hi ? ctx.Rsp : (ULONG_PTR)&ctx;
+        ULONG_PTR v = 0;
+        ERR( IOS_CMD "x64 state: unwinding through the EC frames FAILED; scanning from sp=%p for the x64 return address "
+             "(only rip/rsp below are meaningful)\n", (void *)sp );
+        memset( &ctx, 0, sizeof(ctx) );
+        for (sp &= ~(ULONG_PTR)7; sp + 8 <= stack_hi && sp < (ULONG_PTR)&ctx + 0x40000; sp += 8)
+        {
+            struct ios_cmd_mod *m;
+            if (ios_cmd_read( sp, &v, 8 ) != 8) break;
+            if ((m = ios_cmd_module( v )) && ios_cmd_in_exec( m, v ) && ios_cmd_is_x64_code( v ))
+            {
+                ctx.Rip = v;
+                ctx.Rsp = sp + 8;
+                break;
+            }
+        }
+    }
+    else ERR( IOS_CMD "x64 state of the caller, unwound through %d EC frames: rip, rsp, rbx, rbp, rsi, rdi, r12-r15 and "
+              "xmm6-15 are exact; rax, rcx, rdx, r8-r11, xmm0-5 and eflags are what the EC code left (volatile)\n", frames );
+    ERR( IOS_CMD "x64 rip=%I64x (%s) rsp=%I64x eflags=%08lx mxcsr=%08lx\n", ctx.Rip,
+         ios_cmd_where( ctx.Rip, w1, sizeof(w1) ), ctx.Rsp, ctx.EFlags, ctx.MxCsr );
+    memcpy( g, &ctx.Rax, sizeof(g) );
+    ios_cmd_regs( "x64", g );
+    ios_cmd_xmm( "x64", (const ULONG64 (*)[2])&ctx.Xmm0, 0, 16 );
+    have_fex = pBTCpu64IosCrashMailerData && pBTCpu64IosCrashMailerData( 0, &fex, sizeof(fex) ) && fex.version == 1;
+    if (have_fex)
+    {
+        ERR( IOS_CMD "fex state of this thread at its last JIT exit: rip=%I64x (%s) eflags=%08I64x fcw=%04I64x ftw=%02I64x "
+             "mxcsr=%08I64x dr0=%I64x dr1=%I64x dr2=%I64x dr3=%I64x dr6=%I64x dr7=%I64x\n", fex.rip,
+             ios_cmd_where( fex.rip, w1, sizeof(w1) ), fex.eflags, fex.fcw, fex.ftw, fex.mxcsr,
+             fex.dr[0], fex.dr[1], fex.dr[2], fex.dr[3], fex.dr[4], fex.dr[5] );
+        {
+            /* FEX order is rax rcx rdx rbx rsp rbp rsi rdi r8-r15 as well */
+            ios_cmd_regs( "fex", fex.gregs );
+            ios_cmd_xmm( "fex", (const ULONG64 (*)[2])fex.xmm, 0, 16 );
+        }
+    }
+    else ERR( IOS_CMD "fex state: not available (%s)\n", pBTCpu64IosCrashMailerData ? "no emulator state" : "export missing" );
+
+    /* 2. stack walk from the x64 rsp */
+    rsp = ctx.Rsp;
+    if (rsp < stack_lo || rsp >= stack_hi)
+        ERR( IOS_CMD "stack: x64 rsp %p is outside this thread's stack [%p,%p): no stack walk\n",
+             (void *)rsp, (void *)stack_lo, (void *)stack_hi );
+    else
+    {
+        ULONG_PTR slots = min( 2048, (stack_hi - rsp) / 8 ), chunk[64], s;
+        ERR( IOS_CMD "stack: %Iu slots from rsp=%p to the stack base %p; values in an executable section of an image "
+             "(at most 24):\n", slots, (void *)rsp, (void *)stack_hi );
+        for (s = 0; s < slots && ncallers < 24; s += 64)
+        {
+            ULONG_PTR cnt = min( 64, slots - s ), j;
+            if (ios_cmd_read( rsp + s * 8, chunk, cnt * 8 ) != cnt * 8)
+            {
+                ERR( IOS_CMD "stack: slot rsp+%Ix not readable, walk ends\n", s * 8 );
+                break;
+            }
+            for (j = 0; j < cnt && ncallers < 24; j++)
+            {
+                ULONG_PTR v = chunk[j], pe = (ULONG_PTR)xlate_ios_jit_rev( (void *)chunk[j] ), c;
+                struct ios_cmd_mod *m;
+                if (pe < 0x10000 || (pe >= stack_lo && pe < stack_hi)) continue;
+                if (!(m = ios_cmd_module( pe )) || !ios_cmd_in_exec( m, pe )) continue;
+                caller_slot[ncallers] = rsp + (s + j) * 8;
+                caller_val[ncallers] = v;
+                ERR( IOS_CMD "caller #%d slot rsp+%Ix = %p -> %s+0x%lx%s%s\n", ncallers, (s + j) * 8, (void *)v,
+                     m->name, (ULONG)(pe - m->base), pe != v ? " (pool alias)" : "",
+                     RtlIsEcCode( pe ) ? " [EC]" : " [x64]" );
+                for (c = 0; c < 9; c++)
+                {
+                    char what[24];
+                    int off = (int)(c * 64) - 512;
+                    sprintf( what, "  code ret%c%d", off < 0 ? '-' : '+', off < 0 ? -off : off );
+                    ios_cmd_hexline( what, pe - 512 + c * 64, 64 );
+                }
+                ncallers++;
+            }
+        }
+        ERR( IOS_CMD "stack: %d callers\n", ncallers );
+    }
+
+    /* 3. memory around the registers and the first 8 callers' frames */
+    for (k = 0; k < 16; k++)
+    {
+        char what[32];
+        if (g[k] < 0x10000 || g[k] >= 0x800000000000ULL) continue;
+        sprintf( what, "mem %s-64", gpr_names[k] );
+        ios_cmd_hexline( what, g[k] - 64, 64 );
+        sprintf( what, "mem %s", gpr_names[k] );
+        ios_cmd_hexline( what, g[k], 64 );
+    }
+    for (k = 0; k < ncallers && k < 8; k++)
+    {
+        char what[40];
+        ULONG_PTR saved_rbp = 0;
+        sprintf( what, "frame #%d slot-64", k );
+        ios_cmd_hexline( what, caller_slot[k] - 64, 64 );
+        sprintf( what, "frame #%d slot", k );
+        ios_cmd_hexline( what, caller_slot[k], 64 );
+        if (ios_cmd_read( caller_slot[k] - 8, &saved_rbp, 8 ) == 8 && saved_rbp >= stack_lo && saved_rbp + 64 <= stack_hi)
+        {
+            sprintf( what, "frame #%d [slot-8]=rbp-64", k );
+            ios_cmd_hexline( what, saved_rbp - 64, 64 );
+            sprintf( what, "frame #%d [slot-8]=rbp", k );
+            ios_cmd_hexline( what, saved_rbp, 64 );
+        }
+    }
+
+    /* 4. exceptions */
+    n = (ULONG)ios_xr_next;
+    first = n > 64 ? n - 64 : 0;
+    ERR( IOS_CMD "exceptions: last %lu of %lu in [exc-ring] (+%ld page-decrypt faults not listed), oldest first%s\n",
+         n - first, n, ios_xr_decrypt, ios_xr_mode == 2 ? "" : " (MADEIRA_EXC_RING=0: none recorded)" );
+    for (i = first; i < n; i++)
+    {
+        const struct ios_xr_ent *e = &ios_xr[i % IOS_XR_N];
+        ERR( IOS_CMD "exc #%lu -%lums tid=%04lx code=%08lx addr=%p (%s) p0=%p p1=%p sp=%p x%lu handlers=%u took=%s %p (%s) "
+             "ret=%ld\n", i, now - e->tick, e->tid, e->code, (void *)e->addr, ios_cmd_where( e->addr, w1, sizeof(w1) ),
+             (void *)e->p0, (void *)e->p1, (void *)e->sp, e->reps + 1, e->nh, ios_cmd_hkind( e->hkind ),
+             (void *)e->handler, e->handler ? ios_cmd_where( e->handler, w2, sizeof(w2) ) : "-", (long)e->hret );
+    }
+    n = (ULONG)ios_cmd_xctx_next;
+    first = n > 12 ? n - 12 : 0;
+    ERR( IOS_CMD "exception contexts (x64, as handed to the handlers): last %lu, oldest first\n", n - first );
+    for (i = first; i < n; i++)
+    {
+        const struct ios_cmd_xctx *x = &ios_cmd_xctx[i % IOS_CMD_XCTX_N];
+        if (!x->xr) continue;
+        ERR( IOS_CMD "ctx exc #%ld tid=%04lx code=%08lx ExceptionAddress=%p rip=%I64x (%s) delta=%I64d eflags=%08lx RF=%lu "
+             "TF=%lu ContextFlags=%08lx mxcsr=%08lx fcw=%04x\n", x->xr - 1, x->tid, x->code, (void *)x->addr, x->rip,
+             ios_cmd_where( x->rip, w1, sizeof(w1) ), (LONGLONG)(x->rip - x->addr), x->eflags, (x->eflags >> 16) & 1,
+             (x->eflags >> 8) & 1, x->ctxflags, x->mxcsr, x->fcw );
+        ios_cmd_regs( "ctx", x->gpr );
+        ERR( IOS_CMD "ctx dr0=%I64x dr1=%I64x dr2=%I64x dr3=%I64x dr6=%I64x dr7=%I64x\n",
+             x->dr[0], x->dr[1], x->dr[2], x->dr[3], x->dr[4], x->dr[5] );
+        ios_cmd_xmm( "ctx", (const ULONG64 (*)[2])x->xmm, 0, 16 );
+    }
+    if (pBTCpu64IosCrashMailerData)
+    {
+        UINT cnt = pBTCpu64IosCrashMailerData( 1, ios_cmd_fexr, sizeof(ios_cmd_fexr) );
+        ERR( IOS_CMD "fex delivered-context ring (assert-dump-2, all threads, JIT-raised only): %u entries, newest first, "
+             "contexts for the newest 12\n", cnt );
+        for (i = 0; i < cnt; i++)
+        {
+            const struct ios_cmd_fex_exc *e = &ios_cmd_fexr[i];
+            /* ARM64EC: rax=x8 rcx=x0 rdx=x1 rbx=x27 rsp=sp rbp=fp rsi=x25 rdi=x26 r8-r11=x2-x5 r12-r15=x19-x22 */
+            ULONG64 r[16] = { e->x[8], e->x[0], e->x[1], e->x[27], e->sp, e->x[29], e->x[25], e->x[26],
+                              e->x[2], e->x[3], e->x[4], e->x[5], e->x[19], e->x[20], e->x[21], e->x[22] };
+            ERR( IOS_CMD "fexexc seq=%I64u tid=%04x code=%08x rip=%I64x (%s) sp=%I64x x86eflags=%08x liveTF=%u cpsr=%08x "
+                 "fpcr=%08x fpsr=%08x flags=%08x\n", e->seq, e->tid, e->code, e->pc, ios_cmd_where( e->pc, w1, sizeof(w1) ),
+                 e->sp, e->eflags, e->live_tf, e->cpsr, e->fpcr, e->fpsr, e->ctxflags );
+            if (i >= 12) continue;
+            ios_cmd_regs( "fexexc", r );
+            ios_cmd_xmm( "fexexc", (const ULONG64 (*)[2])e->v, 0, 16 );
+        }
+    }
+
+    /* 5. the calling thread's last 4096 translated blocks (FEX ml1205 ring, pointer at TEB+0x1710) */
+    {
+        ULONG_PTR ring = 0;
+        ULONG64 idx = 0;
+        ios_cmd_read( (ULONG_PTR)teb + 0x1710, &ring, sizeof(ring) );
+        if (!ring || ios_cmd_read( ring, &idx, 8 ) != 8 ||
+            ios_cmd_read( ring + 8, ios_cmd_blk, sizeof(ios_cmd_blk) ) != sizeof(ios_cmd_blk))
+            ERR( IOS_CMD "blocks: no block ring on this thread (FEX turns it on for Overwatch.exe; MADEIRA_BLOCK_RING=1 "
+                 "elsewhere)\n" );
+        else
+        {
+            ULONG cnt = 4096, start, j;
+            idx &= 4095;
+            while (cnt && !ios_cmd_blk[(idx + 4096 - cnt) & 4095]) cnt--;
+            start = (ULONG)(idx + 4096 - cnt) & 4095;
+            ERR( IOS_CMD "blocks: last %lu translated blocks entered by this thread, oldest first, as rip/length; the "
+                 "newest 48 with module+rva first\n", cnt );
+            for (j = cnt > 48 ? cnt - 48 : 0; j < cnt; j++)
+            {
+                ULONG64 ent = ios_cmd_blk[(start + j) & 4095];
+                ERR( IOS_CMD "blk -%lu %I64x/%x %s\n", cnt - j, ent & 0xffffffffffffULL, (UINT)(ent >> 48),
+                     ios_cmd_where( (ULONG_PTR)(ent & 0xffffffffffffULL), w1, sizeof(w1) ) );
+            }
+            for (j = 0; j < cnt; j += 8)
+            {
+                char line[8 * 22 + 1];
+                int o = 0, b;
+                for (b = 0; b < 8 && j + b < cnt; b++)
+                {
+                    ULONG64 ent = ios_cmd_blk[(start + j + b) & 4095];
+                    o += sprintf( line + o, " %I64x/%x", ent & 0xffffffffffffULL, (UINT)(ent >> 48) );
+                }
+                ERR( IOS_CMD "blks -%lu:%s\n", cnt - j, line );
+            }
+        }
+    }
+
+    /* 6. queries */
+    n = (ULONG)ios_cmd_q_next;
+    first = n > IOS_CMD_Q_N ? n - IOS_CMD_Q_N : 0;
+    ERR( IOS_CMD "queries: last %lu of %lu information queries, oldest first (data = first 32 bytes of the result, or "
+         "of the input for a set)\n", n - first, n );
+    for (i = first; i < n; i++)
+    {
+        const struct ios_cmd_q *q = &ios_cmd_q[i % IOS_CMD_Q_N];
+        char hex[32 * 3 + 1];
+        if (q->seq != i + 1) continue;
+        ios_cmd_hex( hex, q->data, sizeof(q->data), sizeof(q->data) );
+        ERR( IOS_CMD "q #%lu -%lums tid=%04lx %s h=%p class=%lx status=%08lx len=%lu retlen=%ld data=%s\n", i, now - q->tick,
+             q->tid, ios_cmd_qname[q->fn < ARRAY_SIZE(ios_cmd_qname) ? q->fn : 0], (void *)q->handle, q->cls,
+             q->status, q->len, (long)q->retlen, hex );
+    }
+    ERR( IOS_CMD "vm: NtQueryVirtualMemory calls by class: 0=%ld 1=%ld 2=%ld 3=%ld 4=%ld 5=%ld 6=%ld 7=%ld 8=%ld 9=%ld "
+         "10=%ld 11=%ld 12=%ld 13=%ld 14=%ld 15+=%ld\n", ios_cmd_vm_count[0], ios_cmd_vm_count[1], ios_cmd_vm_count[2],
+         ios_cmd_vm_count[3], ios_cmd_vm_count[4], ios_cmd_vm_count[5], ios_cmd_vm_count[6], ios_cmd_vm_count[7],
+         ios_cmd_vm_count[8], ios_cmd_vm_count[9], ios_cmd_vm_count[10], ios_cmd_vm_count[11], ios_cmd_vm_count[12],
+         ios_cmd_vm_count[13], ios_cmd_vm_count[14], ios_cmd_vm_count[15] );
+    n = (ULONG)ios_cmd_vm_next;
+    first = n > IOS_CMD_VM_N ? n - IOS_CMD_VM_N : 0;
+    for (i = first; i < n; i++)
+    {
+        const struct ios_cmd_vm *v = &ios_cmd_vm[i % IOS_CMD_VM_N];
+        if (v->seq != i + 1) continue;
+        ERR( IOS_CMD "vm #%lu -%lums tid=%04lx process=%p addr=%p (%s) class=%lx status=%08lx base=%p size=%Ix state=%lx "
+             "protect=%lx type=%lx\n", i, now - v->tick, v->tid, v->process, (void *)v->addr,
+             ios_cmd_where( v->addr, w1, sizeof(w1) ), v->cls, v->status, (void *)v->base, v->size, v->state, v->protect,
+             v->type );
+    }
+    for (i = 0; i < ARRAY_SIZE(ios_cmd_dbgq); i++)
+    {
+        char hex[16 * 3 + 1];
+        ios_cmd_hex( hex, ios_cmd_dbga[i].data, 16, 16 );
+        if (!ios_cmd_dbga[i].count) ERR( IOS_CMD "debug-query %s: never asked\n", ios_cmd_dbgq[i].name );
+        else ERR( IOS_CMD "debug-query %s: %ld calls, last -%lums tid=%04lx status=%08lx len=%lu data=%s\n",
+                  ios_cmd_dbgq[i].name, ios_cmd_dbga[i].count, now - ios_cmd_dbga[i].tick, ios_cmd_dbga[i].tid,
+                  ios_cmd_dbga[i].status, ios_cmd_dbga[i].len, hex );
+    }
+    {
+        ULONG heap_flags[2] = { ~0u, ~0u };
+        UCHAR kd = 0xff;
+        ios_cmd_read( (ULONG_PTR)peb->ProcessHeap + 0x70, heap_flags, sizeof(heap_flags) );
+        ios_cmd_read( (ULONG_PTR)user_shared_data + 0x2d4, &kd, 1 );
+        ERR( IOS_CMD "debugger fields now: PEB BeingDebugged=%u NtGlobalFlag=%08lx; heap %p Flags=%08lx ForceFlags=%08lx "
+             "(x64 offsets 0x70/0x74); KUSER_SHARED_DATA+0x2d4 KdDebuggerEnabled=%02x\n", peb->BeingDebugged,
+             peb->NtGlobalFlag, peb->ProcessHeap, heap_flags[0], heap_flags[1], kd );
+    }
+    n = (ULONG)ios_cmd_unw_next;
+    first = n > IOS_CMD_UNW_N ? n - IOS_CMD_UNW_N : 0;
+    ERR( IOS_CMD "unwinds by the game in or right after an exception handler: %ld in all, last %lu (regs: rip rsp rbx rbp rsi "
+         "rdi r12 r13 r14 r15; match bits rbx rbp rsi rdi r12-r15 xmm6 xmm7 = value equals the slot it was restored from)\n",
+         ios_cmd_unw_total, n - first );
+    for (i = first; i < n; i++)
+    {
+        const struct ios_cmd_unw *u = &ios_cmd_unw[i % IOS_CMD_UNW_N];
+        if (u->seq != i + 1) continue;
+        ERR( IOS_CMD "unw #%lu -%lums tid=%04lx %s handler-depth=%lu since-exc=%ldms pc=%p (%s) base=%p target=%p frame=%p "
+             "status=%08lx checked=%03lx match=%03lx\n", i, now - u->tick, u->tid,
+             u->kind == 2 ? "RtlUnwindEx" : "RtlVirtualUnwind", u->depth, (long)u->since_exc, (void *)u->pc,
+             ios_cmd_where( u->pc, w1, sizeof(w1) ), (void *)u->base, (void *)u->target, (void *)u->frame, u->status,
+             u->checked, u->match );
+        ERR( IOS_CMD "unw   pre  %I64x %I64x %I64x %I64x %I64x %I64x %I64x %I64x %I64x %I64x xmm6=%016I64x%016I64x "
+             "xmm7=%016I64x%016I64x\n", u->pre[0], u->pre[1], u->pre[2], u->pre[3], u->pre[4], u->pre[5], u->pre[6],
+             u->pre[7], u->pre[8], u->pre[9], u->x6[0].High, u->x6[0].Low, u->x7[0].High, u->x7[0].Low );
+        ERR( IOS_CMD "unw   post %I64x %I64x %I64x %I64x %I64x %I64x %I64x %I64x %I64x %I64x xmm6=%016I64x%016I64x "
+             "xmm7=%016I64x%016I64x\n", u->post[0], u->post[1], u->post[2], u->post[3], u->post[4], u->post[5], u->post[6],
+             u->post[7], u->post[8], u->post[9], u->x6[1].High, u->x6[1].Low, u->x7[1].High, u->x7[1].Low );
+    }
+    n = (ULONG)ios_cmd_gc_next;
+    first = n > IOS_CMD_GC_N ? n - IOS_CMD_GC_N : 0;
+    ERR( IOS_CMD "NtGetContextThread on other threads: %lu calls, last %lu (target and suspend are read now, at the "
+         "dump; 0000/-1 when the handle is gone)\n", n, n - first );
+    for (i = first; i < n; i++)
+    {
+        struct ios_cmd_gc *c = &ios_cmd_gc[i % IOS_CMD_GC_N];
+        THREAD_BASIC_INFORMATION tbi;
+        if (c->seq != i + 1) continue;
+        if (!syscall_NtQueryInformationThread( (HANDLE)c->handle, ThreadBasicInformation, &tbi, sizeof(tbi), NULL ))
+            c->target = HandleToULong( tbi.ClientId.UniqueThread );
+        syscall_NtQueryInformationThread( (HANDLE)c->handle, ThreadSuspendCount, &c->suspend, sizeof(c->suspend), NULL );
+        ERR( IOS_CMD "getctx #%lu -%lums tid=%04lx target=%04lx suspend=%ld want=%08lx status=%08lx got=%08lx rip=%I64x (%s) "
+             "eflags=%08lx dr0=%I64x dr1=%I64x dr2=%I64x dr3=%I64x dr6=%I64x dr7=%I64x\n", i, now - c->tick, c->tid,
+             c->target, (long)c->suspend, c->want, c->status, c->ctxflags, c->rip, ios_cmd_where( c->rip, w1, sizeof(w1) ),
+             c->eflags, c->dr[0], c->dr[1], c->dr[2], c->dr[3], c->dr[4], c->dr[5] );
+        if (!c->status) ios_cmd_regs( "getctx", c->gpr );
+    }
+
+    /* 7. files */
+    for (k = 0; k < 2; k++)
+    {
+        const struct ios_cmd_file *ring = k ? ios_cmd_fw : ios_cmd_f;
+        ULONG cap = k ? IOS_CMD_FW_N : IOS_CMD_F_N;
+        n = (ULONG)(k ? ios_cmd_fw_next : ios_cmd_f_next);
+        first = n > cap ? n - cap : 0;
+        ERR( IOS_CMD "%s: last %lu of %lu NtCreateFile calls, oldest first\n", k ? "files-written" : "files", n - first, n );
+        for (i = first; i < n; i++)
+        {
+            const struct ios_cmd_file *f = &ring[i % cap];
+            if (f->seq != i + 1) continue;
+            ERR( IOS_CMD "%s #%lu -%lums tid=%04lx access=%08lx dispo=%lx options=%lx status=%08lx root=%p handle=%p %s\n",
+                 k ? "fw" : "f", i, now - f->tick, f->tid, f->access, f->dispo, f->options, f->status, (void *)f->root,
+                 (void *)f->handle, debugstr_wn( f->name, f->len ) );
+        }
+    }
+    {
+        ULONG ret = 0, shown = 0, mine = 0;
+        NTSTATUS st = syscall_NtQuerySystemInformation( SystemExtendedHandleInformation, &ios_cmd_handles,
+                                                        sizeof(ios_cmd_handles), &ret );
+        if (st) ERR( IOS_CMD "handles: SystemExtendedHandleInformation failed %08lx (needs %lu bytes)\n", st, ret );
+        else
+        {
+            ULONG_PTR pid = (ULONG_PTR)teb->ClientId.UniqueProcess, j;
+            ULONG_PTR count = min( ios_cmd_handles.info.NumberOfHandles,
+                                   (sizeof(ios_cmd_handles) - offsetof(SYSTEM_HANDLE_INFORMATION_EX, Handles)) /
+                                   sizeof(SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX) );
+            for (j = 0; j < count && mine < 4096 && shown < 64; j++)
+            {
+                static struct { UNICODE_STRING str; WCHAR buf[520]; } on;
+                const SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX *h = (const SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX *)
+                    (ios_cmd_handles.buf + offsetof(SYSTEM_HANDLE_INFORMATION_EX, Handles)) + j;
+                ULONG got = 0;
+                if (h->UniqueProcessId != pid) continue;
+                mine++;
+                if (syscall_NtQueryObject( (HANDLE)h->HandleValue, ObjectNameInformation, &on, sizeof(on) - sizeof(WCHAR),
+                                           &got ) || !on.str.Buffer || on.str.Length < 8 * sizeof(WCHAR))
+                    continue;
+                /* files: \??\X:\... ; and named pipes */
+                if (!(on.str.Buffer[0] == '\\' && on.str.Buffer[1] == '?' && on.str.Buffer[2] == '?' && on.str.Buffer[5] == ':') &&
+                    !ios_cmd_wcsistr( on.str.Buffer, on.str.Length / sizeof(WCHAR), "\\device\\namedpipe" ))
+                    continue;
+                shown++;
+                ERR( IOS_CMD "handle %04Ix access=%08lx type=%u %s\n", h->HandleValue, h->GrantedAccess,
+                     h->ObjectTypeIndex, debugstr_wn( on.str.Buffer, on.str.Length / sizeof(WCHAR) ) );
+            }
+            ERR( IOS_CMD "handles: %lu of this process looked at, %lu file/pipe names shown (at most 64)\n", mine, shown );
+        }
+    }
+    if (!ioscmd_NtQuerySystemTime( &sys_now ))
+    {
+        static WCHAR exe_dir[300], temp[300];
+        LONGLONG since = sys_now.QuadPart - 60 * (LONGLONG)10000000;
+        USHORT dir_len = ios_cmd_pstr( peb->ProcessParameters, &peb->ProcessParameters->ImagePathName, exe_dir,
+                                       ARRAY_SIZE(exe_dir) );
+        UNICODE_STRING var, value;
+
+        while (dir_len && exe_dir[dir_len - 1] != '\\') dir_len--;
+        if (dir_len) dir_len--;
+        ios_cmd_scan_root( "the game folder", exe_dir, dir_len, 3, since, sys_now.QuadPart );
+        /* the folder above CrashMailer's x64\, when it is not under the game folder */
+        len = image_len;
+        for (k = 0; k < 2; k++)
+        {
+            while (len && image[len - 1] != '\\') len--;
+            if (len) len--;
+        }
+        if (len && (len < dir_len || memcmp( image, exe_dir, dir_len * sizeof(WCHAR) )))
+        {
+            const WCHAR *img = image;
+            if (len > 4 && img[0] == '\\' && img[1] == '?' && img[2] == '?' && img[3] == '\\') { img += 4; len -= 4; }
+            ios_cmd_scan_root( "CrashMailer's folder", img, len, 2, since, sys_now.QuadPart );
+        }
+        RtlInitUnicodeString( &var, L"TEMP" );
+        value.Buffer = temp;
+        value.Length = 0;
+        value.MaximumLength = sizeof(temp) - sizeof(WCHAR);
+        if (!RtlQueryEnvironmentVariable_U( NULL, &var, &value ) && value.Length)
+        {
+            USHORT tl = value.Length / sizeof(WCHAR);
+            if (tl && temp[tl - 1] == '\\') tl--;
+            ios_cmd_scan_root( "TEMP", temp, tl, 1, since, sys_now.QuadPart );
+        }
+    }
+    ERR( IOS_CMD "images seen by this dump (base size name):\n" );
+    for (i = 0; i < ios_cmd_nmods; i++)
+        ERR( IOS_CMD "image %p %08Ix %s\n", (void *)ios_cmd_mods[i].base, ios_cmd_mods[i].size, ios_cmd_mods[i].name );
+    ERR( IOS_CMD "end of dump (%lu ms)\n", NtGetTickCount() - now );
+}
+
+/* the NtCreateUserProcess hook: dumps when the image is CrashMailer and this is the process's first one */
+static void ios_cmd_check( const RTL_USER_PROCESS_PARAMETERS *params, ULONG process_flags, ULONG thread_flags )
+{
+    static WCHAR image[300];
+    USHORT len;
+    LONG internal;
+
+    if (ios_cmd_mode != 2 || !params || ios_cmd_done) return;
+    if (!ios_cmd_readable( (ULONG_PTR)params, sizeof(*params), NULL )) return;   /* the block itself is readable */
+    len = ios_cmd_pstr( params, &params->ImagePathName, image, ARRAY_SIZE(image) );
+    if (!ios_cmd_wcsistr( image, len, "crashmailer" ))
+    {
+        /* no image path in the block: the program is the start of the command line */
+        if (len) return;
+        len = ios_cmd_pstr( params, &params->CommandLine, image, ARRAY_SIZE(image) );
+        if (!ios_cmd_wcsistr( image, len, "crashmailer" )) return;
+    }
+    if (InterlockedExchange( &ios_cmd_done, 1 )) return;
+    internal = ios_cmd_internal_enter();
+    InterlockedExchange( &ios_cmd_dumping, 1 );
+    ios_cmd_dump( params, image, len, process_flags, thread_flags );
+    InterlockedExchange( &ios_cmd_dumping, 0 );
+    ios_cmd_internal_leave( internal );
+}
+
+NTSTATUS SYSCALL_API NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_handle_ptr,
+                                          ACCESS_MASK process_access, ACCESS_MASK thread_access,
+                                          OBJECT_ATTRIBUTES *process_attr, OBJECT_ATTRIBUTES *thread_attr,
+                                          ULONG process_flags, ULONG thread_flags,
+                                          RTL_USER_PROCESS_PARAMETERS *params, PS_CREATE_INFO *info,
+                                          PS_ATTRIBUTE_LIST *ps_attr )
+{
+    LONG dumped = ios_cmd_done;
+    NTSTATUS status;
+
+    ios_cmd_check( params, process_flags, thread_flags );   /* madeira [crashmailer-dump] */
+    status = syscall_NtCreateUserProcess( process_handle_ptr, thread_handle_ptr, process_access, thread_access,
+                                          process_attr, thread_attr, process_flags, thread_flags, params, info, ps_attr );
+    if (!dumped && ios_cmd_done)
+        ERR( IOS_CMD "NtCreateUserProcess for CrashMailer returned %08lx\n", status );
+    return status;
+}
+
+NTSTATUS SYSCALL_API NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class, void *info, ULONG size, ULONG *ret_len )
+{
+    NTSTATUS status = syscall_NtQueryInformationProcess( handle, class, info, size, ret_len );
+    if (ios_cmd_rec()) ios_cmd_q_record( IOS_CMD_QIP, handle, class, status, info, size, ret_len );
+    return status;
+}
+
+NTSTATUS SYSCALL_API NtSetInformationProcess( HANDLE handle, PROCESSINFOCLASS class, void *info, ULONG size )
+{
+    NTSTATUS status = syscall_NtSetInformationProcess( handle, class, info, size );
+    if (ios_cmd_rec()) ios_cmd_q_record( IOS_CMD_SIP, handle, class, status, info, size, NULL );
+    return status;
+}
+
+NTSTATUS SYSCALL_API NtQueryInformationThread( HANDLE handle, THREADINFOCLASS class, void *data, ULONG length, ULONG *ret_len )
+{
+    NTSTATUS status = syscall_NtQueryInformationThread( handle, class, data, length, ret_len );
+    if (ios_cmd_rec()) ios_cmd_q_record( IOS_CMD_QIT, handle, class, status, data, length, ret_len );
+    return status;
+}
+
+NTSTATUS SYSCALL_API NtSetInformationThread( HANDLE handle, THREADINFOCLASS class, const void *data, ULONG length )
+{
+    NTSTATUS status = syscall_NtSetInformationThread( handle, class, data, length );
+    if (ios_cmd_rec()) ios_cmd_q_record( IOS_CMD_SIT, handle, class, status, data, length, NULL );
+    return status;
+}
+
+NTSTATUS SYSCALL_API NtQuerySystemInformationEx( SYSTEM_INFORMATION_CLASS class, void *query, ULONG query_len,
+                                                 void *info, ULONG size, ULONG *ret_size )
+{
+    NTSTATUS status = syscall_NtQuerySystemInformationEx( class, query, query_len, info, size, ret_size );
+    if (ios_cmd_rec()) ios_cmd_q_record( IOS_CMD_QSIX, NULL, class, status, info, size, ret_size );
+    return status;
+}
+
+NTSTATUS SYSCALL_API NtQueryObject( HANDLE handle, OBJECT_INFORMATION_CLASS info_class, void *ptr, ULONG len, ULONG *used_len )
+{
+    NTSTATUS status = syscall_NtQueryObject( handle, info_class, ptr, len, used_len );
+    if (ios_cmd_rec()) ios_cmd_q_record( IOS_CMD_QO, handle, info_class, status, ptr, len, used_len );
+    return status;
+}
+
+NTSTATUS SYSCALL_API NtQueryVirtualMemory( HANDLE process, LPCVOID addr, MEMORY_INFORMATION_CLASS info_class,
+                                           PVOID buffer, SIZE_T len, SIZE_T *res_len )
+{
+    NTSTATUS status = syscall_NtQueryVirtualMemory( process, addr, info_class, buffer, len, res_len );
+    if (ios_cmd_rec()) ios_cmd_vm_record( process, addr, info_class, status, len >= sizeof(MEMORY_BASIC_INFORMATION) ? buffer : NULL );
+    return status;
+}
+
+NTSTATUS SYSCALL_API NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr, IO_STATUS_BLOCK *io,
+                                   LARGE_INTEGER *alloc_size, ULONG attributes, ULONG sharing, ULONG disposition,
+                                   ULONG options, void *ea_buffer, ULONG ea_length )
+{
+    NTSTATUS status = syscall_NtCreateFile( handle, access, attr, io, alloc_size, attributes, sharing, disposition,
+                                            options, ea_buffer, ea_length );
+    if (ios_cmd_rec() && status != STATUS_ACCESS_VIOLATION)
+        ios_cmd_file_record( handle, access, attr, disposition, options, status );
+    return status;
+}
+
+/* [crashmailer-dump]: after the existing NtGetContextThread wrapper, for another thread */
+/* no syscalls here (GC-style suspend/GetThreadContext loops call this per thread): the handle's thread id and
+ * suspend count are looked up at the dump */
+static void ios_cmd_getctx( HANDLE handle, const CONTEXT *context, ULONG want, NTSTATUS status )
+{
+    struct ios_cmd_gc *c;
+    ULONG n, target = 0, suspend = ~0u;
+
+    if (!ios_cmd_rec() || handle == GetCurrentThread()) return;
+    n = (ULONG)InterlockedIncrement( &ios_cmd_gc_next );
+    c = &ios_cmd_gc[(n - 1) % IOS_CMD_GC_N];
+    c->seq = 0;
+    c->tick = NtGetTickCount();
+    c->tid = ios_cmd_tid();
+    c->target = target;
+    c->suspend = suspend;
+    c->want = want;
+    c->status = status;
+    c->handle = (ULONG_PTR)handle;
+    c->ctxflags = status ? 0 : context->ContextFlags;
+    c->eflags = status ? 0 : context->EFlags;
+    if (!status)
+    {
+        memcpy( c->gpr, &context->Rax, sizeof(c->gpr) );
+        c->rip = context->Rip;
+        c->dr[0] = context->Dr0; c->dr[1] = context->Dr1; c->dr[2] = context->Dr2; c->dr[3] = context->Dr3;
+        c->dr[4] = context->Dr6; c->dr[5] = context->Dr7;
+    }
+    else
+    {
+        memset( c->gpr, 0, sizeof(c->gpr) );
+        memset( c->dr, 0, sizeof(c->dr) );
+        c->rip = 0;
+    }
+    c->seq = n;
+}
+
 
 NTSTATUS SYSCALL_API NtTerminateProcess( HANDLE handle, LONG exit_code )
 {
@@ -4204,7 +5685,18 @@ static void ios_wild_exec_probe( const EXCEPTION_RECORD *rec, const CONTEXT *ctx
 }
 
 static void ios_tlswatch_pe_arm( const char *where );
+/* madeira [crashmailer-dump]: ntdll's own SEH walk; its unwinds are not the game's */
+static NTSTATUS call_seh_handlers_impl( EXCEPTION_RECORD *rec, CONTEXT *orig_context );
 NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
+{
+    LONG internal = ios_cmd_internal_enter();
+    NTSTATUS status = call_seh_handlers_impl( rec, orig_context );
+
+    ios_cmd_internal_leave( internal );
+    return status;
+}
+
+static NTSTATUS call_seh_handlers_impl( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
 {
     if (rec && rec->ExceptionCode == 0x406D1388) ios_tlswatch_pe_arm( "call_seh_handlers entry" );
     EXCEPTION_REGISTRATION_RECORD *teb_frame = NtCurrentTeb()->Tib.ExceptionList;
@@ -4793,6 +6285,7 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
             {
                 PEXCEPTION_ROUTINE handler = dispatch.LanguageHandler;
                 BOOLEAN is_ec = RtlIsEcCode( (ULONG_PTR)handler );
+                LONG cmd_saved;   /* madeira [crashmailer-dump] */
 
                 if (is_ec)
                 {
@@ -4801,8 +6294,11 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
                 }
                 ios_seh_xlate_note( dispatch.LanguageHandler, handler, is_ec );
 
+                cmd_saved = ios_cmd_handler( rec, 2, dispatch.LanguageHandler, 0, 0 );
                 res = call_seh_handler( rec, dispatch.EstablisherFrame, orig_context,
                                         &dispatch, handler );
+                ios_cmd_handler( rec, 2, dispatch.LanguageHandler, res, 1 );
+                ios_cmd_internal_leave( cmd_saved );
             }
             rec->ExceptionFlags &= EXCEPTION_NONCONTINUABLE;
             TRACE( "handler at %p returned %lu\n", dispatch.LanguageHandler, res );
@@ -4832,8 +6328,13 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
         {
             TRACE( "calling TEB handler %p (rec=%p frame=%p context=%p dispatch=%p) sp=%I64x\n",
                    teb_frame->Handler, rec, teb_frame, orig_context, &dispatch, context.Sp );
-            res = call_seh_handler( rec, (ULONG_PTR)teb_frame, orig_context,
-                                    &dispatch, (PEXCEPTION_ROUTINE)teb_frame->Handler );
+            {
+                LONG cmd_saved = ios_cmd_handler( rec, 3, teb_frame->Handler, 0, 0 );   /* madeira [crashmailer-dump] */
+                res = call_seh_handler( rec, (ULONG_PTR)teb_frame, orig_context,
+                                        &dispatch, (PEXCEPTION_ROUTINE)teb_frame->Handler );
+                ios_cmd_handler( rec, 3, teb_frame->Handler, res, 1 );
+                ios_cmd_internal_leave( cmd_saved );
+            }
             TRACE( "TEB handler at %p returned %lu\n", teb_frame->Handler, res );
 
             switch (res)
@@ -4985,9 +6486,11 @@ static void ccall_peek_fixup( EXCEPTION_RECORD *rec, ARM64_NT_CONTEXT *arm_ctx )
 
 static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD *rec, struct xcontext *context, ARM64_NT_CONTEXT *arm_ctx )
 {
+    LONG xr_index;   /* madeira [crashmailer-dump] */
+
     if (rec->ExceptionCode == STATUS_EMULATION_SYSCALL) dispatch_syscall( arm_ctx );
     if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION) ccall_peek_fixup( rec, arm_ctx );
-    ios_xr_record( rec, arm_ctx->Sp );   /* madeira-bcd [exc-ring], before note_av so the arm is not counted */
+    xr_index = ios_xr_record( rec, arm_ctx->Sp );   /* madeira-bcd [exc-ring], before note_av so the arm is not counted */
     if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION) ios_sp_note_av( rec, arm_ctx->Sp );   /* madeira-bcd [subpage-sweep] */
     init_xcontext( context, arm_ctx );
     ios_dr_fill( (CONTEXT *)&context->c );   /* madeira [dr-pass]: real x64 exception contexts carry Dr0-Dr7 */
@@ -5388,6 +6891,8 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD 
                  (void *)(ULONG_PTR)context->c.AMD64_Context.Rip, (void *)(ULONG_PTR)context->c.AMD64_Context.Rsp,
                  (void *)(ULONG_PTR)arm_ctx->Pc );
     }
+    if (rec->ExceptionCode != STATUS_EMULATION_SYSCALL)   /* madeira [crashmailer-dump]: the context handlers get */
+        ios_cmd_exc_ctx( xr_index, rec, &context->c.AMD64_Context );
     /* call x64 dispatcher if the thunk or the function pointer was modified */
     /* iOS-Madeira ml409 (#66): the fatal [bogus-ctx] walks a context whose Rsp
      * high dword became exactly 1 and whose Rip/Rbp/R12 turned into FEX-band
@@ -5413,7 +6918,10 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD 
                      patched, pWow64PrepareForException );
         }
         if (pWow64PrepareForException || patched)
+        {
+            if (patched) ios_cmd_note_ki( rec, KiUserExceptionDispatcher_thunk );   /* madeira [crashmailer-dump] */
             return KiUserExceptionDispatcher_thunk;
+        }
     }
     return NULL;
 }
@@ -5756,8 +7264,12 @@ static BOOL unwind_one_frame( CONTEXT *context )
     ULONG_PTR lookup_pc = (ULONG_PTR)xlate_ios_jit_rev( (void *)pc );
     RUNTIME_FUNCTION *func = RtlLookupFunctionEntry( lookup_pc, &base, NULL );
 
+    LONG internal;
+
     if (!func) return FALSE;
+    internal = ios_cmd_internal_enter();   /* madeira [crashmailer-dump]: ntdll's own unwind */
     RtlVirtualUnwind( UNW_FLAG_NHANDLER, base, lookup_pc, func, context, &data, &frame, NULL );
+    ios_cmd_internal_leave( internal );
     return TRUE;
 }
 
@@ -6065,8 +7577,12 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
     ULONG_PTR frame;
     DWORD i, res;
     BOOL is_target_ec = RtlIsEcCode( (ULONG_PTR)target_ip );
+    int cmd_tok;          /* madeira [crashmailer-dump] */
+    LONG cmd_internal;
 
     RtlCaptureContext( context );
+    cmd_tok = ios_cmd_unwind_pre( 2, 0, (ULONG_PTR)target_ip, context );
+    cmd_internal = ios_cmd_internal_enter();
     new_context.AMD64_Context = *context;
     if (rec && rec->ExceptionCode == 0x406D1388) ios_tlswatch_pe_arm( "RtlUnwindEx entry" );
 
@@ -6249,6 +7765,8 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
 
     if (is_target_ec) context->Rcx = (ULONG64)retval;
     else context->Rax = (ULONG64)retval;
+    ios_cmd_internal_leave( cmd_internal );   /* madeira [crashmailer-dump] */
+    ios_cmd_unwind_post( cmd_tok, context, 0, NULL, (ULONG_PTR)target_ip, (ULONG_PTR)end_frame );
     RtlRestoreContext( context, rec );
 }
 
@@ -6330,6 +7848,7 @@ ULONG WINAPI RtlWalkFrameChain( void **buffer, ULONG count, ULONG flags )
     CONTEXT context;
     void *data;
     ULONG i, skip = flags >> 8, num_entries = 0;
+    LONG internal = ios_cmd_internal_enter();   /* madeira [crashmailer-dump]: ntdll's own unwind */
 
     RtlCaptureContext( &context );
 
@@ -6350,6 +7869,7 @@ ULONG WINAPI RtlWalkFrameChain( void **buffer, ULONG count, ULONG flags )
         if (context.Rsp == (ULONG_PTR)NtCurrentTeb()->Tib.StackBase) break;
         if (i >= skip) buffer[num_entries++] = (void *)context.Rip;
     }
+    ios_cmd_internal_leave( internal );
     return num_entries;
 }
 
@@ -6724,6 +8244,7 @@ void WINAPI LdrInitializeThunk( CONTEXT *arm_context, ULONG_PTR unk2, ULONG_PTR 
     }
 
     init_xcontext( &context, (ARM64_NT_CONTEXT *)arm_context );
+    ios_cmd_read_switch();   /* madeira [crashmailer-dump]: first thread, before loader_init() */
     loader_init( &context.c.AMD64_Context, (void **)&context.c.X0 );
     TRACE_(relay)( "\1Starting thread proc %p (arg=%p)\n", (void *)context.c.X0, (void *)context.c.X1 );
     NtContinue( &context.c.AMD64_Context, TRUE );
