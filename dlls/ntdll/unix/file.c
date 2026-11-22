@@ -4761,6 +4761,68 @@ static void remove_trailing_backslash( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *
 }
 
 /***********************************************************************
+ *           strip_globalroot
+ *
+ * madeira [globalroot] (env MADEIRA_GLOBALROOT = 0 turns it off; on by default). rev=globalroot-1.
+ *
+ * Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine patch 0085 "ntdll: Resolve
+ * \??\GLOBALROOT and \GLOBALROOT in file names" (LGPL-2.1 for Wine parts, MIT for FEX parts).
+ * \??\GLOBALROOT and \GLOBALROOT link to the root of the object namespace, so
+ * \??\GLOBALROOT\??\C:\dir\file names \??\C:\dir\file. Such names had no DOS prefix and failed with
+ * STATUS_BAD_DEVICE_TYPE, and the server could not open them either. His finding: "Arxan-protected games open
+ * their own image that way (\\.\GLOBALROOT\??\Z:\...\game.exe)". Leaves the name without them in nt_name,
+ * which then takes the place of the object name. As his, apart from the switch and the log: the switch is
+ * tested only for a name that has the prefix, and read on every such open (the unix image outlives a session
+ * on iOS); the rev line is printed whenever its value changes.
+ */
+static BOOL globalroot_on(void)
+{
+    static LONG last = -1;
+    const char *env = getenv( "MADEIRA_GLOBALROOT" );
+    LONG on = !(env && env[0] == '0' && !env[1]);
+
+    if (InterlockedExchange( &last, on ) != on)
+        ERR( "[globalroot] rev=globalroot-1 %s\n", on ? "on" : "off (MADEIRA_GLOBALROOT=0)" );
+    return on;
+}
+
+static NTSTATUS strip_globalroot( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name )
+{
+    static const WCHAR globalrootW[] = {'G','L','O','B','A','L','R','O','O','T','\\'};
+    static LONG logged;
+    const WCHAR *name = attr->ObjectName->Buffer;
+    ULONG len = attr->ObjectName->Length / sizeof(WCHAR), skip = 0, pos;
+    WCHAR *buffer;
+
+    if (attr->RootDirectory) return STATUS_SUCCESS;
+    for (;;)
+    {
+        pos = skip;
+        if (len - pos >= ARRAY_SIZE(nt_prefixW) && !memcmp( name + pos, nt_prefixW, sizeof(nt_prefixW) ))
+            pos += ARRAY_SIZE(nt_prefixW);
+        else if (len - pos >= 1 && name[pos] == '\\')
+            pos++;
+        else break;
+        if (len - pos < ARRAY_SIZE(globalrootW) || wcsnicmp( name + pos, globalrootW, ARRAY_SIZE(globalrootW) ))
+            break;
+        skip = pos + ARRAY_SIZE(globalrootW) - 1;  /* keep the backslash that starts the rest */
+    }
+    if (!skip || !globalroot_on()) return STATUS_SUCCESS;
+
+    len -= skip;
+    if (!(buffer = malloc( (len + 1) * sizeof(WCHAR) ))) return STATUS_NO_MEMORY;
+    memcpy( buffer, name + skip, len * sizeof(WCHAR) );
+    buffer[len] = 0;
+    if (InterlockedIncrement( &logged ) <= 16)
+        ERR( "[globalroot] %s -> %s\n", debugstr_us( attr->ObjectName ), debugstr_wn( buffer, len ) );
+    nt_name->Buffer = buffer;
+    nt_name->Length = len * sizeof(WCHAR);
+    nt_name->MaximumLength = nt_name->Length + sizeof(WCHAR);
+    attr->ObjectName = nt_name;
+    return STATUS_SUCCESS;
+}
+
+/***********************************************************************
  *           get_nt_and_unix_names
  *
  * Get the true NT name (potentially after wow64 redirection) and the
@@ -4804,8 +4866,20 @@ NTSTATUS get_nt_and_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name
     }
     else
     {
+        if ((status = strip_globalroot( attr, nt_name ))) return status;   /* madeira [globalroot] */
 #ifndef _WIN64
-        get_redirect( attr, nt_name );
+        {
+            /* [globalroot]: nt_name may hold the stripped name already; redirect into a copy */
+            UNICODE_STRING redir = { 0 };
+
+            get_redirect( attr, &redir );
+            if (redir.Buffer)
+            {
+                free( nt_name->Buffer );
+                *nt_name = redir;
+                attr->ObjectName = nt_name;
+            }
+        }
 #endif
         status = nt_to_unix_file_name( attr, nt_name, unix_name_ret, disposition, open_reparse );
     }
