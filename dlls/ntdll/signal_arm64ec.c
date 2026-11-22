@@ -2777,7 +2777,7 @@ NTSTATUS SYSCALL_API NtSetContextThread( HANDLE handle, const CONTEXT *context )
  * prepare_exception_arm64ec (before any hook), skipping page-decrypt faults (an access violation on
  * a PAGE_NOACCESS page of the main exe: only counted) and folding repeats of the same
  * code+address+thread among the last 8 entries into a count. The ring is printed once, when the process terminates. */
-#define IOS_XR_N 128
+#define IOS_XR_N 512   /* v2: 128 held only the last 0.3 s in 0.2.79 log 80f5a778 */
 static struct ios_xr_ent
 {
     ULONG code, tid, tick, reps;
@@ -2815,7 +2815,11 @@ static void ios_xr_record( const EXCEPTION_RECORD *rec, ULONG_PTR sp )
     for (i = 1; i <= 8 && i <= n; i++)
     {
         e = &ios_xr[(n - i) % IOS_XR_N];
-        if (e->code == rec->ExceptionCode && e->addr == (ULONG_PTR)rec->ExceptionAddress && e->tid == tid)
+        BOOL same_addr = e->addr == (ULONG_PTR)rec->ExceptionAddress;
+        /* v2: the game's int3 / ud bursts walk through a page one address at a time; fold them by page */
+        if ((rec->ExceptionCode == STATUS_BREAKPOINT || rec->ExceptionCode == STATUS_ILLEGAL_INSTRUCTION) &&
+            (e->addr >> 12) == ((ULONG_PTR)rec->ExceptionAddress >> 12)) same_addr = TRUE;
+        if (e->code == rec->ExceptionCode && same_addr && e->tid == tid)
         {
             InterlockedIncrement( (LONG *)&e->reps );
             e->tick = NtGetTickCount();
@@ -2841,7 +2845,7 @@ static void ios_xr_dump( const char *why, LONG exit_code )
 
     if (ios_xr_mode != 2 || InterlockedExchange( &ios_xr_printed, 1 )) return;
     first = n > IOS_XR_N ? n - IOS_XR_N : 0;
-    ERR( "[exc-ring] %s exit_code=%08lx: last %lu of %lu exceptions (+%ld page-decrypt faults not listed), oldest first rev=exc-ring-1\n",
+    ERR( "[exc-ring] %s exit_code=%08lx: last %lu of %lu exceptions (+%ld page-decrypt faults not listed), oldest first rev=exc-ring-2\n",
          why, (ULONG)exit_code, n - first, n, ios_xr_decrypt );
     for (i = first; i < n; i++)
     {
