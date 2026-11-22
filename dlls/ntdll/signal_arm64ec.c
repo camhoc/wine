@@ -1968,6 +1968,42 @@ static BOOL ios_xstate_revert(void)
     return ios_xsr_mode == 2;
 }
 
+/* madeira [ctx-x64-fields] (env MADEIRA_EC_CTX_X64_FIELDS = 0 turns it off). rev=ctx-x64-fields-1.
+ *
+ * Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine d100ac4215 "ntdll: Give an
+ * x64 exception context its segment registers and x87 control word, and recognise hot-patchable
+ * export prologues" (LGPL-2.1,
+ * https://github.com/metalsharp/MetalSharp-Wine). An exception context built from an ARM64 context
+ * said nothing of segments (no CONTEXT_SEGMENTS, though the selectors are filled in) and had an x87
+ * control word of 0, where x64 Windows hands a handler CONTEXT_SEGMENTS and 0x27f. His commit: protection
+ * code compares the context its exception handler gets with what x64 Windows gives it. (Our own 0.2.88
+ * log: Overwatch's loader takes ~537 int3 traps through its own handler before its check.) Ours applies
+ * it to exception contexts only, after init_xcontext(). */
+static LONG ios_cxf_mode;   /* 0 not read, 1 off, 2 on */
+
+static void ios_ctx_x64_fields( CONTEXT *context )
+{
+    if (!ios_cxf_mode)
+    {
+        UNICODE_STRING var, value;
+        WCHAR buffer[2];
+        PEB *peb = NtCurrentTeb()->Peb;
+        /* as in ios_xstate_revert(): before loader_init() FastPebLock is NULL, so read the block itself */
+        WCHAR *env = peb->FastPebLock ? NULL : peb->ProcessParameters->Environment;
+        RtlInitUnicodeString( &var, L"MADEIRA_EC_CTX_X64_FIELDS" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        ios_cxf_mode = (!RtlQueryEnvironmentVariable_U( env, &var, &value ) &&
+                        value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+        ERR( "[ctx-x64-fields] rev=ctx-x64-fields-1 %s\n", ios_cxf_mode == 2 ? "on" : "off (MADEIRA_EC_CTX_X64_FIELDS=0)" );
+    }
+    if (ios_cxf_mode != 2) return;
+    if ((context->ContextFlags & CONTEXT_AMD64_CONTROL) == CONTEXT_AMD64_CONTROL)
+        context->ContextFlags |= CONTEXT_AMD64_SEGMENTS;
+    if (!context->FltSave.ControlWord) context->FltSave.ControlWord = 0x27f;
+}
+
 /* [xstate-revert]: context_x64_to_arm() without reading the caller's XSTATE area. */
 static NTSTATUS ios_x64_to_arm( ARM64_NT_CONTEXT *arm_ctx, const CONTEXT *context )
 {
@@ -4873,6 +4909,7 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD 
     if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION) ios_sp_note_av( rec, arm_ctx->Sp );   /* madeira-bcd [subpage-sweep] */
     init_xcontext( context, arm_ctx );
     ios_dr_fill( (CONTEXT *)&context->c );   /* madeira [dr-pass]: real x64 exception contexts carry Dr0-Dr7 */
+    ios_ctx_x64_fields( (CONTEXT *)&context->c );   /* madeira [ctx-x64-fields] */
     /* rtcs-diag: the first 6 non-syscall exceptions whose hook pointer is NULL or differs from the value stored at init. */
     if (rtcs_diag_enabled() && (!pResetToConsistentState || (void *)pResetToConsistentState != rtcs_diag_init) &&
         rec->ExceptionCode != STATUS_EMULATION_SYSCALL && rtcs_diag_hits < 6 && InterlockedIncrement( &rtcs_diag_hits ) <= 6)

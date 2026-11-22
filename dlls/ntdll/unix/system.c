@@ -4706,6 +4706,21 @@ static NTSTATUS fill_battery_state( SYSTEM_BATTERY_STATE *bs )
 
 #endif
 
+#if defined(__APPLE__) && defined(__aarch64__)
+/* madeira [tsc-mhz]: see ProcessorInformation below. On unless MADEIRA_EC_TSC_MHZ=0. */
+static BOOL apple_tsc_mhz_on(void)
+{
+    static int mode;  /* 0 not read, 1 off, 2 on */
+    if (!mode)
+    {
+        const char *env = getenv( "MADEIRA_EC_TSC_MHZ" );
+        mode = (env && env[0] == '0' && !env[1]) ? 1 : 2;
+        ERR( "[tsc-mhz] rev=tsc-mhz-1 %s\n", mode == 2 ? "on" : "off (MADEIRA_EC_TSC_MHZ=0)" );
+    }
+    return mode == 2;
+}
+#endif
+
 /******************************************************************************
  *              NtPowerInformation  (NTDLL.@)
  */
@@ -4848,6 +4863,23 @@ NTSTATUS WINAPI NtPowerInformation( POWER_INFORMATION_LEVEL level, void *input, 
             valSize = sizeof(currentMhz);
             if (!sysctlbyname("hw.cpufrequency", &currentMhz, &valSize, NULL, 0))
                 currentMhz /= 1000000;
+#ifdef __aarch64__
+            else if (apple_tsc_mhz_on())
+            {
+                /* madeira [tsc-mhz] (env MADEIRA_EC_TSC_MHZ = 0 turns it off). Credit: BOR1NG
+                 * (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine patch 0134 "ntdll,
+                 * wineboot: Report the emulated TSC's frequency as the CPU clock on ARM64" (LGPL-2.1,
+                 * https://github.com/metalsharp/MetalSharp-Wine). Apple silicon has no
+                 * hw.cpufrequency, so this reported a canned 1000 MHz while x86 code reads RDTSC as
+                 * the system counter doubled until it reaches 1 GHz (FEX SmallTSCScale: 24 MHz ->
+                 * 1536 MHz), CPUID leaf 0x16 names that rate (with MADEIRA_FEX_CPUID_FREQ=1) and wineboot's ~MHz named 24 MHz. His
+                 * finding: Overwatch's loader compares them and took three clocks for a VM. */
+                UINT64 freq;
+                __asm__ volatile( "mrs %0, CNTFRQ_EL0" : "=r" (freq) );
+                if (freq) while (freq < 1000000000) freq <<= 1;
+                currentMhz = freq ? freq / 1000000 : cannedMHz;
+            }
+#endif
             else
                 currentMhz = cannedMHz;
 

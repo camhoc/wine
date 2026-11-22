@@ -302,7 +302,15 @@ static UINT64 read_tsc_frequency(void)
 static UINT64 read_tsc_frequency(void)
 {
     UINT64 tsc_frequency;
+    WCHAR off[2];
     __asm__ volatile( "mrs %[Res], CNTFRQ_EL0" : [Res] "=r" (tsc_frequency) );
+    /* madeira [tsc-mhz] (env MADEIRA_EC_TSC_MHZ = 0 turns it off). Credit: BOR1NG (Avery Felts,
+     * https://github.com/aaf2tbz), MetalSharp-Wine patch 0134 (LGPL-2.1). x86 code under the
+     * emulator reads RDTSC as this counter doubled until it reaches 1 GHz (FEX SmallTSCScale:
+     * 24 MHz -> 1536 MHz), and CPUID 0x16 names that rate with MADEIRA_FEX_CPUID_FREQ=1; ~MHz now names the same one, as on x86
+     * hardware. The raw 24 MHz disagreed with everything the program measured. */
+    if (tsc_frequency && !(GetEnvironmentVariableW( L"MADEIRA_EC_TSC_MHZ", off, ARRAY_SIZE(off) ) == 1 && off[0] == '0'))
+        while (tsc_frequency < 1000000000) tsc_frequency <<= 1;
     return tsc_frequency;
 }
 
