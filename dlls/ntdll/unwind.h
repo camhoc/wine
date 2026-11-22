@@ -81,6 +81,11 @@ static inline UINT cpsr_to_eflags( UINT cpsr )
      * map them back on purpose: the way back is the per-thread stash in signal_arm64ec.c. */
     if (cpsr & 0x04000000) ret |= 0x0004;  /* parity */
     if (cpsr & 0x08000000) ret |= 0x0010;  /* aux carry */
+    /* madeira [df-ctx] Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine FEX patch 0004 / Wine patch 0017
+     * (MIT/LGPL). xtajit64 puts x86 DF in the RES0 bit 16 of contexts it hands to the guest (MADEIRA_EC_DF_CTX on;
+     * his patch uses 16 for DF and 17 for AF, ours keeps AF at 27). Not mapped back in eflags_to_cpsr, for the
+     * [pfaf-keep] reason: the way back is the per-thread stash in signal_arm64ec.c. */
+    if (cpsr & 0x00010000) ret |= 0x0400;  /* direction */
     return ret;
 }
 

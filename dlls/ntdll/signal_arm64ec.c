@@ -150,6 +150,9 @@ struct ec_thread_state
     /* madeira [pfaf-keep]: x86 PF/AF of the context last passed to NtContinue / NtSetContextThread(self) */
     ULONG_PTR pfaf_rip, pfaf_rsp;
     ULONG pfaf_bits, pfaf_valid;
+    /* madeira [df-ctx]: x86 DF of the context last passed to NtContinue / NtSetContextThread(self) */
+    ULONG_PTR df_rip, df_rsp;
+    ULONG df_bits, df_valid;
 };
 static struct ec_thread_state ec_state_fallback;
 static inline struct ec_thread_state *ec_state( void )
@@ -1833,6 +1836,73 @@ static void ios_pfaf_apply( CONTEXT *context )
     }
 }
 
+/* madeira [df-ctx] Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine FEX patch 0004 / Wine patch 0017
+ * (MIT/LGPL). env MADEIRA_EC_DF_CTX = 0 turns it off, here and in xtajit64. rev=df-ctx-1.
+ *
+ * The [pfaf-keep] design, for the direction flag. Out to the guest's exception handler: xtajit64 writes DF
+ * through at STD/CLD/POPF (so a fault later in the block sees it) and sets CPSR bit 16; unwind.h cpsr_to_eflags
+ * maps it. Back: not through CPSR (cpsr_user_mask drops bit 16 in the unix frame), so the x64 context's DF is
+ * stashed per thread here and put into ContextAmd64 by dispatch_emulation when the resume RIP/RSP match, with
+ * reserved EFLAGS bit 3 set to tell xtajit64 it is real (bit 15 is [pfaf-keep]'s). Without it xtajit64 resumes
+ * with the DF of the live JIT state, i.e. of the handler code, whatever the handler put in the context. xtajit64
+ * trusts the mark only after an exception it delivered with bit 16 (not for traps raised through the unix syscall
+ * path, which masks bit 16 so the handler saw DF=0). */
+static LONG ios_df_mode, ios_df_logged;   /* 0 not read, 1 off, 2 on */
+
+static BOOL ios_df_enabled(void)
+{
+    if (!ios_df_mode)
+    {
+        UNICODE_STRING var, value;
+        WCHAR buffer[2];
+        PEB *peb = NtCurrentTeb()->Peb;
+        /* as in ios_xstate_revert(): before loader_init() FastPebLock is NULL, so read the block itself */
+        WCHAR *env = peb->FastPebLock ? NULL : peb->ProcessParameters->Environment;
+        RtlInitUnicodeString( &var, L"MADEIRA_EC_DF_CTX" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        ios_df_mode = (!RtlQueryEnvironmentVariable_U( env, &var, &value ) &&
+                       value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+        ERR( "[df-ctx] rev=df-ctx-1 %s\n", ios_df_mode == 2 ? "on" : "off (MADEIRA_EC_DF_CTX=0)" );
+    }
+    return ios_df_mode == 2;
+}
+
+static void ios_df_stash( const CONTEXT *context )
+{
+    struct ec_thread_state *st;
+
+    if ((context->ContextFlags & CONTEXT_AMD64_CONTROL) != CONTEXT_AMD64_CONTROL || !ios_df_enabled()) return;
+    st = ec_state();
+    if (st == &ec_state_fallback) return;   /* not an EC thread */
+    /* as [pfaf-keep]: an APC run first by an alertable resume continues with the same rip/rsp, keep the first */
+    if (st->df_valid && st->df_rip == context->Rip && st->df_rsp == context->Rsp) return;
+    st->df_rip = context->Rip;
+    st->df_rsp = context->Rsp;
+    st->df_bits = context->EFlags & 0x400;
+    st->df_valid = 1;
+}
+
+/* dispatch_emulation: the thread resumes x64 code from this context */
+static void ios_df_apply( CONTEXT *context )
+{
+    struct ec_thread_state *st;
+
+    if (ios_df_mode != 2) return;
+    st = ec_state();
+    if (st == &ec_state_fallback || !st->df_valid) return;
+    st->df_valid = 0;
+    if (st->df_rip != context->Rip || st->df_rsp != context->Rsp) return;
+    context->EFlags = (context->EFlags & ~0x400) | st->df_bits | 0x8;   /* bit 3: DF valid */
+    if (st->df_bits)
+    {
+        LONG n = InterlockedIncrement( &ios_df_logged );
+        if (n <= 16 || !(n % 5000))
+            ERR( "[df-ctx] resume rip=%p with DF=1 n=%ld\n", (void *)context->Rip, n );
+    }
+}
+
 /* madeira [dr-pass] (env MADEIRA_EC_DEBUG_REGS = 0 turns it off). rev=dr-pass-1.
  *
  * x64 debug registers (Dr0-Dr3, Dr6, Dr7) for emulated code. context_x64_to_arm() has nowhere to
@@ -2024,6 +2094,7 @@ NTSTATUS SYSCALL_API NtContinue( CONTEXT *context, BOOLEAN alertable )
     ios_sp_continue( context, alertable );   /* madeira-bcd [subpage-sweep] */
     ios_dr_apply( context, "continue" );     /* madeira [dr-pass] */
     ios_pfaf_stash( context );               /* madeira [pfaf-keep] */
+    ios_df_stash( context );                 /* madeira [df-ctx] */
     ios_dr_check_rf( context );
 
     if ((status = ios_x64_to_arm( &arm_ctx, context ))) return status;   /* madeira [xstate-revert] */
@@ -2040,6 +2111,7 @@ NTSTATUS SYSCALL_API NtContinueEx( CONTEXT *context, KCONTINUE_ARGUMENT *args )
                                                       : (args->ContinueFlags & 1 /* KCONTINUE_FLAG_TEST_ALERT */) != 0 );
     ios_dr_apply( context, "continue-ex" );  /* madeira [dr-pass] */
     ios_pfaf_stash( context );               /* madeira [pfaf-keep] */
+    ios_df_stash( context );                 /* madeira [df-ctx] */
     ios_dr_check_rf( context );
 
     if ((status = ios_x64_to_arm( &arm_ctx, context ))) return status;   /* madeira [xstate-revert] */
@@ -3160,6 +3232,12 @@ NTSTATUS SYSCALL_API NtRaiseException( EXCEPTION_RECORD *rec, CONTEXT *context, 
         if (context->EFlags & 0x04) arm_ctx.Cpsr |= 0x04000000;
         if (context->EFlags & 0x10) arm_ctx.Cpsr |= 0x08000000;
     }
+    /* madeira [df-ctx]: and DF in bit 16. [subpage-sweep] re-raises from inside NtContinue, after the
+     * FEX-delivered fault whose IosDfDelivered is still set, so xtajit64 will trust the DF of the context
+     * this handler continues with: without the bit the handler saw DF=0 and a std; rep movs resumed forwards. */
+    if ((context->ContextFlags & CONTEXT_AMD64_CONTROL) == CONTEXT_AMD64_CONTROL && (context->EFlags & 0x400) &&
+        ios_df_enabled())
+        arm_ctx.Cpsr |= 0x00010000;
     return syscall_NtRaiseException( rec, &arm_ctx, first_chance );
 }
 
@@ -3200,6 +3278,9 @@ NTSTATUS SYSCALL_API NtSetContextThread( HANDLE handle, const CONTEXT *context )
     if (ios_pfaf_enabled() && (context->ContextFlags & CONTEXT_AMD64_CONTROL) == CONTEXT_AMD64_CONTROL &&
         ios_dr_is_self( handle ))
         ios_pfaf_stash( context );   /* madeira [pfaf-keep] */
+    if ((context->ContextFlags & CONTEXT_AMD64_CONTROL) == CONTEXT_AMD64_CONTROL && ios_df_enabled() &&
+        ios_dr_is_self( handle ))
+        ios_df_stash( context );     /* madeira [df-ctx] */
     return syscall_NtSetContextThread( handle, &arm_ctx );
 }
 
@@ -4822,6 +4903,7 @@ void dispatch_emulation( ARM64_NT_CONTEXT *arm_ctx )
 
     init_xcontext( context, arm_ctx );
     ios_pfaf_apply( (CONTEXT *)&context->c );   /* madeira [pfaf-keep] */
+    ios_df_apply( (CONTEXT *)&context->c );     /* madeira [df-ctx] */
     pBeginSimulation();
 }
 __ASM_GLOBAL_FUNC( "#KiUserEmulationDispatcher",
@@ -5591,6 +5673,53 @@ static ULONG_PTR ec_code_map_limit( void )
     return cached;
 }
 
+/* madeira [isec-bound] (env MADEIRA_EC_ISEC_BOUND = 0 turns it off). rev=isec-bound-1.
+ *
+ * Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine 554d343543 (0135) "ntdll: Bound
+ * RtlIsEcCode to the user address space, and end a frame walk at a return address that isn't user code"
+ * (LGPL-2.1, https://github.com/metalsharp/MetalSharp-Wine). Overwatch's stack walk reached a frame whose
+ * return address was data (0x80e300a70070) and faulted inside ntdll, again and again. As on Windows, an
+ * address past the user address space is no EC code, and RtlWalkFrameChain() ends the walk at a return
+ * address that can't be user code instead of recording it and unwinding past it.
+ * Ours keeps Madeira's own bound (ec_code_map_limit(), the bitmap's real coverage, which already rejects
+ * Overwatch's address) and adds his on top; the frame-walk stop is the part that is new here. */
+static LONG ios_isec_mode;   /* 0 not read, 1 off, 2 on */
+
+static BOOL ios_isec_bound(void)
+{
+    if (!ios_isec_mode)
+    {
+        UNICODE_STRING var, value;
+        WCHAR buffer[2];
+        PEB *peb = NtCurrentTeb()->Peb;
+        WCHAR *env;
+
+        /* no environment yet (not expected): answer with the default, read it on a later call */
+        if (!peb->FastPebLock && !peb->ProcessParameters) return TRUE;
+        /* as in ios_xstate_revert(): before loader_init() FastPebLock is NULL, so read the block itself */
+        env = peb->FastPebLock ? NULL : peb->ProcessParameters->Environment;
+        RtlInitUnicodeString( &var, L"MADEIRA_EC_ISEC_BOUND" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        ios_isec_mode = (!RtlQueryEnvironmentVariable_U( env, &var, &value ) &&
+                         value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+        ERR( "[isec-bound] rev=isec-bound-1 %s\n", ios_isec_mode == 2 ? "on" : "off (MADEIRA_EC_ISEC_BOUND=0)" );
+    }
+    return ios_isec_mode == 2;
+}
+
+/* [isec-bound]: the highest address of the user address space of a 64-bit process on x64 Windows.
+ * Ours: a constant, not SystemBasicInformation as in his patch. Madeira's HighestUserAddress
+ * is a REPORT that can sit far below where code really lives (env.MADEIRA_USER_VA_GB = n tells a
+ * process n GiB while its PE images are at 0x71..-0x73..), so bounding by it would call real EC
+ * code "not EC" and end every frame walk at its first frame. Nothing on iOS can be mapped this
+ * high, so the constant drops no real frame; it also takes no syscall on the first RtlIsEcCode call. */
+static inline ULONG_PTR ios_highest_user_address(void)
+{
+    return 0x7ffffffeffff;
+}
+
 BOOLEAN WINAPI RtlIsEcCode( ULONG_PTR ptr )
 {
     const UINT64 *map = (const UINT64 *)NtCurrentTeb()->Peb->EcCodeBitMap;
@@ -5599,6 +5728,9 @@ BOOLEAN WINAPI RtlIsEcCode( ULONG_PTR ptr )
        any pointer beyond that — a legal Windows address above our VA, or a corrupted
        one from a damaged unwind context — must not segfault. */
     if (!map || ptr >= ec_code_map_limit()) return FALSE;
+    /* madeira [isec-bound] Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine 554d343543
+     * (LGPL-2.1): an address past the user address space is no EC code, as on Windows */
+    if (ptr > ios_highest_user_address() && ios_isec_bound()) return FALSE;
     return (map[page / 64] >> (page & 63)) & 1;
 }
 
@@ -6210,6 +6342,10 @@ ULONG WINAPI RtlWalkFrameChain( void **buffer, ULONG count, ULONG flags )
                                &data, &frame, NULL, NULL, NULL, &handler, 0 ))
             break;
         if (!context.Rip) break;
+        /* madeira [isec-bound] Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine
+         * 554d343543 (LGPL-2.1): a return address that can't be user code ends the walk, as on Windows:
+         * past it the frames are data */
+        if ((context.Rip < 0x10000 || context.Rip > ios_highest_user_address()) && ios_isec_bound()) break;
         if (!frame || !is_valid_frame( frame )) break;
         if (context.Rsp == (ULONG_PTR)NtCurrentTeb()->Tib.StackBase) break;
         if (i >= skip) buffer[num_entries++] = (void *)context.Rip;

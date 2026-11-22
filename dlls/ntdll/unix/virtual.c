@@ -4637,6 +4637,34 @@ unsigned int virtual_locked_server_call( void *req_ptr )
 }
 
 
+#ifndef __linux__
+/***********************************************************************
+ *           buffer_has_write_watch
+ *
+ * Whether a write to the range would fault on a write watch. Read without the lock, as a hint:
+ * outside Linux a read from a socket or a pipe that faults has already consumed the data (it is
+ * lost on macOS), so the write watches are opened before it, not after the fault.
+ */
+static BOOL buffer_has_write_watch( const void *base, size_t size )
+{
+    char *addr = ROUND_ADDR( base, host_page_mask );
+    size_t i;
+
+    /* madeira [bsd-sockets] Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine
+     * patch 0155 (LGPL-2.1). Off (MADEIRA_BSD_SOCKETS=0): plain read first, open after the fault, as before.
+     * Upstream also tests is_host_page_write_mixed() from MetalSharp patch 0013, which this tree does not
+     * have; get_host_page_vprot() already ORs the flags of every guest page in the host page.
+     * The switch is tested only once a write-watched page is found, so a plain buffer costs no getenv. */
+    if (use_kernel_writewatch || !size) return FALSE;
+    size = ROUND_SIZE( base, size, host_page_mask );
+    for (i = 0; i < size; i += host_page_size)
+        if (get_host_page_vprot( addr + i ) & VPROT_WRITEWATCH)
+            return madeira_bsd_sockets();
+    return FALSE;
+}
+#endif
+
+
 /***********************************************************************
  *           virtual_locked_read
  */
@@ -4645,9 +4673,16 @@ ssize_t virtual_locked_read( int fd, void *addr, size_t size )
     sigset_t sigset;
     BOOL has_write_watch = FALSE;
     int err = EFAULT;
+    ssize_t ret = -1;
 
-    ssize_t ret = read( fd, addr, size );
-    if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
+#ifndef __linux__
+    /* madeira [bsd-sockets] Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine patch 0155 (LGPL-2.1) */
+    if (!buffer_has_write_watch( addr, size ))
+#endif
+    {
+        ret = read( fd, addr, size );
+        if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
+    }
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     if (!check_write_access( addr, size, &has_write_watch ))
@@ -4696,9 +4731,18 @@ ssize_t virtual_locked_recvmsg( int fd, struct msghdr *hdr, int flags )
     size_t i;
     BOOL has_write_watch = FALSE;
     int err = EFAULT;
+    ssize_t ret = -1;
 
-    ssize_t ret = recvmsg( fd, hdr, flags );
-    if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
+#ifndef __linux__
+    /* madeira [bsd-sockets] Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine patch 0155 (LGPL-2.1) */
+    for (i = 0; i < hdr->msg_iovlen; i++)
+        if (buffer_has_write_watch( hdr->msg_iov[i].iov_base, hdr->msg_iov[i].iov_len )) break;
+    if (i == hdr->msg_iovlen)
+#endif
+    {
+        ret = recvmsg( fd, hdr, flags );
+        if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
+    }
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     for (i = 0; i < hdr->msg_iovlen; i++)

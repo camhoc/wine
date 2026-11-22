@@ -153,6 +153,7 @@ struct fd
     int                  unix_fd;     /* unix file descriptor */
     unsigned int         no_fd_status;/* status to return when unix_fd is -1 */
     unsigned int         cacheable :1;/* can the fd be cached on the client side? */
+    unsigned int         client_cached :1; /* madeira [bsd-sockets]: a client was given it as cacheable */
     unsigned int         fs_locks :1; /* can we use filesystem locks for this fd? */
     int                  poll_index;  /* index of fd in poll array */
     struct async_queue   read_q;      /* async readers of this fd */
@@ -1683,6 +1684,7 @@ static struct fd *alloc_fd_object(void)
     fd->nt_name    = NULL;
     fd->nt_namelen = 0;
     fd->cacheable  = 0;
+    fd->client_cached = 0; /* madeira [bsd-sockets] */
     fd->fs_locks   = 1;
     fd->poll_index = -1;
     fd->completion = NULL;
@@ -1725,6 +1727,7 @@ struct fd *alloc_pseudo_fd( const struct fd_ops *fd_user_ops, struct object *use
     fd->nt_namelen = 0;
     fd->unix_fd    = -1;
     fd->cacheable  = 0;
+    fd->client_cached = 0; /* madeira [bsd-sockets] */
     fd->fs_locks   = 0;
     fd->poll_index = -1;
     fd->completion = NULL;
@@ -1754,6 +1757,7 @@ struct fd *dup_fd_object( struct fd *orig, unsigned int access, unsigned int sha
 
     fd->options    = options;
     fd->cacheable  = orig->cacheable;
+    fd->client_cached = 0; /* madeira [bsd-sockets] */
 
     if (orig->unix_name)
     {
@@ -2159,6 +2163,14 @@ int is_same_file_fd( struct fd *fd1, struct fd *fd2 )
 void allow_fd_caching( struct fd *fd )
 {
     fd->cacheable = 1;
+}
+
+/* madeira [bsd-sockets]: whether a client may hold this fd's unix fd in its cache, so that
+ * the object must keep its unix fd (see drop_kernel_binding() in sock.c).
+ * madeira [bsd-sockets] Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine patches 0150/0156 (LGPL-2.1) */
+int is_fd_client_cached( struct fd *fd )
+{
+    return fd->client_cached;
 }
 
 /* check if fd is on a removable device */
@@ -3136,6 +3148,7 @@ DECL_HANDLER(get_handle_fd)
         reply->cacheable = fd->cacheable;
         if (unix_fd != -1)
         {
+            if (fd->cacheable) fd->client_cached = 1; /* madeira [bsd-sockets] */
             reply->type = fd->fd_ops->get_fd_type( fd );
             reply->options = fd->options;
             reply->access = get_handle_access( current->process, req->handle );
