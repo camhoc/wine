@@ -2767,9 +2767,96 @@ NTSTATUS SYSCALL_API NtSetContextThread( HANDLE handle, const CONTEXT *context )
     return syscall_NtSetContextThread( handle, &arm_ctx );
 }
 
+/* madeira-bcd [exc-ring] (env MADEIRA_EXC_RING = 0 turns it off). Log only.
+ *
+ * 0.2.77 log 87c31d6e: with [subpage-sweep] working, Overwatch 2 no longer jumps wild; it starts
+ * its own crash reporter ("CrashMailer_64.exe" "Overwatch") at 20 s and exits with status 0. What
+ * made it give up is not in the log: the game's KiUserExceptionDispatcher hook handles most
+ * exceptions itself, so call_seh_handlers' [exc] lines see few of them, and thousands of
+ * page-decrypt faults bury the rest. This keeps the last 128 exceptions of the process as seen in
+ * prepare_exception_arm64ec (before any hook), skipping page-decrypt faults (an access violation on
+ * a PAGE_NOACCESS page of the main exe: only counted) and folding repeats of the same
+ * code+address+thread among the last 8 entries into a count. The ring is printed once, when the process terminates. */
+#define IOS_XR_N 128
+static struct ios_xr_ent
+{
+    ULONG code, tid, tick, reps;
+    ULONG_PTR addr, p0, p1, sp;
+} ios_xr[IOS_XR_N];
+static LONG ios_xr_mode, ios_xr_next, ios_xr_decrypt, ios_xr_printed;   /* next is used as unsigned */
+
+static void ios_xr_record( const EXCEPTION_RECORD *rec, ULONG_PTR sp )
+{
+    struct ios_xr_ent *e;
+    ULONG tid, i, n;
+
+    if (ios_xr_mode == 1) return;
+    if (!ios_xr_mode)
+    {
+        UNICODE_STRING var, value;
+        WCHAR buffer[2];
+        RtlInitUnicodeString( &var, L"MADEIRA_EXC_RING" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        ios_xr_mode = (!RtlQueryEnvironmentVariable_U( NULL, &var, &value ) &&
+                       value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+        if (ios_xr_mode == 1) return;
+    }
+    if (rec->ExceptionCode == STATUS_EMULATION_SYSCALL) return;
+    if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION && rec->NumberParameters >= 2 &&
+        ios_sp_locked_image_page( rec->ExceptionInformation[1] & ~(ULONG_PTR)0xfff, 0, NULL ))
+    {
+        InterlockedIncrement( &ios_xr_decrypt );
+        return;
+    }
+    tid = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
+    n = (ULONG)ios_xr_next;
+    for (i = 1; i <= 8 && i <= n; i++)
+    {
+        e = &ios_xr[(n - i) % IOS_XR_N];
+        if (e->code == rec->ExceptionCode && e->addr == (ULONG_PTR)rec->ExceptionAddress && e->tid == tid)
+        {
+            InterlockedIncrement( (LONG *)&e->reps );
+            e->tick = NtGetTickCount();
+            return;
+        }
+    }
+    n = (ULONG)InterlockedIncrement( &ios_xr_next ) - 1;
+    e = &ios_xr[n % IOS_XR_N];
+    e->code = rec->ExceptionCode;
+    e->addr = (ULONG_PTR)rec->ExceptionAddress;
+    e->p0 = rec->NumberParameters >= 1 ? rec->ExceptionInformation[0] : 0;
+    e->p1 = rec->NumberParameters >= 2 ? rec->ExceptionInformation[1] : 0;
+    e->sp = sp;
+    e->tid = tid;
+    e->tick = NtGetTickCount();
+    e->reps = 0;
+}
+
+static void ios_xr_dump( const char *why, LONG exit_code )
+{
+    ULONG n = (ULONG)ios_xr_next, first, i;
+    ULONG now = NtGetTickCount();
+
+    if (ios_xr_mode != 2 || InterlockedExchange( &ios_xr_printed, 1 )) return;
+    first = n > IOS_XR_N ? n - IOS_XR_N : 0;
+    ERR( "[exc-ring] %s exit_code=%08lx: last %lu of %lu exceptions (+%ld page-decrypt faults not listed), oldest first rev=exc-ring-1\n",
+         why, (ULONG)exit_code, n - first, n, ios_xr_decrypt );
+    for (i = first; i < n; i++)
+    {
+        const struct ios_xr_ent *e = &ios_xr[i % IOS_XR_N];
+        ERR( "[exc-ring] #%lu -%lums tid=%04lx code=%08lx addr=%p p0=%p p1=%p sp=%p x%lu\n",
+             i, now - e->tick, e->tid, e->code, (void *)e->addr, (void *)e->p0, (void *)e->p1,
+             (void *)e->sp, e->reps + 1 );
+    }
+}
+
 NTSTATUS SYSCALL_API NtTerminateProcess( HANDLE handle, LONG exit_code )
 {
     NTSTATUS status;
+
+    if (!handle || handle == GetCurrentProcess()) ios_xr_dump( "process exit", exit_code );   /* [exc-ring] */
 
     if (!handle && pProcessTerm && enter_syscall_callback())
     {
@@ -4368,6 +4455,7 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD 
 {
     if (rec->ExceptionCode == STATUS_EMULATION_SYSCALL) dispatch_syscall( arm_ctx );
     if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION) ccall_peek_fixup( rec, arm_ctx );
+    ios_xr_record( rec, arm_ctx->Sp );   /* madeira-bcd [exc-ring], before note_av so the arm is not counted */
     if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION) ios_sp_note_av( rec, arm_ctx->Sp );   /* madeira-bcd [subpage-sweep] */
     init_xcontext( context, arm_ctx );
     /* rtcs-diag: the first 6 non-syscall exceptions whose hook pointer is NULL or differs from the value stored at init. */

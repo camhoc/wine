@@ -5188,6 +5188,36 @@ static BOOL ios_x64_ntdll_file_enabled(void)
     return on;
 }
 
+/* x64-ntdll-keep-name switch, see NtCreateFile. On unless MADEIRA_X64_NTDLL_KEEP_NAME=0. */
+static BOOL ios_x64_keep_name_enabled(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_X64_NTDLL_KEEP_NAME" );
+        on = !(e && e[0] == '0' && !e[1]);
+        if (!on) dprintf( 2, "[x64-ntdll-file] keep-name off (MADEIRA_X64_NTDLL_KEEP_NAME=0)\n" );
+    }
+    return on;
+}
+
+static BOOL ios_x64_ntdll_name_match( const WCHAR *w, const char *lit, unsigned int n );
+
+/* TRUE when the sysx64 name built by ios_x64_ntdll_redirect ends in \ntdll.dll */
+static BOOL ios_x64_is_ntdll( const UNICODE_STRING *x64 )
+{
+    static const char tail[] = "\\ntdll.dll";
+    unsigned int len = x64->Length / sizeof(WCHAR), n = sizeof(tail) - 1;
+    return len > n && ios_x64_ntdll_name_match( x64->Buffer + len - n, tail, n );
+}
+
+static void ios_x64_keep_name_log(void)
+{
+    static int logged;
+    if (!__atomic_exchange_n( &logged, 1, __ATOMIC_RELAXED ))
+        dprintf( 2, "[x64-ntdll-file] ntdll.dll: name kept as system32 (MADEIRA_X64_NTDLL_KEEP_NAME=0 turns this off)\n" );
+}
+
 static BOOL ios_x64_ntdll_name_match( const WCHAR *w, const char *lit, unsigned int n )
 {
     unsigned int i;
@@ -5398,6 +5428,22 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
             {
                 x64_redirected = TRUE;
                 ios_x64_ntdll_log( 0, attr->ObjectName, &x64_name );
+                /* x64-ntdll-keep-name: the bytes come from sysx64, but the handle keeps the name the
+                 * caller opened. The server stores new_attr.ObjectName as the file's NT name, and
+                 * FileNameInformation, NtQueryObject(ObjectNameInformation) and so
+                 * GetFileInformationByHandleEx(FileNameInfo) / GetFinalPathNameByHandleW all report it.
+                 * On Windows ARM64 an x64 open of system32\ntdll.dll is not redirected, so it reports
+                 * \Windows\System32\ntdll.dll; Black Ops III's start-up check compares exactly that
+                 * with the path it opened. MADEIRA_X64_NTDLL_KEEP_NAME=0 reports the sysx64 name again.
+                 * Only ntdll.dll: the Wine loader also opens DLLs through this path and picks builtin vs
+                 * native by the section's name (unix/loader.c load_builtin, loadorder.c), so keeping the
+                 * system32 name for d3d12/dxgi/... could swap vkd3d-proton/DXVK for Wine's own DLL.
+                 * ntdll is never loaded that way (it is always already loaded). */
+                if (ios_x64_keep_name_enabled() && ios_x64_is_ntdll( &x64_name ))
+                {
+                    new_attr.ObjectName = attr->ObjectName;
+                    ios_x64_keep_name_log();
+                }
             }
             else
             {
