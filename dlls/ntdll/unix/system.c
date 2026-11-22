@@ -825,7 +825,15 @@ void init_shared_data_cpuinfo( KUSER_SHARED_DATA *data )
         features[PF_XMMI64_INSTRUCTIONS_AVAILABLE] = TRUE;
         features[PF_SSE3_INSTRUCTIONS_AVAILABLE]   = TRUE;
         features[PF_COMPARE_EXCHANGE128]           = TRUE;
+#ifdef WINE_IOS
+        {
+            /* madeira [xstate-revert]: Wine 11.21 did not report XSAVE (credit BOR1NG, MetalSharp-Wine 5af8c40642) */
+            const char *xsr = getenv( "MADEIRA_EC_XSTATE_REVERT" );
+            if (xsr && xsr[0] == '0' && !xsr[1]) features[PF_XSAVE_ENABLED] = TRUE;
+        }
+#else
         features[PF_XSAVE_ENABLED]                 = TRUE;
+#endif
         features[PF_RDTSCP_INSTRUCTION_AVAILABLE]  = TRUE;
         features[PF_SSSE3_INSTRUCTIONS_AVAILABLE]  = TRUE;
         features[PF_SSE4_1_INSTRUCTIONS_AVAILABLE] = TRUE;

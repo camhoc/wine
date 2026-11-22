@@ -1922,6 +1922,64 @@ static void ios_dr_fill( CONTEXT *context )
     context->ContextFlags |= CONTEXT_AMD64_DEBUG_REGISTERS;
 }
 
+/* madeira [xstate-revert] (env MADEIRA_EC_XSTATE_REVERT = 0 turns it off).
+ *
+ * Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine
+ * 5af8c40642 "ntdll: Revert the ARM64EC XSTATE context series from Wine 11.22"
+ * (https://github.com/metalsharp/MetalSharp-Wine/pull/64): the 17 upstream Wine
+ * 11.22 commits that carry AVX state through ARM64EC contexts "make Overwatch's
+ * loader stop on an int3 under FEX". His change reverts them in the source. Ours
+ * is our own runtime version of the same thing, written from upstream Wine
+ * (LGPL-2.1) and no MetalSharp code: while the switch is on, every x64 context
+ * this file builds or reads behaves as in Wine 11.21 -
+ *   - exception, APC, emulation and thread-start contexts carry no CONTEXT_XSTATE
+ *     (flags come from the ARM context, as 11.21's context_arm_to_x64() did);
+ *   - NtGetContextThread ignores a CONTEXT_XSTATE request (11.21 had no XSTATE);
+ *   - NtContinue(Ex) / NtSetContextThread / NtRaiseException ignore the XSTATE
+ *     area of the context they are given (11.21 never read it).
+ * The frame layouts (struct xcontext, the 0x670 KiUserExceptionDispatcher frame)
+ * stay; [ki-legacy-frame] already hands a hooked x64 dispatcher the 0x4d0 frame.
+ * The unix side (init_shared_data_cpuinfo) reads the same variable. */
+static LONG ios_xsr_mode;   /* 0 not read, 1 off, 2 on */
+
+static BOOL ios_xstate_revert(void)
+{
+    if (!ios_xsr_mode)
+    {
+        UNICODE_STRING var, value;
+        WCHAR buffer[2];
+        PEB *peb = NtCurrentTeb()->Peb;
+        /* The first call comes from LdrInitializeThunk, before loader_init() has set
+         * FastPebLock: RtlQueryEnvironmentVariable_U( NULL, ... ) would take that NULL lock.
+         * Passing the environment block itself takes no lock; the process has one thread
+         * then, so reading it unlocked is safe (and the mode is cached from then on). */
+        WCHAR *env = peb->FastPebLock ? NULL : peb->ProcessParameters->Environment;
+        RtlInitUnicodeString( &var, L"MADEIRA_EC_XSTATE_REVERT" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        ios_xsr_mode = (!RtlQueryEnvironmentVariable_U( env, &var, &value ) &&
+                        value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+        ERR( "[xstate-revert] rev=xstate-revert-2 %s\n", ios_xsr_mode == 2 ? "on" : "off (MADEIRA_EC_XSTATE_REVERT=0)" );
+        if (ios_xsr_mode == 2 && (user_shared_data->XState.EnabledFeatures & XSTATE_MASK_AVX))
+            ERR( "[xstate-revert] AVX is advertised (MADEIRA_FEX_AVX=1) but contexts carry no YMM state: "
+                 "use MADEIRA_EC_XSTATE_REVERT=0 for a game that needs AVX across exceptions\n" );
+    }
+    return ios_xsr_mode == 2;
+}
+
+/* [xstate-revert]: context_x64_to_arm() without reading the caller's XSTATE area. */
+static NTSTATUS ios_x64_to_arm( ARM64_NT_CONTEXT *arm_ctx, const CONTEXT *context )
+{
+    ARM64EC_NT_CONTEXT copy;
+
+    if (!ios_xstate_revert() || (context->ContextFlags & CONTEXT_AMD64_XSTATE) != CONTEXT_AMD64_XSTATE)
+        return context_x64_to_arm( arm_ctx, (const ARM64EC_NT_CONTEXT *)context );
+    memcpy( &copy, context, sizeof(copy) );
+    copy.ContextFlags &= ~(CONTEXT_AMD64_XSTATE & ~CONTEXT_AMD64);
+    return context_x64_to_arm( arm_ctx, &copy );
+}
+
 NTSTATUS SYSCALL_API NtContinue( CONTEXT *context, BOOLEAN alertable )
 {
     ARM64_NT_CONTEXT arm_ctx;
@@ -1932,7 +1990,7 @@ NTSTATUS SYSCALL_API NtContinue( CONTEXT *context, BOOLEAN alertable )
     ios_pfaf_stash( context );               /* madeira [pfaf-keep] */
     ios_dr_check_rf( context );
 
-    if ((status = context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context ))) return status;
+    if ((status = ios_x64_to_arm( &arm_ctx, context ))) return status;   /* madeira [xstate-revert] */
     return syscall_NtContinue( &arm_ctx, alertable );
 }
 
@@ -1948,7 +2006,7 @@ NTSTATUS SYSCALL_API NtContinueEx( CONTEXT *context, KCONTINUE_ARGUMENT *args )
     ios_pfaf_stash( context );               /* madeira [pfaf-keep] */
     ios_dr_check_rf( context );
 
-    if ((status = context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context ))) return status;
+    if ((status = ios_x64_to_arm( &arm_ctx, context ))) return status;   /* madeira [xstate-revert] */
     return syscall_NtContinueEx( &arm_ctx, args );
 }
 
@@ -2380,10 +2438,14 @@ NTSTATUS SYSCALL_API NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_
 
 NTSTATUS SYSCALL_API NtGetContextThread( HANDLE handle, CONTEXT *context )
 {
-    ARM64_NT_CONTEXT arm_ctx = { .ContextFlags = ctx_flags_x64_to_arm( context->ContextFlags ) };
+    /* madeira [xstate-revert]: as in Wine 11.21, a CONTEXT_XSTATE request is not served
+     * (the XSTATE bit is dropped from the request and from the result). */
+    const ULONG xsr_want = ios_xstate_revert() ? (context->ContextFlags & ~(CONTEXT_AMD64_XSTATE & ~CONTEXT_AMD64))
+                                               : context->ContextFlags;
+    ARM64_NT_CONTEXT arm_ctx = { .ContextFlags = ctx_flags_x64_to_arm( xsr_want ) };
     NTSTATUS status;
 
-    if ((context->ContextFlags & CONTEXT_AMD64_XSTATE) == CONTEXT_AMD64_XSTATE)
+    if ((xsr_want & CONTEXT_AMD64_XSTATE) == CONTEXT_AMD64_XSTATE)
     {
         CONTEXT_EX *context_ex = (CONTEXT_EX *)(context + 1);
         XSTATE *xstate = (XSTATE *)((char *)context_ex + context_ex->XState.Offset);
@@ -2402,7 +2464,7 @@ NTSTATUS SYSCALL_API NtGetContextThread( HANDLE handle, CONTEXT *context )
     {
         ULONG want = context->ContextFlags;   /* madeira [dr-pass] */
         context_arm_to_x64( (ARM64EC_NT_CONTEXT *)context, &arm_ctx,
-                            ctx_flags_arm_to_x64( arm_ctx.ContextFlags ) | (context->ContextFlags & CONTEXT_AMD64_XSTATE));
+                            ctx_flags_arm_to_x64( arm_ctx.ContextFlags ) | (xsr_want & CONTEXT_AMD64_XSTATE));
         if ((want & CONTEXT_AMD64_DEBUG_REGISTERS) == CONTEXT_AMD64_DEBUG_REGISTERS && ios_dr_enabled())
         {
             if (ios_dr_is_self( handle )) ios_dr_fill( context );
@@ -3054,7 +3116,7 @@ NTSTATUS SYSCALL_API NtRaiseException( EXCEPTION_RECORD *rec, CONTEXT *context, 
     ARM64_NT_CONTEXT arm_ctx;
     NTSTATUS status;
 
-    if ((status = context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context ))) return status;
+    if ((status = ios_x64_to_arm( &arm_ctx, context ))) return status;   /* madeira [xstate-revert] */
     /* madeira [pfaf-keep]: carry PF/AF to the handler of a raise from x64 context (e.g. [subpage-sweep]'s
      * read AVs); bit 26 survives the unix frame's cpsr_user_mask, bit 27 (AF) does not. */
     if (ios_pfaf_enabled() && (context->ContextFlags & CONTEXT_AMD64_CONTROL) == CONTEXT_AMD64_CONTROL)
@@ -3090,7 +3152,7 @@ NTSTATUS SYSCALL_API NtSetContextThread( HANDLE handle, const CONTEXT *context )
     ARM64_NT_CONTEXT arm_ctx;
     NTSTATUS status;
 
-    if ((status = context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context ))) return status;
+    if ((status = ios_x64_to_arm( &arm_ctx, context ))) return status;   /* madeira [xstate-revert] */
     /* madeira [dr-pass] */
     if ((context->ContextFlags & CONTEXT_AMD64_DEBUG_REGISTERS) == CONTEXT_AMD64_DEBUG_REGISTERS && ios_dr_enabled())
     {
@@ -4690,6 +4752,15 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
 static void init_xcontext( struct xcontext *ctx, ARM64_NT_CONTEXT *arm_ctx )
 {
     XSTATE *xs = (XSTATE *)(((ULONG_PTR)ctx->xs + 63) & ~63ull);
+
+    if (ios_xstate_revert())
+    {
+        /* madeira [xstate-revert]: Wine 11.21's context_arm_to_x64(): no XSTATE, flags taken
+         * from the ARM context. CONTEXT_EX and the XSTATE area are left zeroed. */
+        memset( &ctx->c_ex, 0, sizeof(*ctx) - FIELD_OFFSET( struct xcontext, c_ex ) );
+        context_arm_to_x64( &ctx->c, arm_ctx, ctx_flags_arm_to_x64( arm_ctx->ContextFlags ) );
+        return;
+    }
 
     ctx->c_ex.Legacy.Length = sizeof(CONTEXT);
     ctx->c_ex.Legacy.Offset = -(LONG)sizeof(CONTEXT);
