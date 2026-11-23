@@ -285,6 +285,7 @@ extern BOOL process_exiting;
 extern HANDLE keyed_event;
 extern int inproc_device_fd;
 extern timeout_t server_start_time;
+extern ULONGLONG madeira_boot_time(void);   /* madeira [boot-time], sync.c */
 extern sigset_t server_block_set;
 extern pthread_mutex_t fd_cache_mutex;
 extern struct _KUSER_SHARED_DATA *user_shared_data;

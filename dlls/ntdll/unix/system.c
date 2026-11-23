@@ -3503,10 +3503,27 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
     {
         SYSTEM_TIMEOFDAY_INFORMATION sti = {{{ 0 }}};
 
-        sti.BootTime.QuadPart = server_start_time;
+        static int boot_mode;   /* madeira [boot-time]: 0 not read, 1 off, 2 on */
+
+        if (!boot_mode)
+        {
+            const char *e = getenv( "MADEIRA_BOOT_TIME" );
+            boot_mode = (e && e[0] == '0' && !e[1]) ? 1 : 2;
+        }
+        sti.BootTime.QuadPart = boot_mode == 2 ? madeira_boot_time() : server_start_time;
         sti.TimeZoneBias.QuadPart = get_current_tz_bias();
 
         NtQuerySystemTime( &sti.SystemTime );
+        {
+            static LONG logged;
+            if (!InterlockedExchange( &logged, 1 ))
+                ERR( "[boot-time] rev=boot-time-1 %s: uptime %llu s from BootTime (tick clock %llu s, "
+                     "wineserver start %llu s ago)\n",
+                     boot_mode == 2 ? "on" : "off (MADEIRA_BOOT_TIME=0)",
+                     (unsigned long long)((sti.SystemTime.QuadPart - sti.BootTime.QuadPart) / TICKSPERSEC),
+                     (unsigned long long)((sti.SystemTime.QuadPart - madeira_boot_time()) / TICKSPERSEC),
+                     (unsigned long long)((sti.SystemTime.QuadPart - server_start_time) / TICKSPERSEC) );
+        }
 
         if (size <= sizeof(sti))
         {

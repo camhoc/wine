@@ -3728,6 +3728,27 @@ NTSTATUS WINAPI NtQueryPerformanceCounter( LARGE_INTEGER *counter, LARGE_INTEGER
     return STATUS_SUCCESS;
 }
 
+/* madeira [boot-time] (env MADEIRA_BOOT_TIME = 0 turns it off). rev=boot-time-1. Ours.
+ * The system boot time, from the same clock as the tick count, the interrupt time and the
+ * performance counter: on Apple all of them are mach_continuous_time (this file's
+ * monotonic_counter, and the wineserver's for KUSER_SHARED_DATA), which counts from the
+ * device's boot and includes sleep. So BootTime = SystemTime - that counter. Taken once per
+ * process; the first caller's value is kept, so every later query agrees with it. */
+ULONGLONG madeira_boot_time(void)
+{
+    static ULONGLONG boot;
+    ULONGLONG mine, prev;
+    LARGE_INTEGER now;
+
+    if ((prev = __atomic_load_n( &boot, __ATOMIC_ACQUIRE ))) return prev;
+    NtQuerySystemTime( &now );
+    mine = now.QuadPart - monotonic_counter();
+    prev = 0;
+    if (!__atomic_compare_exchange_n( &boot, &prev, mine, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
+        return prev;
+    return mine;
+}
+
 
 /***********************************************************************
  *              NtQuerySystemTime (NTDLL.@)
