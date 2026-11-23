@@ -63,6 +63,7 @@ static void     (WINAPI *pBTCpu64IosSetMonoBridge)(unsigned long long);  /* ml64
 static unsigned int (WINAPI *pBTCpu64IosReleaseThreadHolds)(void*, unsigned long long*, unsigned int*, unsigned int*);
 static void     (WINAPI *pBTCpu64NotifyMemoryDirty)(void*,SIZE_T);
 static unsigned int (WINAPI *pBTCpu64IosDebugRegs)(unsigned int,ULONG64*);  /* madeira [dr-pass]; iOS-only */
+static unsigned int (WINAPI *pBTCpu64IosGuestContext)(void*,ARM64_NT_CONTEXT*,unsigned int);  /* madeira [getctx-guest]; iOS-only */
 static unsigned int (WINAPI *pBTCpu64IosCrashMailerData)(unsigned int,void*,unsigned int);  /* madeira [crashmailer-dump]; iOS-only */
 static void     (WINAPI *pBTCpu64NotifyReadFile)(HANDLE,void*,SIZE_T,BOOL,NTSTATUS);
 static void     (WINAPI *pBeginSimulation)(void);
@@ -869,6 +870,7 @@ NTSTATUS arm64ec_process_init_dispatchers( HMODULE module )
     GET_PTR( BTCpu64IosAddAliasMapping );  /* iOS-only; NULL on non-iOS hosts. */
     GET_PTR( BTCpu64IosCrashMailerData );  /* madeira [crashmailer-dump]; iOS-only, NULL elsewhere. */
     GET_PTR( BTCpu64IosDebugRegs );  /* madeira [dr-pass]; iOS-only, NULL elsewhere. */
+    GET_PTR( BTCpu64IosGuestContext );  /* madeira [getctx-guest]; iOS-only, NULL elsewhere. */
     GET_PTR( BTCpu64IosReleaseThreadHolds );  /* iOS-only; ml618 leaked-hold release. */
     GET_PTR( BTCpu64IosSetMonoBridge );  /* iOS-only; ml648 Mono backpatcher bridge. */
     GET_PTR( BTCpu64IsProcessorFeaturePresent );
@@ -2559,6 +2561,58 @@ NTSTATUS SYSCALL_API NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_
     return status;
 }
 
+/* madeira [getctx-guest] (env MADEIRA_GETCTX_GUEST = 0 turns it off; on by default). rev=getctx-guest-2. Ours.
+ *
+ * NtGetContextThread on another thread of this process that is suspended inside FEX's translated code
+ * used to hand back the native ARM64 registers converted with the ARM64EC mapping: Rip a JIT code-buffer
+ * address, Rsp the host sp, and the flags without PF/AF. Real x64 Windows hands back the guest state.
+ * When the native pc is not EC code, the target is in this process, is not the caller, and is suspended
+ * (ThreadSuspendCount > 0, so its JIT block cannot change under us), xtajit64's BTCpu64IosGuestContext
+ * rebuilds the guest registers from that same native context. Anywhere else (EC code, a syscall, the
+ * dispatcher) the export returns 0 and the old answer stands. The native context is always fetched with
+ * CONTROL|INTEGER|FLOATING_POINT in that case, because the guest RIP, RSP and PF/AF need all of them; only
+ * the parts the caller asked for are converted. */
+static LONG ios_gcg_mode;   /* 0 not read, 1 off, 2 on */
+
+static BOOL ios_getctx_guest_on(void)
+{
+    if (!ios_gcg_mode)
+    {
+        UNICODE_STRING var, value;
+        WCHAR buffer[2];
+        PEB *peb = NtCurrentTeb()->Peb;
+        WCHAR *env = peb->FastPebLock ? NULL : peb->ProcessParameters->Environment;   /* as ios_xstate_revert */
+        RtlInitUnicodeString( &var, L"MADEIRA_GETCTX_GUEST" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        ios_gcg_mode = (!RtlQueryEnvironmentVariable_U( env, &var, &value ) &&
+                        value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+        ERR( "[getctx-guest] rev=getctx-guest-2 %s, export %s\n",
+             ios_gcg_mode == 2 ? "on" : "off (MADEIRA_GETCTX_GUEST=0)",
+             pBTCpu64IosGuestContext ? "found" : "missing" );
+    }
+    return ios_gcg_mode == 2 && pBTCpu64IosGuestContext;
+}
+
+/* returns TRUE when arm_ctx now holds the guest view. No server call: the target's TEB is the snapshot's x18
+ * (ARM64EC keeps the TEB there, also in FEX's JIT); xtajit64 checks it and reads the target only through
+ * checked reads, and never writes it. The rebuild works on a copy, so a refusal leaves arm_ctx untouched. */
+static BOOL ios_getctx_guest( ARM64_NT_CONTEXT *arm_ctx )
+{
+    static LONG log_n;
+    ARM64_NT_CONTEXT copy;
+
+    if (RtlIsEcCode( arm_ctx->Pc ) || !arm_ctx->X18 || arm_ctx->X18 == (ULONG_PTR)NtCurrentTeb()) return FALSE;
+    copy = *arm_ctx;
+    if (!pBTCpu64IosGuestContext( (void *)(ULONG_PTR)arm_ctx->X18, &copy, 1 )) return FALSE;
+    if (InterlockedIncrement( &log_n ) <= 32)
+        ERR( "[getctx-guest] rev=getctx-guest-2 teb %p: native pc %I64x sp %I64x -> guest rip %I64x rsp %I64x\n",
+             (void *)(ULONG_PTR)arm_ctx->X18, arm_ctx->Pc, arm_ctx->Sp, copy.Pc, copy.Sp );
+    *arm_ctx = copy;
+    return TRUE;
+}
+
 NTSTATUS SYSCALL_API NtGetContextThread( HANDLE handle, CONTEXT *context )
 {
     /* madeira [xstate-revert]: as in Wine 11.21, a CONTEXT_XSTATE request is not served
@@ -2567,6 +2621,9 @@ NTSTATUS SYSCALL_API NtGetContextThread( HANDLE handle, CONTEXT *context )
     const ULONG xsr_want = ios_xstate_revert() ? (context->ContextFlags & ~(CONTEXT_AMD64_XSTATE & ~CONTEXT_AMD64))
                                                : context->ContextFlags;
     ARM64_NT_CONTEXT arm_ctx = { .ContextFlags = ctx_flags_x64_to_arm( xsr_want ) };
+    const ULONG arm_want = arm_ctx.ContextFlags;   /* madeira [getctx-guest] */
+    BOOL gcg;
+    ULONG64 native_pc = 0;   /* madeira [getctx-guest] */
     NTSTATUS status;
 
     if ((xsr_want & CONTEXT_AMD64_XSTATE) == CONTEXT_AMD64_XSTATE)
@@ -2583,10 +2640,26 @@ NTSTATUS SYSCALL_API NtGetContextThread( HANDLE handle, CONTEXT *context )
             return STATUS_BUFFER_OVERFLOW;
     }
 
+    gcg = handle != GetCurrentThread() && ios_getctx_guest_on();   /* madeira [getctx-guest] */
+    /* the rebuild needs CONTROL (pc, NZCV) and INTEGER (the GPRs, x9/x24, x18); not FLOATING_POINT: xmm0-15
+     * are already at v0-v15, so a caller that asks for them gets them, and MADEIRA_CTX_FP=0 does not matter */
+    if (gcg) arm_ctx.ContextFlags |= CONTEXT_ARM64_CONTROL | CONTEXT_ARM64_INTEGER;
     status = syscall_NtGetContextThread( handle, &arm_ctx );
+    native_pc = arm_ctx.Pc;   /* for the ml715 line below */
     if (!status)
     {
         ULONG want = context->ContextFlags;   /* madeira [dr-pass] */
+        if (gcg)   /* madeira [getctx-guest] */
+        {
+            const ULONG need = CONTEXT_ARM64_CONTROL | CONTEXT_ARM64_INTEGER;
+            /* only the bits this wrapper added and the caller did not ask for are taken away again; the rest of
+             * the answer (CONTEXT_EXCEPTION_REPORTING, SERVICE_ACTIVE, EXCEPTION_ACTIVE ...) stays */
+            const ULONG added = need & ~arm_want & ~CONTEXT_ARM64;
+            /* YMM upper halves: this Wine has no FEX YMM context flag, and with [xstate-revert] (default) no
+             * XSTATE is returned, so v16-v31 (JIT temporaries) never reach the caller as YMM-high */
+            if ((arm_ctx.ContextFlags & need) == need) ios_getctx_guest( &arm_ctx );
+            arm_ctx.ContextFlags &= ~added;
+        }
         context_arm_to_x64( (ARM64EC_NT_CONTEXT *)context, &arm_ctx,
                             ctx_flags_arm_to_x64( arm_ctx.ContextFlags ) | (xsr_want & CONTEXT_AMD64_XSTATE));
         if ((want & CONTEXT_AMD64_DEBUG_REGISTERS) == CONTEXT_AMD64_DEBUG_REGISTERS && ios_dr_enabled())
@@ -2622,8 +2695,8 @@ NTSTATUS SYSCALL_API NtGetContextThread( HANDLE handle, CONTEXT *context )
             ARM64EC_NT_CONTEXT *ec = (ARM64EC_NT_CONTEXT *)context;
             ERR( "[ec-getctx] ml715 #%d handle=%p status=%08x native_pc=%p is_ec=%d -> "
                  "returned rip=%p rsp=%p flags=%08x\n",
-                 (int)n, handle, (unsigned int)status, (void *)arm_ctx.Pc,
-                 status ? -1 : (RtlIsEcCode( arm_ctx.Pc ) ? 1 : 0),
+                 (int)n, handle, (unsigned int)status, (void *)(ULONG_PTR)native_pc,
+                 status ? -1 : (RtlIsEcCode( native_pc ) ? 1 : 0),
                  status ? NULL : (void *)ec->Pc, status ? NULL : (void *)ec->Sp,
                  status ? 0 : (unsigned int)ec->ContextFlags );
         }
