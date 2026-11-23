@@ -4672,6 +4672,12 @@ NTSTATUS WINAPI DECLSPEC_HOTPATCH LdrLoadDll(LPCWSTR search_path, DWORD *load_fl
     }
     else path_name = (WCHAR *)search_path;
 
+#ifdef __arm64ec__
+    {   /* madeira [crashmailer-exit-probe]: winbrand.dll is loaded on Overwatch's exit path (log only) */
+        extern void ios_xp_dll_event( const UNICODE_STRING *name );
+        ios_xp_dll_event( libname );
+    }
+#endif
     RtlEnterCriticalSection( &loader_section );
 
     nts = load_dll( path_name, dllname ? dllname : libname->Buffer, flags, &wm, FALSE );

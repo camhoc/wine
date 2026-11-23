@@ -3554,6 +3554,12 @@ DEFINE_IOS_CMD_SYSCALL(NtQuerySystemTime, (LARGE_INTEGER *time))
 static LONG ios_cmd_mode;      /* 0 not read yet, 1 off, 2 on */
 static LONG ios_cmd_dumping;   /* the dump runs: the rings stop recording */
 static LONG ios_cmd_done;
+static void ios_xp_read_switch( WCHAR *env );   /* [crashmailer-exit-probe] */
+static void ios_xp_exit_event( const char *why );
+static void ios_xp_exit_hint( LONG *latch, const char *why );
+static LONG ios_xp_sppi_done;
+static void ios_xp_av_check( const EXCEPTION_RECORD *rec, const CONTEXT *c );
+static BOOL ios_xp_ring_last( ULONG_PTR ring, ULONG64 idx, ULONG64 *out, ULONG want );
 
 /* Read once, from LdrInitializeThunk of the first thread (before loader_init(), one thread, no lock: the
  * ios_xstate_revert() pattern). The rings only look at the cached mode, so they never take the PEB lock. */
@@ -3573,6 +3579,7 @@ static void ios_cmd_read_switch(void)
     value.MaximumLength = sizeof(buffer);
     ios_cmd_mode = (!RtlQueryEnvironmentVariable_U( env, &var, &value ) &&
                     value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+    ios_xp_read_switch( env );   /* [crashmailer-exit-probe] */
 }
 
 static inline BOOL ios_cmd_rec(void)
@@ -3713,6 +3720,7 @@ static void ios_cmd_exc_ctx( LONG xr, const EXCEPTION_RECORD *rec, const CONTEXT
     x->dr[4] = c->Dr6; x->dr[5] = c->Dr7;
     memcpy( x->xmm, &c->Xmm0, sizeof(x->xmm) );
     x->xr = xr + 1;
+    ios_xp_av_check( rec, c );   /* [crashmailer-exit-probe] */
 }
 
 /* ---- 6. information queries ---- */
@@ -3796,6 +3804,8 @@ static void ios_cmd_q_hook( ULONG fn, HANDLE handle, ULONG cls, NTSTATUS status,
                             const ULONG *retlen )
 {
     if (ios_cmd_rec()) ios_cmd_q_record( fn, handle, cls, status, data, len, retlen );
+    if (fn == IOS_CMD_QSI && cls == 8 /* SystemProcessorPerformanceInformation */)   /* [crashmailer-exit-probe] */
+        ios_xp_exit_hint( &ios_xp_sppi_done, "SystemProcessorPerformanceInformation query" );
 }
 
 #define IOS_CMD_VM_N 64
@@ -4417,6 +4427,392 @@ static void ios_cmd_scan_root( const char *what, const WCHAR *dos_dir, USHORT di
     ERR( IOS_CMD "recent: %d entries scanned, %d shown\n", scanned, shown );
 }
 
+/* madeira [crashmailer-exit-probe] (env MADEIRA_EC_EXIT_PROBE = 0 turns it off; also off with
+ * MADEIRA_EC_CRASHMAILER_DUMP = 0). rev=crashmailer-exit-probe-2. LOG ONLY. Ours.
+ *
+ * Overwatch 2 decides to quit (or crashes) without saying why, and the crashmailer dump only runs when it
+ * starts CrashMailer. This prints, at most once each:
+ *   - on NtTerminateProcess of this process (which ExitProcess and the CRT's exit end in), the
+ *     main thread's last 65536 translated blocks (FEX makes the ml1205 ring that big for Overwatch.exe while
+ *     this probe is on), folded: a repeated cycle of up to 16 blocks is one "*kxr" token; the first
+ *     LdrLoadDll of winbrand.dll and the first SystemProcessorPerformanceInformation query only log one line
+ *     (rev 2: they come long before an exit in many processes and used to take the snapshot);
+ *   - on the first recorded access violation at each target (env MADEIRA_EC_EXIT_PROBE_AV, a ';' list of
+ *     "module+hexrva", up to 4; default "Overwatch_loader.dll+1d8b143;Overwatch_loader.dll+f03a09", the two
+ *     AVs of the 0.2.94/0.2.95 crash), the faulting thread's x64 registers as its handlers get them, 64 bytes
+ *     around every register value, 32 stack slots with module+rva, and the same block snapshot for that thread;
+ *   - every software exception raised through RtlRaiseException (RaiseException, C++ throw 0xE06D7363 with
+ *     the thrown type's name), the first 64 and then every 256th; for the first NONCONTINUABLE one also the
+ *     caller's registers, the code addresses on its stack, this thread's last information queries and the
+ *     block snapshots of this thread and of the main thread.
+ * The snapshot and the AV dump read memory only through the dump's checked reads. The 512 KB snapshot buffer is
+ * allocated once at startup, only when the probe is on. */
+static LONG ios_xp_mode;   /* 0 not read, 1 off, 2 on; set with ios_cmd_mode */
+static TEB *ios_xp_main_teb;
+static LONG ios_xp_exit_done, ios_xp_busy, ios_xp_raise_n, ios_xp_nc_done, ios_xp_brand_done;
+/* the snapshot buffer: allocated only when the probe is on (no .bss when it is off) */
+#define IOS_XP_SNAP_N 65536
+static ULONG64 *ios_xp_snap;
+static struct { WCHAR mod[48]; ULONG rva; LONG done; } ios_xp_av[4];
+static unsigned int ios_xp_nav;
+
+static void ios_xp_parse_av( const WCHAR *s, USHORT len )
+{
+    USHORT i = 0;
+
+    while (i < len && ios_xp_nav < ARRAY_SIZE(ios_xp_av))
+    {
+        unsigned int n = 0;
+        ULONG rva = 0;
+        BOOL ok = FALSE;
+
+        while (i < len && s[i] != '+' && s[i] != ';')
+        {
+            if (n < ARRAY_SIZE(ios_xp_av[0].mod) - 1) ios_xp_av[ios_xp_nav].mod[n++] = s[i];
+            i++;
+        }
+        ios_xp_av[ios_xp_nav].mod[n] = 0;
+        if (i < len && s[i] == '+')
+        {
+            for (i++; i < len && s[i] != ';'; i++)
+            {
+                WCHAR c = s[i];
+                if (c == 'x' || c == 'X') continue;
+                if (c >= '0' && c <= '9') rva = rva * 16 + (c - '0');
+                else if ((c | 0x20) >= 'a' && (c | 0x20) <= 'f') rva = rva * 16 + ((c | 0x20) - 'a' + 10);
+                else continue;
+                ok = TRUE;
+            }
+        }
+        if (i < len && s[i] == ';') i++;
+        if (ok && n)
+        {
+            ios_xp_av[ios_xp_nav].rva = rva;
+            ios_xp_nav++;
+        }
+    }
+}
+
+/* first thread, from ios_cmd_read_switch (same lock-free environment read) */
+static void ios_xp_read_switch( WCHAR *env )
+{
+    static const WCHAR dflt[] = L"Overwatch_loader.dll+1d8b143;Overwatch_loader.dll+f03a09";
+    UNICODE_STRING var, value;
+    WCHAR buffer[256];
+    unsigned int i;
+
+    ios_xp_main_teb = NtCurrentTeb();
+    if (ios_cmd_mode != 2) { ios_xp_mode = 1; return; }
+    RtlInitUnicodeString( &var, L"MADEIRA_EC_EXIT_PROBE" );
+    value.Buffer = buffer;
+    value.Length = 0;
+    value.MaximumLength = 2 * sizeof(WCHAR);
+    ios_xp_mode = (!RtlQueryEnvironmentVariable_U( env, &var, &value ) &&
+                   value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+    if (ios_xp_mode != 2) return;
+    {
+        void *mem = NULL;
+        SIZE_T size = IOS_XP_SNAP_N * sizeof(ULONG64);
+        if (NtAllocateVirtualMemory( NtCurrentProcess(), &mem, 0, &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE ))
+        {
+            ERR( "[crashmailer-exit-probe] no memory for the snapshot buffer, probe off\n" );
+            ios_xp_mode = 1;
+            return;
+        }
+        ios_xp_snap = mem;
+    }
+    RtlInitUnicodeString( &var, L"MADEIRA_EC_EXIT_PROBE_AV" );
+    value.Length = 0;
+    value.MaximumLength = sizeof(buffer);
+    if (!RtlQueryEnvironmentVariable_U( env, &var, &value )) ios_xp_parse_av( buffer, value.Length / sizeof(WCHAR) );
+    else ios_xp_parse_av( dflt, ARRAY_SIZE(dflt) - 1 );
+    ERR( "[crashmailer-exit-probe] rev=crashmailer-exit-probe-2 on (MADEIRA_EC_EXIT_PROBE=0 turns it off), %u AV target(s)\n",
+         ios_xp_nav );
+    for (i = 0; i < ios_xp_nav; i++)
+        ERR( "[crashmailer-exit-probe] AV target %u: %s+0x%lx\n", i, debugstr_w( ios_xp_av[i].mod ), ios_xp_av[i].rva );
+}
+
+/* The last `want` entries of a ml1205 block ring, oldest first, into out[0..want). The ring's size is ring[-1]
+ * (an older FEX without it: 4096). Unused slots read as 0. */
+static BOOL ios_xp_ring_last( ULONG_PTR ring, ULONG64 idx, ULONG64 *out, ULONG want )
+{
+    ULONG64 n = 0;
+    ULONG first, a;
+
+    if (ios_cmd_read( ring - 8, &n, 8 ) != 8 || n < 4096 || n > 65536 || (n & (n - 1))) n = 4096;
+    memset( out, 0, want * sizeof(*out) );
+    if (want > n)
+    {
+        out += want - (ULONG)n;
+        want = (ULONG)n;
+    }
+    idx &= n - 1;
+    first = (ULONG)((idx + n - want) & (n - 1));   /* oldest wanted slot */
+    a = (ULONG)min( (ULONG64)want, n - first );
+    if (ios_cmd_read( ring + 8 + first * 8, out, a * 8 ) != a * 8) return FALSE;
+    if (a < want && ios_cmd_read( ring + 8, out + a, (want - a) * 8 ) != (want - a) * 8) return FALSE;
+    return TRUE;
+}
+
+/* the block snapshot of the thread whose TEB is teb */
+static void ios_xp_blocks( const char *why, TEB *teb )
+{
+    static struct { ULONG_PTR base, size; char name[48]; } mods[32];
+    unsigned int nmods = 0, cur = ~0u;
+    ULONG_PTR ring = 0;
+    ULONG64 idx = 0;
+    ULONG n = IOS_XP_SNAP_N, cnt, i, lines = 0;
+    char line[300], w[96];
+    int o = 0, tokens = 0;
+
+    if (!ios_xp_snap || !teb || ios_cmd_read( (ULONG_PTR)teb + 0x1710, &ring, sizeof(ring) ) != sizeof(ring) || !ring ||
+        ios_cmd_read( ring, &idx, 8 ) != 8 || !ios_xp_ring_last( ring, idx, ios_xp_snap, n ))
+    {
+        ERR( "[crashmailer-exit-probe] blocks (%s): no block ring on thread %04lx\n", why,
+             teb ? HandleToULong( teb->ClientId.UniqueThread ) : 0 );
+        return;
+    }
+    for (cnt = 0; cnt < n && !ios_xp_snap[cnt]; cnt++) ;   /* cnt = the first used slot */
+    ERR( "[crashmailer-exit-probe] blocks (%s): thread %04lx, last %lu of %lu block entries, oldest first; m<i>+rva "
+         "(modules listed after), else the address; /len = x86 bytes in the translation; *kxr = the previous k "
+         "entries repeated r more times\n", why, HandleToULong( teb->ClientId.UniqueThread ), n - cnt, n );
+    for (i = cnt; i < n && lines < 8192; )
+    {
+        ULONG64 ent = ios_xp_snap[i], rip = (ULONG_PTR)xlate_ios_jit_rev( (void *)(ULONG_PTR)(ent & 0xffffffffffffULL) );
+        ULONG k, best_k = 0, best_r = 0;
+
+        /* fold a cycle: entries i.. repeat the k before them */
+        for (k = 1; k <= 16 && i >= cnt + k; k++)
+        {
+            ULONG r = 0;
+            while (i + (r + 1) * k <= n && !memcmp( &ios_xp_snap[i + r * k], &ios_xp_snap[i - k], k * 8 )) r++;
+            if (r && r * k > best_r * best_k) { best_k = k; best_r = r; }
+        }
+        if (best_r && best_r * best_k >= 2)
+        {
+            o += sprintf( line + o, " *%lux%lu", best_k, best_r );
+            i += best_r * best_k;
+        }
+        else
+        {
+            if (cur == ~0u || rip - mods[cur].base >= mods[cur].size)
+            {
+                struct ios_cmd_mod *m = ios_cmd_module( (ULONG_PTR)rip );   /* rip is already the PE address */
+                unsigned int j;
+                cur = ~0u;
+                if (m)
+                {
+                    for (j = 0; j < nmods; j++) if (mods[j].base == m->base) break;
+                    if (j == nmods && nmods < ARRAY_SIZE(mods))
+                    {
+                        mods[nmods].base = m->base;
+                        mods[nmods].size = m->size;
+                        strcpy( mods[nmods].name, m->name );
+                        nmods++;
+                    }
+                    if (j < nmods) cur = j;
+                }
+            }
+            if (cur != ~0u) o += sprintf( line + o, " m%u+%I64x/%x", cur, rip - mods[cur].base, (UINT)(ent >> 48) );
+            else o += sprintf( line + o, " %I64x/%x", rip, (UINT)(ent >> 48) );
+            i++;
+        }
+        if (++tokens == 10 || i >= n)
+        {
+            ERR( "[crashmailer-exit-probe] b%lu:%s\n", lines, line );
+            lines++;
+            o = tokens = 0;
+        }
+    }
+    if (lines >= 8192) ERR( "[crashmailer-exit-probe] blocks: cut at 8192 lines\n" );
+    for (i = 0; i < nmods; i++)
+        ERR( "[crashmailer-exit-probe] m%lu = %s base %p size %Ix\n", i, mods[i].name, (void *)mods[i].base, mods[i].size );
+    for (i = n > 32 ? n - 32 : 0; i < n; i++)
+        if (ios_xp_snap[i])
+            ERR( "[crashmailer-exit-probe] blk -%lu %s\n", n - i,
+                 ios_cmd_where( (ULONG_PTR)(ios_xp_snap[i] & 0xffffffffffffULL), w, sizeof(w) ) );
+}
+
+static BOOL ios_xp_enter(void)
+{
+    if (ios_xp_mode != 2 || ios_cmd_dumping) return FALSE;
+    if (InterlockedCompareExchange( &ios_xp_busy, 1, 0 )) return FALSE;   /* one printer at a time */
+    ios_cmd_dumping = 1;   /* the rings do not record the probe's own reads */
+    return TRUE;
+}
+
+static void ios_xp_leave(void)
+{
+    ios_cmd_dumping = 0;
+    InterlockedExchange( &ios_xp_busy, 0 );
+}
+
+/* An exit-path hint (an SystemProcessorPerformanceInformation query, the winbrand.dll load): one line each, the
+ * first time only, and no snapshot. Overlays, CPU monitors and branding code cause these long before an exit. */
+static void ios_xp_exit_hint( LONG *latch, const char *why )
+{
+    if (ios_xp_mode != 2 || *latch || InterlockedExchange( latch, 1 )) return;
+    ERR( "[crashmailer-exit-probe] exit-path hint (log only): %s, on thread %04lx\n", why, ios_cmd_tid() );
+}
+
+/* The real exit (NtTerminateProcess): the main thread's block snapshot, once. A busy printer does not use up
+ * the latch. */
+static void ios_xp_exit_event( const char *why )
+{
+    if (ios_xp_mode != 2 || ios_xp_exit_done) return;
+    if (!ios_xp_enter()) return;
+    if (!InterlockedExchange( &ios_xp_exit_done, 1 ))
+    {
+        ERR( "[crashmailer-exit-probe] exit: %s, on thread %04lx (main thread %04lx)\n", why,
+             ios_cmd_tid(), ios_xp_main_teb ? HandleToULong( ios_xp_main_teb->ClientId.UniqueThread ) : 0 );
+        ios_xp_blocks( why, ios_xp_main_teb );
+    }
+    ios_xp_leave();
+}
+
+void ios_xp_dll_event( const UNICODE_STRING *name )   /* loader.c LdrLoadDll */
+{
+    if (ios_xp_mode == 2 && !ios_xp_brand_done && name && name->Buffer &&
+        ios_cmd_wcsistr( name->Buffer, name->Length / sizeof(WCHAR), "winbrand" ))
+        ios_xp_exit_hint( &ios_xp_brand_done, "LdrLoadDll winbrand.dll" );
+}
+
+/* a recorded exception with the context its handlers get (from ios_cmd_exc_ctx) */
+static void ios_xp_av_check( const EXCEPTION_RECORD *rec, const CONTEXT *c )
+{
+    LDR_DATA_TABLE_ENTRY *mod;
+    ULONG_PTR addr = (ULONG_PTR)rec->ExceptionAddress, sp = c->Rsp;
+    ULONG64 g[16];
+    char w[96];
+    unsigned int i, t;
+
+    if (ios_xp_mode != 2 || !ios_xp_nav || rec->ExceptionCode != STATUS_ACCESS_VIOLATION) return;
+    if (LdrFindEntryForAddress( (void *)addr, &mod ) || !mod->BaseDllName.Buffer) return;
+    for (t = 0; t < ios_xp_nav; t++)
+    {
+        if (ios_xp_av[t].done || addr - (ULONG_PTR)mod->DllBase != ios_xp_av[t].rva) continue;
+        if (wcsnicmp( mod->BaseDllName.Buffer, ios_xp_av[t].mod, mod->BaseDllName.Length / sizeof(WCHAR) ) ||
+            ios_xp_av[t].mod[mod->BaseDllName.Length / sizeof(WCHAR)])
+            continue;
+        if (!ios_xp_enter()) return;   /* busy: the target stays armed for its next AV */
+        if (InterlockedExchange( &ios_xp_av[t].done, 1 ))
+        {
+            ios_xp_leave();
+            return;
+        }
+        ERR( "[crashmailer-exit-probe] AV at target %u %s+0x%lx (rip %p) on thread %04lx: %s %p, the context its "
+             "handlers get:\n", t, debugstr_w( ios_xp_av[t].mod ), ios_xp_av[t].rva, (void *)addr, ios_cmd_tid(),
+             rec->NumberParameters >= 1 && rec->ExceptionInformation[0] ? "write" : "read",
+             rec->NumberParameters >= 2 ? (void *)rec->ExceptionInformation[1] : NULL );
+        memcpy( g, &c->Rax, sizeof(g) );   /* Rax..R15 in CONTEXT order: rax rcx rdx rbx rsp rbp rsi rdi r8-r15 */
+        ios_cmd_regs( "probe-av", g );
+        ERR( IOS_CMD "probe-av eflags=%08lx mxcsr=%08lx\n", c->EFlags, c->MxCsr );
+        ios_cmd_xmm( "probe-av", (const ULONG64 (*)[2])&c->Xmm0, 0, 16 );
+        for (i = 0; i < 16; i++)
+        {
+            char what[128];
+            static const char * const names[16] = { "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                                                    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15" };
+            if (g[i] < 0x10000 || g[i] >= 0x800000000000ULL) continue;
+            snprintf( what, sizeof(what), "[%s-32] %s", names[i], ios_cmd_where( (ULONG_PTR)g[i], w, sizeof(w) ) );
+            ios_cmd_hexline( what, (ULONG_PTR)g[i] - 32, 64 );
+        }
+        for (i = 0; i < 32; i++)
+        {
+            ULONG64 v = 0;
+            if (ios_cmd_read( sp + i * 8, &v, 8 ) != 8) break;
+            ERR( IOS_CMD "probe-av [rsp+%#x]=%I64x %s\n", i * 8, v, ios_cmd_where( (ULONG_PTR)v, w, sizeof(w) ) );
+        }
+        ios_xp_blocks( "AV target", NtCurrentTeb() );
+        ios_xp_leave();
+        return;
+    }
+}
+
+/* The first noncontinuable raise (0.2.95 tso log: Overwatch_loader+0x1c1643b raises 0xC00000E5 noncontinuable
+ * through kernelbase RaiseException): who raised it, what this thread asked the system just before, and the
+ * blocks of this thread and of the main thread. */
+static void ios_xp_noncontinuable( const EXCEPTION_RECORD *rec, const CONTEXT *c )
+{
+    const ULONG tid = ios_cmd_tid(), now = NtGetTickCount();
+    ULONG64 g[16];
+    char w[96];
+    ULONG n, first, i, shown = 0;
+
+    ERR( "[crashmailer-exit-probe] noncontinuable raise %08lx on thread %04lx; the caller's context (unwound from "
+         "RtlRaiseException) and the code addresses on its stack:\n", rec->ExceptionCode, tid );
+    memcpy( g, &c->Rax, sizeof(g) );
+    ios_cmd_regs( "probe-nc", g );
+    ERR( IOS_CMD "probe-nc rip=%p %s eflags=%08lx\n", (void *)c->Rip, ios_cmd_where( c->Rip, w, sizeof(w) ), c->EFlags );
+    for (i = 0; i < 512 && shown < 24; i++)
+    {
+        ULONG64 v = 0;
+        struct ios_cmd_mod *m;
+        if (ios_cmd_read( c->Rsp + i * 8, &v, 8 ) != 8) break;
+        if (!(m = ios_cmd_module( (ULONG_PTR)xlate_ios_jit_rev( (void *)(ULONG_PTR)v ) )) ||
+            !ios_cmd_in_exec( m, (ULONG_PTR)xlate_ios_jit_rev( (void *)(ULONG_PTR)v ) ))
+            continue;
+        ERR( IOS_CMD "probe-nc [rsp+%#lx]=%I64x %s\n", i * 8, v, ios_cmd_where( (ULONG_PTR)v, w, sizeof(w) ) );
+        ios_cmd_hexline( "code ret-64", (ULONG_PTR)v - 64, 64 );
+        shown++;
+    }
+    /* the information queries this thread made last (the crashmailer-dump ring; other syscalls are not recorded) */
+    n = (ULONG)ios_cmd_q_next;
+    first = n > IOS_CMD_Q_N ? n - IOS_CMD_Q_N : 0;
+    ERR( IOS_CMD "probe-nc this thread's last information queries, oldest first (of the last %lu of all threads):\n",
+         n - first );
+    for (i = first; i < n; i++)
+    {
+        const struct ios_cmd_q *q = &ios_cmd_q[i % IOS_CMD_Q_N];
+        char hex[32 * 3 + 1];
+        if (q->seq != i + 1 || q->tid != tid) continue;
+        ios_cmd_hex( hex, q->data, sizeof(q->data), sizeof(q->data) );
+        ERR( IOS_CMD "probe-nc q #%lu -%lums %s h=%p class=%lx status=%08lx len=%lu retlen=%ld data=%s\n", i,
+             now - q->tick, ios_cmd_qname[q->fn < ARRAY_SIZE(ios_cmd_qname) ? q->fn : 0], (void *)q->handle, q->cls,
+             q->status, q->len, (long)q->retlen, hex );
+    }
+    ios_xp_blocks( "noncontinuable raise, raising thread", NtCurrentTeb() );
+    if (ios_xp_main_teb && ios_xp_main_teb != NtCurrentTeb())
+        ios_xp_blocks( "noncontinuable raise, main thread", ios_xp_main_teb );
+}
+
+/* RtlRaiseException, before dispatch (called from its asm) */
+void WINAPI ios_xp_raise( const EXCEPTION_RECORD *rec, const CONTEXT *c )
+{
+    LONG n;
+    char w[96], type[80] = "";
+
+    if (ios_xp_mode != 2 || ios_cmd_dumping || !rec) return;
+    n = InterlockedIncrement( &ios_xp_raise_n );
+    if (n > 64 && n % 256) return;
+    if (!ios_xp_enter()) return;
+    if (rec->ExceptionCode == 0xe06d7363 && rec->NumberParameters >= 4)
+    {
+        /* x64 C++ throw: [2] = ThrowInfo (image-relative fields), [3] = image base. ThrowInfo+0xc ->
+         * CatchableTypeArray, +4 the first CatchableType, its +4 the TypeDescriptor, whose name is at +0x10. */
+        ULONG_PTR base = rec->ExceptionInformation[3], ti = rec->ExceptionInformation[2];
+        int rva_cta = 0, rva_ct = 0, rva_td = 0;
+        SIZE_T got;
+        if (ti && base && ios_cmd_read( ti + 0xc, &rva_cta, 4 ) == 4 && rva_cta &&
+            ios_cmd_read( base + rva_cta + 4, &rva_ct, 4 ) == 4 && rva_ct &&
+            ios_cmd_read( base + rva_ct + 4, &rva_td, 4 ) == 4 && rva_td &&
+            (got = ios_cmd_read( base + rva_td + 0x10, type, sizeof(type) - 1 )))
+        {
+            type[got] = 0;
+            for (got = 0; type[got]; got++) if (type[got] < 0x20 || type[got] >= 0x7f) type[got] = '?';
+        }
+    }
+    ERR( "[crashmailer-exit-probe] raise #%ld tid=%04lx code=%08lx flags=%lx at %p %s nparams=%lu p0=%p p1=%p%s%s\n",
+         n, ios_cmd_tid(), rec->ExceptionCode, rec->ExceptionFlags, rec->ExceptionAddress,
+         ios_cmd_where( (ULONG_PTR)rec->ExceptionAddress, w, sizeof(w) ), rec->NumberParameters,
+         rec->NumberParameters >= 1 ? (void *)rec->ExceptionInformation[0] : NULL,
+         rec->NumberParameters >= 2 ? (void *)rec->ExceptionInformation[1] : NULL,
+         type[0] ? " c++ type " : "", type );
+    if ((rec->ExceptionFlags & EXCEPTION_NONCONTINUABLE) && c && !InterlockedExchange( &ios_xp_nc_done, 1 ))
+        ios_xp_noncontinuable( rec, c );
+    ios_xp_leave();
+}
+
 static void ios_cmd_dump( const RTL_USER_PROCESS_PARAMETERS *params, const WCHAR *image, USHORT image_len,
                           ULONG process_flags, ULONG thread_flags )
 {
@@ -4614,14 +5010,13 @@ static void ios_cmd_dump( const RTL_USER_PROCESS_PARAMETERS *params, const WCHAR
         ULONG_PTR ring = 0;
         ULONG64 idx = 0;
         ios_cmd_read( (ULONG_PTR)teb + 0x1710, &ring, sizeof(ring) );
-        if (!ring || ios_cmd_read( ring, &idx, 8 ) != 8 ||
-            ios_cmd_read( ring + 8, ios_cmd_blk, sizeof(ios_cmd_blk) ) != sizeof(ios_cmd_blk))
+        if (!ring || ios_cmd_read( ring, &idx, 8 ) != 8 || !ios_xp_ring_last( ring, idx, ios_cmd_blk, 4096 ))
             ERR( IOS_CMD "blocks: no block ring on this thread (FEX turns it on for Overwatch.exe; MADEIRA_BLOCK_RING=1 "
                  "elsewhere)\n" );
         else
         {
             ULONG cnt = 4096, start, j;
-            idx &= 4095;
+            idx = 0;   /* [crashmailer-exit-probe]: ios_xp_ring_last put them oldest first */
             while (cnt && !ios_cmd_blk[(idx + 4096 - cnt) & 4095]) cnt--;
             start = (ULONG)(idx + 4096 - cnt) & 4095;
             ERR( IOS_CMD "blocks: last %lu translated blocks entered by this thread, oldest first, as rip/length; the "
@@ -4973,6 +5368,8 @@ NTSTATUS SYSCALL_API NtTerminateProcess( HANDLE handle, LONG exit_code )
 {
     NTSTATUS status;
 
+    if (!handle || handle == GetCurrentProcess())   /* [crashmailer-exit-probe] */
+        ios_xp_exit_event( exit_code ? "NtTerminateProcess (exit code not 0)" : "NtTerminateProcess" );
     if (!handle || handle == GetCurrentProcess()) ios_xr_dump( "process exit", exit_code );   /* [exc-ring] */
 
     if (!handle && pProcessTerm && enter_syscall_callback())
@@ -8280,6 +8677,9 @@ void __attribute((naked)) RtlRaiseException( EXCEPTION_RECORD *rec )
          "add x1, sp, #0x20\n\t"       /* context pointer */
          "ldr x2, [x1, #0xf8]\n\t"     /* ctx->Rip */
          "str x2, [x0, #0x10]\n\t"     /* rec->ExceptionAddress */
+         "bl \"#ios_xp_raise\"\n\t"   /* madeira [crashmailer-exit-probe]: log only */
+         "ldr x0, [sp, #0x10]\n\t"     /* rec */
+         "add x1, sp, #0x20\n\t"       /* context pointer */
          "ldr x3, [x18, #0x60]\n\t"    /* peb */
          "ldrb w2, [x3, #2]\n\t"       /* peb->BeingDebugged */
          "cbnz w2, 1f\n\t"
