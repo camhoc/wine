@@ -7724,6 +7724,11 @@ done:
     if (status == STATUS_SUCCESS && total)
         ios_js_read_note( handle, unix_handle, buffer, length, total, offset );
     ios_video_read_note( handle, status, total, offset );
+    if (status == STATUS_SUCCESS && total >= (16u << 20))   /* bo3-ring-follow: big exe reads only; off unless MADEIRA_RING_FOLLOW */
+    {
+        extern void ios_ring_follow_note( int unix_fd, unsigned int total );
+        ios_ring_follow_note( unix_handle, total );
+    }
 #endif
     send_completion = cvalue != 0;
 
