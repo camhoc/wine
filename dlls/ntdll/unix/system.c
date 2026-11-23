@@ -3304,6 +3304,76 @@ static void get_timezone_info( RTL_DYNAMIC_TIME_ZONE_INFORMATION *tzi )
 }
 
 
+/* madeira [proc-list-system] (env MADEIRA_PROC_LIST_SYSTEM = 0 turns it off). rev=proc-list-system-1. Ours.
+ *
+ * Every Windows process list starts with the System Idle Process (pid 0, no name, one thread per
+ * processor) and System (pid 4). Wine lists neither, and a protector that walks the list
+ * (Process32First/Next, NtQuerySystemInformation(SystemProcessInformation)) sees a machine without
+ * them. Wine's ids start at 0x20, so 0 and 4 are free. The two entries carry what Windows shows an
+ * unprivileged caller: base priorities 0 and 8, session 0, parent 0, System's creation time = the
+ * boot time ([boot-time]). Their thread ids are 0 (Idle) and 8, 0xc, .. 0x1c (System), also below
+ * Wine's range. Times, counters and handle counts are 0: nothing here measures them. NtOpenProcess on
+ * pid 4 answers STATUS_ACCESS_DENIED instead of STATUS_INVALID_CID (process_ios.c). */
+static BOOL madeira_proc_list_system(void)
+{
+    static int mode;   /* 0 not read, 1 off, 2 on */
+
+    if (!mode)
+    {
+        const char *e = getenv( "MADEIRA_PROC_LIST_SYSTEM" );
+        mode = (e && e[0] == '0' && !e[1]) ? 1 : 2;
+        ERR( "[proc-list-system] rev=proc-list-system-1 %s\n", mode == 2 ? "on: Idle (pid 0) and System (pid 4) listed"
+                                                                         : "off (MADEIRA_PROC_LIST_SYSTEM=0)" );
+    }
+    return mode == 2;
+}
+
+/* writes the two entries at info when they fit in size; returns their length either way */
+static ULONG madeira_system_entries( SYSTEM_INFORMATION_CLASS class, void *info, ULONG size, ULONG thread_info_size )
+{
+    static const WCHAR systemW[] = {'S','y','s','t','e','m',0};
+    const ULONG cpus = madeira_peb_cpu_count ? madeira_peb_cpu_count : cpu_count;   /* the PEB count, as get_system_affinity_mask */
+    ULONG total = 0, k, j;
+
+    for (k = 0; k < 2; k++)
+    {
+        const ULONG threads = k ? min( cpus, 6 ) : cpus;
+        const ULONG name_len = k ? ARRAY_SIZE(systemW) - 1 : 0;
+        ULONG proc_len = sizeof(SYSTEM_PROCESS_INFORMATION) + threads * thread_info_size + (name_len + 1) * sizeof(WCHAR);
+        SYSTEM_PROCESS_INFORMATION *p = (SYSTEM_PROCESS_INFORMATION *)((char *)info + total);
+
+        proc_len = (proc_len + 7) & ~(ULONG)7;
+        total += proc_len;
+        if (total > size) continue;
+
+        memset( p, 0, proc_len );
+        p->NextEntryOffset = proc_len;   /* the real list always follows */
+        p->dwThreadCount = threads;
+        p->dwBasePriority = k ? 8 : 0;
+        p->UniqueProcessId = UlongToHandle( k ? 4 : 0 );
+        if (k) p->CreationTime.QuadPart = madeira_boot_time();
+        for (j = 0; j < threads; j++)
+        {
+            SYSTEM_EXTENDED_THREAD_INFORMATION *ti =
+                (SYSTEM_EXTENDED_THREAD_INFORMATION *)((BYTE *)p->ti + j * thread_info_size);
+            ti->ThreadInfo.ClientId.UniqueProcess = p->UniqueProcessId;
+            ti->ThreadInfo.ClientId.UniqueThread = UlongToHandle( k ? 8 + 4 * j : 0 );
+            ti->ThreadInfo.CreateTime = p->CreationTime;
+            ti->ThreadInfo.dwCurrentPriority = k ? 8 : 0;
+            ti->ThreadInfo.dwBasePriority = k ? 8 : 0;
+            ti->ThreadInfo.dwThreadState = k ? 5 : 2;   /* Waiting : Running, as Windows shows them */
+        }
+        if (k)
+        {
+            p->ProcessName.Buffer = (WCHAR *)((BYTE *)p->ti + threads * thread_info_size);
+            p->ProcessName.Length = name_len * sizeof(WCHAR);
+            p->ProcessName.MaximumLength = (name_len + 1) * sizeof(WCHAR);
+            memcpy( p->ProcessName.Buffer, systemW, sizeof(systemW) );
+        }
+    }
+    return total;
+}
+
 static unsigned int get_system_process_info( SYSTEM_INFORMATION_CLASS class, void *info, ULONG size, ULONG *len )
 {
     unsigned int process_count, total_thread_count, total_name_len, i, j;
@@ -3336,13 +3406,20 @@ C_ASSERT( sizeof(struct process_info) <= sizeof(SYSTEM_PROCESS_INFORMATION) );
     if (ret)
     {
         if (ret == STATUS_INFO_LENGTH_MISMATCH)
+        {
             *len = sizeof(SYSTEM_PROCESS_INFORMATION) * process_count
                   + (total_name_len + process_count) * sizeof(WCHAR)
                   + total_thread_count * thread_info_size;
+            if (madeira_proc_list_system())   /* madeira [proc-list-system] */
+                *len += madeira_system_entries( class, info, 0, thread_info_size );
+        }
 
         free( buffer );
         return ret;
     }
+
+    if (process_count && madeira_proc_list_system())   /* madeira [proc-list-system] */
+        *len = madeira_system_entries( class, info, size, thread_info_size );
 
     for (i = 0; i < process_count; i++)
     {
