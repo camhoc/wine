@@ -64,6 +64,7 @@ static unsigned int (WINAPI *pBTCpu64IosReleaseThreadHolds)(void*, unsigned long
 static void     (WINAPI *pBTCpu64NotifyMemoryDirty)(void*,SIZE_T);
 static unsigned int (WINAPI *pBTCpu64IosDebugRegs)(unsigned int,ULONG64*);  /* madeira [dr-pass]; iOS-only */
 static unsigned int (WINAPI *pBTCpu64IosGuestContext)(void*,ARM64_NT_CONTEXT*,unsigned int);  /* madeira [getctx-guest]; iOS-only */
+static unsigned int (WINAPI *pBTCpu64IosRaisePfAf)(ULONG64,ULONG64);  /* madeira [pfaf-int3]; iOS-only */
 static unsigned int (WINAPI *pBTCpu64IosCrashMailerData)(unsigned int,void*,unsigned int);  /* madeira [crashmailer-dump]; iOS-only */
 static void     (WINAPI *pBTCpu64NotifyReadFile)(HANDLE,void*,SIZE_T,BOOL,NTSTATUS);
 static void     (WINAPI *pBeginSimulation)(void);
@@ -871,6 +872,7 @@ NTSTATUS arm64ec_process_init_dispatchers( HMODULE module )
     GET_PTR( BTCpu64IosCrashMailerData );  /* madeira [crashmailer-dump]; iOS-only, NULL elsewhere. */
     GET_PTR( BTCpu64IosDebugRegs );  /* madeira [dr-pass]; iOS-only, NULL elsewhere. */
     GET_PTR( BTCpu64IosGuestContext );  /* madeira [getctx-guest]; iOS-only, NULL elsewhere. */
+    GET_PTR( BTCpu64IosRaisePfAf );  /* madeira [pfaf-int3]; iOS-only, NULL elsewhere. */
     GET_PTR( BTCpu64IosReleaseThreadHolds );  /* iOS-only; ml618 leaked-hold release. */
     GET_PTR( BTCpu64IosSetMonoBridge );  /* iOS-only; ml648 Mono backpatcher bridge. */
     GET_PTR( BTCpu64IsProcessorFeaturePresent );
@@ -1810,6 +1812,49 @@ static BOOL ios_pfaf_enabled(void)
         ERR( "[pfaf-keep] rev=pfaf-keep-2 %s\n", ios_pfaf_mode == 2 ? "on" : "off (MADEIRA_EC_PFAF_KEEP=0)" );
     }
     return ios_pfaf_mode == 2;
+}
+
+/* madeira [pfaf-int3] (env MADEIRA_EC_PFAF_INT3 = 0 turns it off; needs [pfaf-keep] on). rev=pfaf-int3-2. Ours.
+ * pfaf-keep-2's known gap: an int3 / ud / single-step trap reaches the guest through FEX's RaiseException and the unix
+ * NtRaiseException syscall, whose frame keeps CPSR bit 26 (PF) but masks bit 27 (AF). The guest's handler then saw
+ * AF=0, and since NtContinue stashes the handler's flags for the resume, the code also resumed with AF=0. Real x64
+ * Windows gives the handler the true AF. xtajit64 keeps the PF/AF of its last raise with the guest RIP/RSP; this puts
+ * them into the handler's context when the context is that raise's (same RIP and RSP). Nothing else changes. */
+static LONG ios_pfaf_int3_mode, ios_pfaf_int3_logged;   /* 0 not read, 1 off, 2 on */
+
+static void ios_pfaf_int3( CONTEXT *context )
+{
+    ULONG r;
+
+    if (!pBTCpu64IosRaisePfAf) return;
+    /* ios_pfaf_enabled() reads the environment through the PEB lock: only once loader_init() has set it up */
+    if (ios_pfaf_mode ? ios_pfaf_mode != 2 : (!NtCurrentTeb()->Peb->FastPebLock || !ios_pfaf_enabled()))
+    {
+        pBTCpu64IosRaisePfAf( 0, 0 );   /* use up a saved value anyway (review-2 SHOULD 1); FEX keeps none when off */
+        return;
+    }
+    if (!ios_pfaf_int3_mode)
+    {
+        UNICODE_STRING var, value;
+        WCHAR buffer[2];
+        RtlInitUnicodeString( &var, L"MADEIRA_EC_PFAF_INT3" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        ios_pfaf_int3_mode = (!RtlQueryEnvironmentVariable_U( NULL, &var, &value ) &&
+                              value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+        ERR( "[pfaf-int3] rev=pfaf-int3-2 %s\n", ios_pfaf_int3_mode == 2 ? "on" : "off (MADEIRA_EC_PFAF_INT3=0)" );
+    }
+    if (ios_pfaf_int3_mode != 2) return;
+    if (!(r = pBTCpu64IosRaisePfAf( context->Rip, context->Rsp ))) return;
+    if ((context->EFlags & 0x14) != (r & 0x14))
+    {
+        LONG n = InterlockedIncrement( &ios_pfaf_int3_logged );
+        if (n <= 16 || !(n % 5000))
+            ERR( "[pfaf-int3] handler context rip=%p PF/AF %lx -> %lx n=%ld\n", (void *)context->Rip,
+                 context->EFlags & 0x14, r & 0x14, n );
+    }
+    context->EFlags = (context->EFlags & ~0x14) | (r & 0x14);
 }
 
 static void ios_pfaf_stash( const CONTEXT *context )
@@ -7005,6 +7050,8 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD 
     xr_index = ios_xr_record( rec, arm_ctx->Sp );   /* madeira-bcd [exc-ring], before note_av so the arm is not counted */
     if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION) ios_sp_note_av( rec, arm_ctx->Sp );   /* madeira-bcd [subpage-sweep] */
     init_xcontext( context, arm_ctx );
+    if (rec->ExceptionCode != STATUS_EMULATION_SYSCALL)
+        ios_pfaf_int3( (CONTEXT *)&context->c );   /* madeira [pfaf-int3] */
     ios_dr_fill( (CONTEXT *)&context->c );   /* madeira [dr-pass]: real x64 exception contexts carry Dr0-Dr7 */
     ios_ctx_x64_fields( (CONTEXT *)&context->c );   /* madeira [ctx-x64-fields] */
     /* rtcs-diag: the first 6 non-syscall exceptions whose hook pointer is NULL or differs from the value stored at init. */
