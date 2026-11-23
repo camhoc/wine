@@ -3228,11 +3228,53 @@ NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SI
     return status;
 }
 
+/* madeira [cpu-x64-identity] (rev=cpu-identity-2; env MADEIRA_CPU_X64_IDENTITY = 0 or the master
+ * MADEIRA_CPU_IDENTITY = 0 turns it off). The x64 process is described as on an x64 PC where Windows on ARM
+ * already does so for an emulated x64 process: GetSystemInfo (SystemCpuInformation, FEX's
+ * UpdateProcessorInformation: AMD64 and the CPUID signature, as before), GetNativeSystemInfo
+ * (RtlGetNativeSystemInformation: the same, where it said ARM64 before; Windows on ARM answers AMD64 here too)
+ * and SystemEmulationProcessorInformation (the x86 view: INTEL with the same level and revision, where it said
+ * ARM). Read once, like ios_xstate_revert. */
+static LONG ios_x64id_mode;   /* 0 unread, 1 off, 2 on */
+
+static BOOL ios_env_is_zero( WCHAR *env, const WCHAR *name )
+{
+    UNICODE_STRING var, value;
+    WCHAR buffer[2];
+
+    RtlInitUnicodeString( &var, name );
+    value.Buffer = buffer;
+    value.Length = 0;
+    value.MaximumLength = sizeof(buffer);
+    return !RtlQueryEnvironmentVariable_U( env, &var, &value ) && value.Length == sizeof(WCHAR) && buffer[0] == '0';
+}
+
+static BOOL ios_x64_identity(void)
+{
+    if (!ios_x64id_mode)
+    {
+        PEB *peb = NtCurrentTeb()->Peb;
+        WCHAR *env = peb->FastPebLock ? NULL : peb->ProcessParameters->Environment;   /* see ios_xstate_revert */
+        ios_x64id_mode = (ios_env_is_zero( env, L"MADEIRA_CPU_IDENTITY" ) ||
+                          ios_env_is_zero( env, L"MADEIRA_CPU_X64_IDENTITY" )) ? 1 : 2;
+        ERR( "[cpu-x64-identity] rev=cpu-identity-2 %s\n", ios_x64id_mode == 2 ? "on: GetNativeSystemInfo and the "
+             "emulation processor information follow FEX's CPUID" : "off (MADEIRA_CPU_X64_IDENTITY=0 or MADEIRA_CPU_IDENTITY=0)" );
+    }
+    return ios_x64id_mode == 2;
+}
+
 NTSTATUS SYSCALL_API NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class, void *info, ULONG size, ULONG *ret_size )
 {
     NTSTATUS status = syscall_NtQuerySystemInformation( class, info, size, ret_size );
 
     if (!status && class == SystemCpuInformation && pUpdateProcessorInformation) pUpdateProcessorInformation( info );
+    if (!status && class == SystemEmulationProcessorInformation && pUpdateProcessorInformation &&
+        size >= sizeof(SYSTEM_CPU_INFORMATION) && ios_x64_identity())
+    {
+        SYSTEM_CPU_INFORMATION *cpu = info;
+        pUpdateProcessorInformation( info );   /* madeira [cpu-x64-identity] */
+        cpu->ProcessorArchitecture = PROCESSOR_ARCHITECTURE_INTEL;
+    }
     ios_cmd_q_hook( IOS_CMD_QSI, NULL, class, status, info, size, ret_size );   /* madeira [crashmailer-dump] */
     return status;
 }
@@ -7777,7 +7819,12 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
 NTSTATUS WINAPI RtlGetNativeSystemInformation( SYSTEM_INFORMATION_CLASS class,
                                                void *info, ULONG size, ULONG *ret_size )
 {
-    return syscall_NtQuerySystemInformation( class, info, size, ret_size );
+    NTSTATUS status = syscall_NtQuerySystemInformation( class, info, size, ret_size );
+
+    /* madeira [cpu-x64-identity] (see ios_x64_identity): GetNativeSystemInfo says AMD64, as on Windows on ARM */
+    if (!status && class == SystemCpuInformation && pUpdateProcessorInformation && ios_x64_identity())
+        pUpdateProcessorInformation( info );
+    return status;
 }
 
 

@@ -127,11 +127,37 @@ static inline BOOL is_arm64ec(void)
             main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64);
 }
 
+/* Madeira ml1122 + [cpu-identity-2]: THE processor count Windows code is told. init_peb puts it in
+ * PEB->NumberOfProcessors (which SystemBasicInformation and FEX's CPUID count read), and the
+ * HARDWARE\DESCRIPTION registry writer uses it for its CentralProcessor key count, so all of them
+ * come from this one expression and cannot drift apart. */
+static inline ULONG madeira_reported_cpu_count(void)
+{
+    return madeira_peb_cpu_count ? madeira_peb_cpu_count : cpu_count;
+}
+
+/* madeira [cpu-x64-identity] (rev=cpu-identity-2), native-machine part: an x86/x64 guest process is told the
+ * NATIVE machine is AMD64 (SystemSupportedProcessorArchitectures, so IsWow64Process2 and
+ * RtlWow64GetProcessMachines, and KUSER_SHARED_DATA.NativeProcessorArchitecture), as on an x64 PC, instead of
+ * ARM64 as on Windows on ARM. OPT-IN: env MADEIRA_CPU_X64_NATIVE = 1, and only while the x64 identity is on
+ * (MADEIRA_CPU_X64_IDENTITY and the master MADEIRA_CPU_IDENTITY not "0"). Opt-in because the same answer
+ * through IsWow64Process2 (guest-machine-x64, 0.2.70) made Satisfactory ask for the x64 Visual C++ runtime
+ * key, which Madeira does not write (guest-machine-x64-optin). */
+static inline BOOL madeira_x64_native(void)
+{
+    const char *master = getenv( "MADEIRA_CPU_IDENTITY" ), *x64 = getenv( "MADEIRA_CPU_X64_IDENTITY" );
+    const char *native = getenv( "MADEIRA_CPU_X64_NATIVE" );
+
+    if (master && master[0] == '0' && !master[1]) return FALSE;
+    if (x64 && x64[0] == '0' && !x64[1]) return FALSE;
+    return native && native[0] == '1' && !native[1];
+}
+
 static inline ULONG_PTR get_system_affinity_mask(void)
 {
     /* Madeira ml1122: the mask follows the processor count the program is told (the PEB
      * count), as it did before Wine 11.22 moved this helper off the PEB. */
-    ULONG count = madeira_peb_cpu_count ? madeira_peb_cpu_count : cpu_count;
+    ULONG count = madeira_reported_cpu_count();
     if (count >= sizeof(ULONG_PTR) * 8) return ~(ULONG_PTR)0;
     return ((ULONG_PTR)1 << count) - 1;
 }

@@ -4326,6 +4326,27 @@ NTSTATUS WINAPI NtQuerySystemInformationEx( SYSTEM_INFORMATION_CLASS class,
             if (ret) return ret;
         }
 
+#ifdef __aarch64__
+        /* madeira [cpu-x64-identity], opt-in native part (MADEIRA_CPU_X64_NATIVE=1, unix_private.h): an x86/x64
+         * guest sees an x64 PC's list, AMD64 native and i386 under WoW64 (both classes), instead of Windows on
+         * ARM's (ARM64 native; class 0xB5 hides AMD64). AMD64 main images only: for an i386 image, wow64.dll
+         * would take AMD64 as native_machine and load wow64cpu instead of xtajit (REVIEW-2 must-fix 1). */
+        if (main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64 && madeira_x64_native())
+        {
+            static BOOL logged;
+            machines_to_return[machines_to_return_count++] = IMAGE_FILE_MACHINE_AMD64;
+            for (i = 0; i < supported_machines_count; i++)
+                if (supported_machines[i] == IMAGE_FILE_MACHINE_I386)
+                    machines_to_return[machines_to_return_count++] = IMAGE_FILE_MACHINE_I386;
+            if (!logged)
+            {
+                logged = TRUE;
+                fprintf( stderr, "[cpu-x64-identity] rev=cpu-identity-2 supported architectures: AMD64 native%s\n",
+                         machines_to_return_count > 1 ? ", i386 WoW64" : "" );
+            }
+        }
+        else
+#endif
         for (i = 0; i < supported_machines_count; i++)
         {
 #ifdef __aarch64__
