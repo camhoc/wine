@@ -43,6 +43,37 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(gdiplus);
 
+/* madeira gdip-probe-1 (Batman: Arkham Asylum launcher draws its WinForms buttons as black boxes
+ * with no text on iOS). The exported calls below are renamed here and wrapped at the end of this
+ * file, which logs what each call was given and what it returned. Calls made from inside
+ * gdiplus go straight to the renamed functions and are not logged. Log only: nothing changes.
+ * env.MADEIRA_GDIP_PROBE = 0 turns the logging off. */
+#define GdipCreateFromHDC madeira_gdip_probe_orig_GdipCreateFromHDC
+#define GdipCreateFromHDC2 madeira_gdip_probe_orig_GdipCreateFromHDC2
+#define GdipCreateFromHWND madeira_gdip_probe_orig_GdipCreateFromHWND
+#define GdipDrawString madeira_gdip_probe_orig_GdipDrawString
+#define GdipDrawDriverString madeira_gdip_probe_orig_GdipDrawDriverString
+#define GdipGetDC madeira_gdip_probe_orig_GdipGetDC
+#define GdipReleaseDC madeira_gdip_probe_orig_GdipReleaseDC
+#define GdipFillRectangle madeira_gdip_probe_orig_GdipFillRectangle
+#define GdipFillRectangleI madeira_gdip_probe_orig_GdipFillRectangleI
+#define GdipFillRectangles madeira_gdip_probe_orig_GdipFillRectangles
+#define GdipGraphicsClear madeira_gdip_probe_orig_GdipGraphicsClear
+
+GpStatus WINGDIPAPI GdipCreateFromHDC(HDC hdc, GpGraphics **graphics);
+GpStatus WINGDIPAPI GdipCreateFromHDC2(HDC hdc, HANDLE hDevice, GpGraphics **graphics);
+GpStatus WINGDIPAPI GdipCreateFromHWND(HWND hwnd, GpGraphics **graphics);
+GpStatus WINGDIPAPI GdipDrawString(GpGraphics *graphics, GDIPCONST WCHAR *string, INT length, GDIPCONST GpFont *font,
+    GDIPCONST RectF *rect, GDIPCONST GpStringFormat *format, GDIPCONST GpBrush *brush);
+GpStatus WINGDIPAPI GdipDrawDriverString(GpGraphics *graphics, GDIPCONST UINT16 *text, INT length, GDIPCONST GpFont *font,
+    GDIPCONST GpBrush *brush, GDIPCONST PointF *positions, INT flags, GDIPCONST GpMatrix *matrix);
+GpStatus WINGDIPAPI GdipGetDC(GpGraphics *graphics, HDC *hdc);
+GpStatus WINGDIPAPI GdipReleaseDC(GpGraphics *graphics, HDC hdc);
+GpStatus WINGDIPAPI GdipFillRectangle(GpGraphics *graphics, GpBrush *brush, REAL x, REAL y, REAL width, REAL height);
+GpStatus WINGDIPAPI GdipFillRectangleI(GpGraphics *graphics, GpBrush *brush, INT x, INT y, INT width, INT height);
+GpStatus WINGDIPAPI GdipFillRectangles(GpGraphics *graphics, GpBrush *brush, GDIPCONST GpRectF *rects, INT count);
+GpStatus WINGDIPAPI GdipGraphicsClear(GpGraphics *graphics, ARGB color);
+
 /* looks-right constants */
 #define ANCHOR_WIDTH (2.0)
 #define MAX_ITERS (50)
@@ -8711,4 +8742,245 @@ GpStatus WINGDIPAPI GdipGraphicsSetAbort(GpGraphics *graphics, GdiplusAbort *pab
         FIXME("Abort callback is not supported.\n");
 
     return Ok;
+}
+
+/* ---- madeira gdip-probe-2: the logged exports ---- */
+#undef GdipCreateFromHDC
+#undef GdipCreateFromHDC2
+#undef GdipCreateFromHWND
+#undef GdipDrawString
+#undef GdipDrawDriverString
+#undef GdipGetDC
+#undef GdipReleaseDC
+#undef GdipFillRectangle
+#undef GdipFillRectangleI
+#undef GdipFillRectangles
+#undef GdipGraphicsClear
+
+static BOOL madeira_gdip_probe_on(void)
+{
+    static int state = -1;   /* -1 unknown, 0 off, 1 on */
+    if (state < 0)
+    {
+        char value[8];
+        DWORD len = GetEnvironmentVariableA( "MADEIRA_GDIP_PROBE", value, sizeof(value) );
+        state = !(len && len < sizeof(value) && value[0] == '0');
+        if (state) ERR( "[gdip-probe] rev=gdip-probe-2 on (env.MADEIRA_GDIP_PROBE = 0 turns it off), first 600 calls\n" );
+    }
+    return state;
+}
+
+/* A budget per process, so a busy program cannot flood the log. */
+static LONG madeira_gdip_probe_peek = 600;
+static BOOL madeira_gdip_probe_take(void)
+{
+    if (!madeira_gdip_probe_on()) return FALSE;
+    return InterlockedDecrement( &madeira_gdip_probe_peek ) >= 0;
+}
+
+/* gdip-probe-2: TRUE while lines are left, without taking one (for work done before the call). */
+static BOOL madeira_gdip_probe_left(void)
+{
+    return madeira_gdip_probe_on() && madeira_gdip_probe_peek > 0;
+}
+
+static const char *madeira_gdip_brush(const GpBrush *brush)
+{
+    if (!brush) return "null";
+    if (brush->bt == BrushTypeSolidColor)
+        return wine_dbg_sprintf( "solid %08lx", ((const GpSolidFill *)brush)->color );
+    return wine_dbg_sprintf( "type %d", brush->bt );
+}
+
+static const char *madeira_gdip_font(const GpFont *font)
+{
+    if (!font) return "null";
+    return wine_dbg_sprintf( "%s em=%.2f unit=%d installed=%d height=%ld", font->family ? debugstr_w(font->family->FamilyName) : "nofamily",
+                             font->emSize, font->unit, font->family ? font->family->installed : -1,
+                             font->otm.otmTextMetrics.tmHeight );
+}
+
+/* What kind of DC a Graphics draws to: a 32-bit DIB (alpha_hdc), a window DC, a memory DC. */
+static const char *madeira_gdip_target(const GpGraphics *graphics)
+{
+    HBITMAP bitmap;
+    DIBSECTION dib;
+    if (!graphics) return "null";
+    if (graphics->image) return wine_dbg_sprintf( "image type=%d", graphics->image->type );
+    if (!graphics->hdc) return wine_dbg_sprintf( "owndc=%d hwnd=%p", graphics->owndc, graphics->hwnd );
+    bitmap = GetCurrentObject( graphics->hdc, OBJ_BITMAP );
+    if (bitmap && GetObjectW( bitmap, sizeof(dib), &dib ) == sizeof(dib))
+        return wine_dbg_sprintf( "hdc=%p hwnd=%p dib %ldx%ld bpp=%u comp=%lu alpha_hdc=%d objtype=%lu", graphics->hdc, graphics->hwnd,
+                                 dib.dsBmih.biWidth, dib.dsBmih.biHeight, dib.dsBmih.biBitCount, dib.dsBmih.biCompression,
+                                 graphics->alpha_hdc, GetObjectType( graphics->hdc ) );
+    return wine_dbg_sprintf( "hdc=%p hwnd=%p not-a-dib alpha_hdc=%d objtype=%lu", graphics->hdc, graphics->hwnd,
+                             graphics->alpha_hdc, GetObjectType( graphics->hdc ) );
+}
+
+/* gdip-probe-2: a float rect as a RECT, each side held to +-1e6 so the conversion cannot overflow. */
+static void madeira_gdip_rect(RECT *r, REAL x, REAL y, REAL width, REAL height)
+{
+    REAL v[4] = { x, y, x + width, y + height };
+    int i;
+    for (i = 0; i < 4; i++) v[i] = v[i] != v[i] ? 0 : v[i] < -1e6f ? -1e6f : v[i] > 1e6f ? 1e6f : v[i];
+    SetRect( r, v[0], v[1], v[2], v[3] );
+}
+
+/* For a Graphics on a 32-bit DIB: of the pixels in rect, how many are opaque and how many are 0. */
+static const char *madeira_gdip_pixels(const GpGraphics *graphics, const RECT *rect)
+{
+    HBITMAP bitmap;
+    DIBSECTION dib;
+    POINT org = {0, 0};
+    int x, y, x0, x1, y0, y1, opaque = 0, zero = 0, total = 0;
+    if (!graphics || !graphics->hdc || graphics->image) return "n/a";
+    bitmap = GetCurrentObject( graphics->hdc, OBJ_BITMAP );
+    if (!bitmap || GetObjectW( bitmap, sizeof(dib), &dib ) != sizeof(dib) || !dib.dsBm.bmBits ||
+        dib.dsBmih.biBitCount != 32) return "n/a";
+    GetViewportOrgEx( graphics->hdc, &org );
+    /* gdip-probe-2: only the part of rect inside the bitmap is walked, so a huge layout rect cannot stall. */
+    x0 = max( rect->left, -org.x ); x1 = min( rect->right, dib.dsBm.bmWidth - org.x );
+    y0 = max( rect->top, -org.y );  y1 = min( rect->bottom, abs(dib.dsBm.bmHeight) - org.y );
+    for (y = y0; y < y1; y += 2)
+        for (x = x0; x < x1; x += 2)
+        {
+            int px = x + org.x, py = y + org.y, row;
+            DWORD v;
+            if (px < 0 || py < 0 || px >= dib.dsBm.bmWidth || py >= abs(dib.dsBm.bmHeight)) continue;
+            row = dib.dsBmih.biHeight > 0 ? dib.dsBm.bmHeight - 1 - py : py;
+            v = ((const DWORD *)((const BYTE *)dib.dsBm.bmBits + row * dib.dsBm.bmWidthBytes))[px];
+            total++;
+            if ((v >> 24) == 0xff) opaque++;
+            if (!v) zero++;
+        }
+    return wine_dbg_sprintf( "sampled=%d opaque=%d zero=%d", total, opaque, zero );
+}
+
+GpStatus WINGDIPAPI GdipCreateFromHDC(HDC hdc, GpGraphics **graphics)
+{
+    GpStatus stat = madeira_gdip_probe_orig_GdipCreateFromHDC( hdc, graphics );
+    if (madeira_gdip_probe_take())
+        ERR( "[gdip-probe] CreateFromHDC hdc=%p -> %d %s\n", hdc, stat,
+             stat == Ok && graphics ? madeira_gdip_target( *graphics ) : "" );
+    return stat;
+}
+
+GpStatus WINGDIPAPI GdipCreateFromHDC2(HDC hdc, HANDLE hDevice, GpGraphics **graphics)
+{
+    GpStatus stat = madeira_gdip_probe_orig_GdipCreateFromHDC2( hdc, hDevice, graphics );
+    if (madeira_gdip_probe_take())
+        ERR( "[gdip-probe] CreateFromHDC2 hdc=%p dev=%p -> %d %s\n", hdc, hDevice, stat,
+             stat == Ok && graphics ? madeira_gdip_target( *graphics ) : "" );
+    return stat;
+}
+
+GpStatus WINGDIPAPI GdipCreateFromHWND(HWND hwnd, GpGraphics **graphics)
+{
+    GpStatus stat = madeira_gdip_probe_orig_GdipCreateFromHWND( hwnd, graphics );
+    if (madeira_gdip_probe_take())
+        ERR( "[gdip-probe] CreateFromHWND hwnd=%p -> %d %s\n", hwnd, stat,
+             stat == Ok && graphics ? madeira_gdip_target( *graphics ) : "" );
+    return stat;
+}
+
+GpStatus WINGDIPAPI GdipDrawString(GpGraphics *graphics, GDIPCONST WCHAR *string, INT length, GDIPCONST GpFont *font,
+    GDIPCONST RectF *rect, GDIPCONST GpStringFormat *format, GDIPCONST GpBrush *brush)
+{
+    GpStatus stat = madeira_gdip_probe_orig_GdipDrawString( graphics, string, length, font, rect, format, brush );
+    if (madeira_gdip_probe_take())
+    {
+        RECT r = {0, 0, 0, 0};
+        if (rect) madeira_gdip_rect( &r, rect->X, rect->Y, rect->Width, rect->Height );
+        ERR( "[gdip-probe] DrawString %s rect=%s brush=%s font=%s texthint=%d comp=%d -> %d | %s | after: %s\n",
+             debugstr_wn( string, length < 0 ? (string ? lstrlenW(string) : 0) : length ), rect ? debugstr_rectf(rect) : "null",
+             madeira_gdip_brush( brush ), madeira_gdip_font( font ), graphics ? graphics->texthint : -1,
+             graphics ? graphics->compmode : -1, stat, madeira_gdip_target( graphics ), madeira_gdip_pixels( graphics, &r ) );
+    }
+    return stat;
+}
+
+GpStatus WINGDIPAPI GdipDrawDriverString(GpGraphics *graphics, GDIPCONST UINT16 *text, INT length, GDIPCONST GpFont *font,
+    GDIPCONST GpBrush *brush, GDIPCONST PointF *positions, INT flags, GDIPCONST GpMatrix *matrix)
+{
+    GpStatus stat = madeira_gdip_probe_orig_GdipDrawDriverString( graphics, text, length, font, brush, positions, flags, matrix );
+    if (madeira_gdip_probe_take())
+        ERR( "[gdip-probe] DrawDriverString len=%d flags=%#x brush=%s font=%s -> %d | %s\n", length, flags,
+             madeira_gdip_brush( brush ), madeira_gdip_font( font ), stat, madeira_gdip_target( graphics ) );
+    return stat;
+}
+
+GpStatus WINGDIPAPI GdipGetDC(GpGraphics *graphics, HDC *hdc)
+{
+    GpStatus stat = madeira_gdip_probe_orig_GdipGetDC( graphics, hdc );
+    if (madeira_gdip_probe_take())
+        ERR( "[gdip-probe] GetDC -> %d hdc=%p path=%s temp=%dx%d | %s\n", stat, stat == Ok && hdc ? *hdc : NULL,
+             !graphics ? "null" : graphics->owndc ? "owndc" : graphics->temp_hbitmap ? "temp-dib" : "direct",
+             graphics ? graphics->temp_hbitmap_width : 0, graphics ? graphics->temp_hbitmap_height : 0,
+             madeira_gdip_target( graphics ) );
+    return stat;
+}
+
+GpStatus WINGDIPAPI GdipReleaseDC(GpGraphics *graphics, HDC hdc)
+{
+    GpStatus stat;
+    int changed = -1, total = 0;
+    /* A temporary DIB (GdipGetDC "temp-dib"): how many pixels the GDI calls changed. */
+    /* gdip-probe-2: the same branch the real call takes (busy, not a metafile, not owndc) and a live
+     * temp bitmap: temp_bits is not cleared when the bitmap is deleted, so a second release must not read it. */
+    if (graphics && hdc && graphics->busy && !is_metafile_graphics(graphics) && !graphics->owndc &&
+        graphics->temp_hdc == hdc && graphics->temp_hbitmap && graphics->temp_bits && madeira_gdip_probe_left())
+    {
+        int i;
+        const DWORD *pos = (const DWORD *)graphics->temp_bits;
+        total = graphics->temp_hbitmap_width * graphics->temp_hbitmap_height;
+        for (i = 0, changed = 0; i < total; i++) if (pos[i] != DC_BACKGROUND_KEY) changed++;
+    }
+    stat = madeira_gdip_probe_orig_GdipReleaseDC( graphics, hdc );
+    if (madeira_gdip_probe_take())
+        ERR( "[gdip-probe] ReleaseDC hdc=%p -> %d changed=%d of %d | %s\n", hdc, stat, changed, total,
+             madeira_gdip_target( graphics ) );
+    return stat;
+}
+
+GpStatus WINGDIPAPI GdipFillRectangle(GpGraphics *graphics, GpBrush *brush, REAL x, REAL y, REAL width, REAL height)
+{
+    GpStatus stat = madeira_gdip_probe_orig_GdipFillRectangle( graphics, brush, x, y, width, height );
+    if (madeira_gdip_probe_take())
+    {
+        RECT r;
+        madeira_gdip_rect( &r, x, y, width, height );
+        ERR( "[gdip-probe] FillRectangle %s brush=%s -> %d | after: %s\n", wine_dbg_sprintf( "%.0f,%.0f %.0fx%.0f", x, y, width, height ),
+             madeira_gdip_brush( brush ), stat, madeira_gdip_pixels( graphics, &r ) );
+    }
+    return stat;
+}
+
+GpStatus WINGDIPAPI GdipFillRectangleI(GpGraphics *graphics, GpBrush *brush, INT x, INT y, INT width, INT height)
+{
+    GpStatus stat = madeira_gdip_probe_orig_GdipFillRectangleI( graphics, brush, x, y, width, height );
+    if (madeira_gdip_probe_take())
+    {
+        RECT r;
+        madeira_gdip_rect( &r, x, y, width, height );
+        ERR( "[gdip-probe] FillRectangleI %d,%d %dx%d brush=%s -> %d | after: %s\n", x, y, width, height,
+             madeira_gdip_brush( brush ), stat, madeira_gdip_pixels( graphics, &r ) );
+    }
+    return stat;
+}
+
+GpStatus WINGDIPAPI GdipFillRectangles(GpGraphics *graphics, GpBrush *brush, GDIPCONST GpRectF *rects, INT count)
+{
+    GpStatus stat = madeira_gdip_probe_orig_GdipFillRectangles( graphics, brush, rects, count );
+    if (madeira_gdip_probe_take())
+        ERR( "[gdip-probe] FillRectangles count=%d first=%s brush=%s -> %d\n", count,
+             rects && count > 0 ? debugstr_rectf( rects ) : "none", madeira_gdip_brush( brush ), stat );
+    return stat;
+}
+
+GpStatus WINGDIPAPI GdipGraphicsClear(GpGraphics *graphics, ARGB color)
+{
+    GpStatus stat = madeira_gdip_probe_orig_GdipGraphicsClear( graphics, color );
+    if (madeira_gdip_probe_take())
+        ERR( "[gdip-probe] GraphicsClear %08lx -> %d | %s\n", color, stat, madeira_gdip_target( graphics ) );
+    return stat;
 }
