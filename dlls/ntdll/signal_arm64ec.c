@@ -4501,6 +4501,32 @@ static ULONG64 *ios_xp_snap;
 static struct { WCHAR mod[48]; ULONG rva; LONG done; } ios_xp_av[4];
 static unsigned int ios_xp_nav;
 
+/* [ptr-origin-1] heap ring: every RtlAllocateHeap/RtlFreeHeap of this process (all heaps, all threads), newest
+ * 16384. Only allocated when the probe is on. LOG ONLY. */
+#define IOS_PO_N 16384
+LONG ios_po_mode;
+static LONG ios_po_next;
+static struct ios_po_ent { ULONG seq, tid, tick, op; ULONG_PTR heap, size, ptr, caller; } *ios_po_ring;
+
+void ios_po_heap( ULONG op, void *heap, SIZE_T size, void *ptr, void *caller )
+{
+    struct ios_po_ent *e;
+    LONG n;
+
+    if (ios_po_mode != 2 || !ios_po_ring || ios_cmd_dumping || !ptr) return;
+    n = InterlockedIncrement( &ios_po_next );
+    e = &ios_po_ring[(n - 1) & (IOS_PO_N - 1)];
+    e->seq = 0;   /* a reader skips an entry that is being rewritten */
+    e->tid = ios_cmd_tid();
+    e->tick = NtGetTickCount();
+    e->op = op;
+    e->heap = (ULONG_PTR)heap;
+    e->size = size;
+    e->ptr = (ULONG_PTR)ptr;
+    e->caller = (ULONG_PTR)caller;
+    e->seq = n;
+}
+
 static void ios_xp_parse_av( const WCHAR *s, USHORT len )
 {
     USHORT i = 0;
@@ -4555,6 +4581,21 @@ static void ios_xp_read_switch( WCHAR *env )
     ios_xp_mode = (!RtlQueryEnvironmentVariable_U( env, &var, &value ) &&
                    value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
     if (ios_xp_mode != 2) return;
+    RtlInitUnicodeString( &var, L"MADEIRA_EC_PTR_ORIGIN" );
+    value.Length = 0;
+    value.MaximumLength = 2 * sizeof(WCHAR);
+    if (!(!RtlQueryEnvironmentVariable_U( env, &var, &value ) && value.Length == sizeof(WCHAR) && buffer[0] == '0'))
+    {
+        void *pm = NULL;
+        SIZE_T psize = IOS_PO_N * sizeof(*ios_po_ring);
+        if (!NtAllocateVirtualMemory( NtCurrentProcess(), &pm, 0, &psize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE ))
+        {
+            ios_po_ring = pm;
+            ios_po_mode = 2;
+            ERR( "[ptr-origin] rev=ptr-origin-1 on (MADEIRA_EC_PTR_ORIGIN=0 turns it off): heap ring %u entries\n", IOS_PO_N );
+        }
+    }
+    if (ios_po_mode != 2) ios_po_mode = 1;
     {
         void *mem = NULL;
         SIZE_T size = IOS_XP_SNAP_N * sizeof(ULONG64);
@@ -4723,6 +4764,94 @@ void ios_xp_dll_event( const UNICODE_STRING *name )   /* loader.c LdrLoadDll */
 }
 
 /* a recorded exception with the context its handlers get (from ios_cmd_exc_ctx) */
+/* [ptr-origin-1] The AV target's address `a` (the read at loader+0xF03A09): which module/view it is relative to, what
+ * the system says it is, which heap blocks cover it, where else the value is stored, and the newest heap calls. */
+static void ios_po_report( const char *tag, ULONG64 a, const ULONG64 *g, ULONG_PTR sp )
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    LIST_ENTRY *head, *l;
+    struct ios_po_ent snap;
+    char w[96];
+    LONG next = ios_po_next, i, hits = 0;
+    unsigned int k;
+    ULONG_PTR ldr_base = 0, ldr_size = 0;
+
+    if (ios_po_mode != 2) return;
+    ERR( "[ptr-origin] %s: target address %I64x\n", tag, a );
+    if (!NtQueryVirtualMemory( NtCurrentProcess(), (void *)(ULONG_PTR)a, MemoryBasicInformation, &mbi, sizeof(mbi), NULL ))
+        ERR( "[ptr-origin] %s: region base %p alloc base %p size %#Ix state %08lx protect %08lx type %08lx\n", tag,
+             mbi.BaseAddress, mbi.AllocationBase, mbi.RegionSize, mbi.State, mbi.Protect, mbi.Type );
+    else
+        ERR( "[ptr-origin] %s: NtQueryVirtualMemory failed (unmapped)\n", tag );
+    head = &NtCurrentTeb()->Peb->LdrData->InMemoryOrderModuleList;
+    for (l = head->Flink; l != head; l = l->Flink)
+    {
+        LDR_DATA_TABLE_ENTRY *m = CONTAINING_RECORD( l, LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks );
+        LONG64 d = (LONG64)a - (LONG64)(ULONG_PTR)m->DllBase;
+        if (!m->BaseDllName.Buffer) continue;
+        if (!wcsnicmp( m->BaseDllName.Buffer, L"Overwatch_loader.dll", 20 ))
+        {
+            ldr_base = (ULONG_PTR)m->DllBase;
+            ldr_size = m->SizeOfImage;
+        }
+        if (d > -0x40000000LL && d < 0x40000000LL)
+            ERR( "[ptr-origin] %s: address = %s%s%#I64x (module %s base %p size %#lx)\n", tag, "base", d < 0 ? "-" : "+",
+                 d < 0 ? -d : d, debugstr_w( m->BaseDllName.Buffer ), m->DllBase, m->SizeOfImage );
+    }
+    /* heap blocks whose range holds the address (newest 8), newest first */
+    for (i = next; i > 0 && i > next - IOS_PO_N && hits < 8; i--)
+    {
+        struct ios_po_ent *e = &ios_po_ring[(i - 1) & (IOS_PO_N - 1)];
+        snap = *e;
+        if (snap.seq != (ULONG)i) continue;
+        if (a < snap.ptr || (snap.op == 0 && a >= snap.ptr + max( snap.size, 1 )) || (snap.op == 1 && a != snap.ptr)) continue;
+        ERR( "[ptr-origin] %s: heap %s #%lu tid=%04lx -%lums heap=%p ptr=%p size=%#Ix caller=%s\n", tag,
+             snap.op ? "FREE" : "ALLOC", snap.seq, snap.tid, NtGetTickCount() - snap.tick, (void *)snap.heap,
+             (void *)snap.ptr, snap.size, ios_cmd_where( snap.caller, w, sizeof(w) ) );
+        hits++;
+    }
+    if (!hits) ERR( "[ptr-origin] %s: no heap ring entry covers the address (ring holds the last %ld calls)\n", tag,
+                    min( next, (LONG)IOS_PO_N ) );
+    /* the newest 24 heap calls */
+    for (i = max( next - 24, 0 ); i < next; i++)
+    {
+        snap = ios_po_ring[i & (IOS_PO_N - 1)];
+        if (snap.seq != (ULONG)(i + 1)) continue;
+        ERR( "[ptr-origin] %s: recent heap %s #%lu tid=%04lx -%lums ptr=%p size=%#Ix caller=%s\n", tag,
+             snap.op ? "FREE" : "ALLOC", snap.seq, snap.tid, NtGetTickCount() - snap.tick, (void *)snap.ptr, snap.size,
+             ios_cmd_where( snap.caller, w, sizeof(w) ) );
+    }
+    /* where else is the value (or a value within 0x1000 of it) stored: registers, 4 KB of stack, the loader's image */
+    for (k = 0; k < 16; k++)
+        if (g[k] + 0x1000 >= a && g[k] <= a + 0x1000)
+            ERR( "[ptr-origin] %s: register #%u holds %I64x (%I64d from the address)\n", tag, k, g[k], (LONG64)(g[k] - a) );
+    for (k = 0; k < 512; k++)
+    {
+        ULONG64 v;
+        if (ios_cmd_read( sp + k * 8, &v, 8 ) != 8) break;
+        if (v + 0x1000 >= a && v <= a + 0x1000)
+            ERR( "[ptr-origin] %s: stack [rsp+%#x] holds %I64x (%I64d from the address)\n", tag, k * 8, v, (LONG64)(v - a) );
+    }
+    if (ldr_base && ldr_size)
+    {
+        static ULONG64 page[512];   /* the dump holds ios_xp_busy, so one buffer is enough */
+        ULONG_PTR off;
+        unsigned int found = 0;
+        for (off = 0; off < ldr_size && found < 16; off += sizeof(page))
+        {
+            SIZE_T got = ios_cmd_read( ldr_base + off, page, sizeof(page) );
+            for (k = 0; k < got / 8 && found < 16; k++)
+                if (page[k] + 0x1000 >= a && page[k] <= a + 0x1000)
+                {
+                    ERR( "[ptr-origin] %s: loader image rva %#lx holds %I64x (%I64d from the address)\n", tag,
+                         off + k * 8, page[k], (LONG64)(page[k] - a) );
+                    found++;
+                }
+        }
+        if (!found) ERR( "[ptr-origin] %s: the value is not stored anywhere in the loader image\n", tag );
+    }
+}
+
 static void ios_xp_av_check( const EXCEPTION_RECORD *rec, const CONTEXT *c )
 {
     LDR_DATA_TABLE_ENTRY *mod;
@@ -4768,6 +4897,7 @@ static void ios_xp_av_check( const EXCEPTION_RECORD *rec, const CONTEXT *c )
             if (ios_cmd_read( sp + i * 8, &v, 8 ) != 8) break;
             ERR( IOS_CMD "probe-av [rsp+%#x]=%I64x %s\n", i * 8, v, ios_cmd_where( (ULONG_PTR)v, w, sizeof(w) ) );
         }
+        if (rec->NumberParameters >= 2) ios_po_report( t ? "target-1" : "target-0", rec->ExceptionInformation[1], g, sp );   /* [ptr-origin-1] */
         ios_xp_blocks( "AV target", NtCurrentTeb() );
         ios_xp_leave();
         return;
@@ -4815,6 +4945,15 @@ static void ios_xp_noncontinuable( const EXCEPTION_RECORD *rec, const CONTEXT *c
         ERR( IOS_CMD "probe-nc q #%lu -%lums %s h=%p class=%lx status=%08lx len=%lu retlen=%ld data=%s\n", i,
              now - q->tick, ios_cmd_qname[q->fn < ARRAY_SIZE(ios_cmd_qname) ? q->fn : 0], (void *)q->handle, q->cls,
              q->status, q->len, (long)q->retlen, hex );
+    }
+    /* [ptr-origin-1] the raising thread made no queries in 0.2.96 (its list printed empty): the newest 16 of any thread */
+    ERR( IOS_CMD "probe-nc newest information queries of ANY thread:\n" );
+    for (i = n > 16 ? n - 16 : 0; i < n; i++)
+    {
+        const struct ios_cmd_q *q = &ios_cmd_q[i % IOS_CMD_Q_N];
+        if (q->seq != i + 1) continue;
+        ERR( IOS_CMD "probe-nc any #%lu tid=%04lx -%lums %s class=%lx status=%08lx len=%lu\n", i, q->tid, now - q->tick,
+             ios_cmd_qname[q->fn < ARRAY_SIZE(ios_cmd_qname) ? q->fn : 0], q->cls, q->status, q->len );
     }
     ios_xp_blocks( "noncontinuable raise, raising thread", NtCurrentTeb() );
     if (ios_xp_main_teb && ios_xp_main_teb != NtCurrentTeb())

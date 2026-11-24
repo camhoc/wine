@@ -2380,6 +2380,9 @@ retry:
 
     TRACE( "handle %p, flags %#lx, size %#Ix, return %p, status %#lx.\n", handle, flags, size, ptr, status );
     heap_set_status( heap, flags, status );
+#ifdef __arm64ec__
+    if (ios_po_mode == 2) ios_po_heap( 0, handle, size, ptr, __builtin_return_address(0) );   /* [ptr-origin-1] */
+#endif
     return ptr;
 }
 
@@ -2421,6 +2424,9 @@ BOOLEAN WINAPI DECLSPEC_HOTPATCH RtlFreeHeap( HANDLE handle, ULONG flags, void *
 
     TRACE( "handle %p, flags %#lx, ptr %p, return %u, status %#lx.\n", handle, flags, ptr, !status, status );
     heap_set_status( heap, flags, status );
+#ifdef __arm64ec__
+    if (ios_po_mode == 2) ios_po_heap( 1, handle, 0, ptr, __builtin_return_address(0) );   /* [ptr-origin-1] */
+#endif
     return !status;
 }
 

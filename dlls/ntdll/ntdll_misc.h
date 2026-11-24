@@ -213,6 +213,11 @@ struct ios_xp_nt
     struct ios_xp_nt_qpc qpc[256];   /* per-thread slot (tid hash): gap between QPC reads */
 };
 extern struct ios_xp_nt ios_xp_nt;
+/* [ptr-origin-1] Overwatch pointer-origin probe (signal_arm64ec.c); log only, off with MADEIRA_EC_PTR_ORIGIN=0 */
+#ifdef __arm64ec__
+extern LONG ios_po_mode;   /* 0 not read, 1 off, 2 on */
+extern void ios_po_heap( ULONG op, void *heap, SIZE_T size, void *ptr, void *caller );
+#endif
 extern void ios_xp_nt_init(void);
 
 #endif
