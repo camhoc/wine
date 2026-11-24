@@ -109,6 +109,80 @@ static RUNTIME_FUNCTION *lookup_dynamic_function_table( ULONG_PTR pc, ULONG_PTR 
 }
 
 
+/* [pc-header-dyntable-1] Madeira: is [addr, addr+size) committed and readable? */
+static BOOL madeira_dyn_readable( const void *addr, SIZE_T size )
+{
+    const char *p = addr, *end = (const char *)addr + size;
+
+    while (p < end)
+    {
+        MEMORY_BASIC_INFORMATION mbi;
+
+        if (NtQueryVirtualMemory( NtCurrentProcess(), p, MemoryBasicInformation, &mbi, sizeof(mbi), NULL ))
+            return FALSE;
+        if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !mbi.Protect)
+            return FALSE;
+        p = (const char *)mbi.BaseAddress + mbi.RegionSize;
+    }
+    return TRUE;
+}
+
+/* [pc-header-dyntable-1] Madeira: size of the PE image whose headers sit at base, 0 if base holds none.
+ * Headers are checked for readability first, and read under a page-fault guard. */
+static ULONG_PTR madeira_dyn_image_size( ULONG_PTR base )
+{
+    ULONG_PTR ret = 0;
+
+    if (!base || !madeira_dyn_readable( (const void *)base, sizeof(IMAGE_DOS_HEADER) )) return 0;
+    __TRY
+    {
+        const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+        const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && dos->e_lfanew <= 0x10000 &&
+            madeira_dyn_readable( nt, sizeof(*nt) ) &&
+            nt->Signature == IMAGE_NT_SIGNATURE && nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR_MAGIC &&
+            nt->OptionalHeader.SizeOfImage && nt->OptionalHeader.SizeOfImage <= 0x80000000u)
+            ret = nt->OptionalHeader.SizeOfImage;
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        ret = 0;
+    }
+    __ENDTRY
+    return ret;
+}
+
+/***********************************************************************
+ *              madeira_dyntable_image_base
+ *
+ * [pc-header-dyntable-1] Madeira: the base of a dynamic function table (RtlAddFunctionTable,
+ * RtlAddGrowableFunctionTable, RtlInstallFunctionTableCallback) whose base holds a PE image
+ * (headers at the base) that covers pc. Used by
+ * RtlPcToFileHeader for images a program maps itself (they are not on the loader list), so C++
+ * throw/catch can find a ThrowInfo in that image's .rdata. 0 if no table covers pc.
+ */
+ULONG_PTR madeira_dyntable_image_base( ULONG_PTR pc )
+{
+    struct dynamic_unwind_entry *entry;
+    ULONG_PTR ret = 0;
+
+    RtlEnterCriticalSection( &dynamic_unwind_section );
+    LIST_FOR_EACH_ENTRY( entry, &dynamic_unwind_list, struct dynamic_unwind_entry, entry )
+    {
+        ULONG_PTR size;
+
+        /* only tables whose base holds a PE image: JIT tables (V8, .NET) have none, and
+         * Windows returns NULL for them, so they keep doing so */
+        if (pc < entry->base) continue;
+        if (!(size = madeira_dyn_image_size( entry->base ))) continue;
+        if (pc - entry->base < size) { ret = entry->base; break; }
+    }
+    RtlLeaveCriticalSection( &dynamic_unwind_section );
+    return ret;
+}
+
+
 /**********************************************************************
  *              RtlInstallFunctionTableCallback   (NTDLL.@)
  */

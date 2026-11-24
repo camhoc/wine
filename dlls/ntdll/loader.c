@@ -6452,6 +6452,36 @@ PVOID WINAPI RtlAddressInSectionTable( const IMAGE_NT_HEADERS *nt, HMODULE modul
     return RtlImageRvaToVa( nt, module, rva, NULL );
 }
 
+#ifndef __i386__
+/* [pc-header-dyntable-1] Madeira: images a program maps itself and registers with
+ * RtlAddFunctionTable (xcl's Xbox titles) are not on the loader list. Windows' RtlPcToFileHeader
+ * does not find them either; xcl hooks it there, but Wine's builtin ucrtbase calls ntdll's own
+ * copy directly. Off: MADEIRA_PC_HEADER_DYNTABLE=0. */
+extern ULONG_PTR madeira_dyntable_image_base( ULONG_PTR pc );
+static LONG madeira_pch_mode;   /* 0 unread, 1 off, 2 on */
+static LONG madeira_pch_hits;
+
+static BOOL madeira_pch_on(void)
+{
+    LONG mode = *(volatile LONG *)&madeira_pch_mode;
+
+    if (!mode)
+    {
+        WCHAR buffer[4];
+        UNICODE_STRING name = RTL_CONSTANT_STRING( L"MADEIRA_PC_HEADER_DYNTABLE" ), value;
+
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        mode = (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) &&
+                value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+        if (!InterlockedCompareExchange( &madeira_pch_mode, mode, 0 ) && mode == 2)
+            ERR( "[pc-header-dyntable] rev=pc-header-dyntable-2 on (MADEIRA_PC_HEADER_DYNTABLE=0 turns it off)\n" );
+    }
+    return mode == 2;
+}
+#endif
+
 /***********************************************************************
  *           RtlPcToFileHeader   (NTDLL.@)
  */
@@ -6463,6 +6493,14 @@ PVOID WINAPI RtlPcToFileHeader( PVOID pc, PVOID *address )
     RtlEnterCriticalSection( &loader_section );
     if (!LdrFindEntryForAddress( pc, &module )) ret = module->DllBase;
     RtlLeaveCriticalSection( &loader_section );
+#ifndef __i386__
+    if (!ret && pc && madeira_pch_on())
+    {
+        ret = (PVOID)madeira_dyntable_image_base( (ULONG_PTR)pc );
+        if (ret && InterlockedIncrement( &madeira_pch_hits ) <= 8)
+            ERR( "[pc-header-dyntable] pc %p -> image %p (from a dynamic function table)\n", pc, ret );
+    }
+#endif
     *address = ret;
     return ret;
 }
