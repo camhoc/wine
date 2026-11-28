@@ -205,6 +205,15 @@ static HRESULT DSOUND_PrimaryOpen(DirectSoundDevice *device, WAVEFORMATEX *wfx, 
 
     TRACE("(%p)\n", device);
 
+    /* Madeira: a device format with zero block size or rate would divide by zero below
+     * (Oblivion report 2026-11-25_8c08: 0xc0000094 in DSOUND.dll). Refuse it instead. */
+    if (!wfx->nBlockAlign || !wfx->nSamplesPerSec || !wfx->nChannels)
+    {
+        ERR("device returned unusable format (blockalign %u, rate %lu, channels %u)\n",
+            wfx->nBlockAlign, wfx->nSamplesPerSec, wfx->nChannels);
+        return DSERR_INVALIDPARAM;
+    }
+
     new_buflen = device->buflen;
     new_buflen -= new_buflen % wfx->nBlockAlign;
 

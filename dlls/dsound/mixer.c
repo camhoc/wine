@@ -112,6 +112,9 @@ void DSOUND_RecalcFormat(IDirectSoundBufferImpl *dsb)
 	pwfxe = (WAVEFORMATEXTENSIBLE *) dsb->pwfx;
 	dsb->freqAdjustNum = dsb->freq;
 	dsb->freqAdjustDen = dsb->device->pwfx->nSamplesPerSec;
+	/* Madeira: never leave a zero divisor for the mixer (see primary.c) */
+	if (!dsb->freqAdjustNum) dsb->freqAdjustNum = 1;
+	if (!dsb->freqAdjustDen) dsb->freqAdjustDen = 1;
 
 	if ((pwfxe->Format.wFormatTag == WAVE_FORMAT_IEEE_FLOAT) || ((pwfxe->Format.wFormatTag == WAVE_FORMAT_EXTENSIBLE)
 	    && (IsEqualGUID(&pwfxe->SubFormat, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT))))
@@ -687,6 +690,7 @@ static void DSOUND_WaveQueue(DirectSoundDevice *device, LPBYTE pos, DWORD bytes)
 
 	TRACE("(%p)\n", device);
 
+	if (!device->pwfx->nBlockAlign) return;
 	hr = IAudioRenderClient_GetBuffer(device->render, bytes / device->pwfx->nBlockAlign, &buffer);
 	if(FAILED(hr)){
 		WARN("GetBuffer failed: %08lx\n", hr);
