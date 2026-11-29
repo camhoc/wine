@@ -2744,6 +2744,27 @@ NTSTATUS SYSCALL_API NtGetContextThread( HANDLE handle, CONTEXT *context )
                  status ? -1 : (RtlIsEcCode( native_pc ) ? 1 : 0),
                  status ? NULL : (void *)ec->Pc, status ? NULL : (void *)ec->Sp,
                  status ? 0 : (unsigned int)ec->ContextFlags );
+            /* madeira [getctx-dr-log] rev=getctx-dr-log-1, LOG ONLY (env MADEIRA_GETCTX_DR_LOG = 0 turns it off):
+             * what a caller asking for CONTEXT_DEBUG_REGISTERS receives (BO3's threads ask for their own, flags 0010001b). */
+            if (!status && (context->ContextFlags & CONTEXT_AMD64_DEBUG_REGISTERS) == CONTEXT_AMD64_DEBUG_REGISTERS)
+            {
+                static int drl_on = -1;
+                if (drl_on < 0)
+                {
+                    UNICODE_STRING var, value;
+                    WCHAR buffer[2];
+                    RtlInitUnicodeString( &var, L"MADEIRA_GETCTX_DR_LOG" );
+                    value.Buffer = buffer;
+                    value.Length = 0;
+                    value.MaximumLength = sizeof(buffer);
+                    drl_on = !(!RtlQueryEnvironmentVariable_U( NULL, &var, &value ) &&
+                               value.Length == sizeof(WCHAR) && buffer[0] == '0');
+                }
+                if (drl_on)
+                    ERR( "[getctx-dr-log] rev=getctx-dr-log-1 #%d self=%d dr0=%p dr1=%p dr2=%p dr3=%p dr6=%p dr7=%p\n",
+                         (int)n, ios_dr_is_self( handle ), (void *)context->Dr0, (void *)context->Dr1,
+                         (void *)context->Dr2, (void *)context->Dr3, (void *)context->Dr6, (void *)context->Dr7 );
+            }
         }
     }
     ios_cmd_getctx( handle, context, cmd_want, status );   /* madeira [crashmailer-dump] */
@@ -7193,6 +7214,29 @@ static void ccall_peek_fixup( EXCEPTION_RECORD *rec, ARM64_NT_CONTEXT *arm_ctx )
     arm_ctx->Pc = pc;
 }
 
+/* madeira ml-erE192 [guest-bytes-skip]: env.MADEIRA_EC_GUEST_BYTES_SKIP = 0 runs the probe again
+ * (default: skipped). The ml631-ml639 [guest-bytes]/[3view] probe below runs for the first 4 access
+ * violations of every process. ml948 recorded it faulting recursively inside exception dispatch
+ * (a raw read at RIP-32), and the block still reads raw: an FNV hash over 16 KB of each of three
+ * views, the LASTWRITTEN/TAIL loops and the RX/RW compare. Its job (stale or detached alias slot)
+ * is exactly when those views may be unmapped. Read once. */
+static BOOL ios_er_guest_bytes_on(void)
+{
+    static LONG mode;   /* 0 = unread, 1 = skip (default), 2 = run */
+    if (!mode)
+    {
+        UNICODE_STRING name, value;
+        WCHAR buffer[2];
+        RtlInitUnicodeString( &name, L"MADEIRA_EC_GUEST_BYTES_SKIP" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        mode = (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) &&
+                value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 2 : 1;
+    }
+    return mode == 2;
+}
+
 static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD *rec, struct xcontext *context, ARM64_NT_CONTEXT *arm_ctx )
 {
     LONG xr_index;   /* madeira [crashmailer-dump] */
@@ -7363,7 +7407,7 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD 
                     if (rec->ExceptionCode == 0xc0000005)
                     {
                         static int gb_n;
-                        if (gb_n < 4)
+                        if (gb_n < 4 && ios_er_guest_bytes_on())   /* ml-erE192 */
                         {
                             struct ios_jit_alias_probe_params pp;
                             const unsigned char *rx = (const unsigned char *)(ULONG_PTR)(grip - 32);
