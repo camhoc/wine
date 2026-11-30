@@ -2877,6 +2877,28 @@ static void update_load_config( void *module )
 }
 
 
+/* iOS-Madeira [reloc-imagebase] (from MetalSharp-Wine cc3b6701b, Avery Felts, LGPL-2.1):
+ * after the PE loader relocates an image, write the base it was loaded at into
+ * OptionalHeader.ImageBase, as Windows does and as the unix side already does for
+ * images it relocates. Programs compute addresses as ImageBase + RVA; Overwatch's
+ * protection walks Steam's tier0_s64.dll exports that way (tier0 prefers
+ * 0x6ffff2a80000, inside Wine's own DLL range, so it is relocated).
+ * Off: env MADEIRA_RELOC_IMAGEBASE = 0. */
+static BOOL reloc_imagebase_enabled(void)
+{
+    static int on = -1;
+
+    if (on == -1)
+    {
+        UNICODE_STRING nm, val;
+        WCHAR buf[8];
+        RtlInitUnicodeString( &nm, L"MADEIRA_RELOC_IMAGEBASE" );
+        val.Buffer = buf; val.Length = 0; val.MaximumLength = sizeof(buf);
+        on = !(!RtlQueryEnvironmentVariable_U( NULL, &nm, &val ) && val.Length == sizeof(WCHAR) && buf[0] == '0');
+    }
+    return on;
+}
+
 static NTSTATUS perform_relocations( void *module, IMAGE_NT_HEADERS *nt, SIZE_T len )
 {
     char *base;
@@ -2954,6 +2976,22 @@ static NTSTATUS perform_relocations( void *module, IMAGE_NT_HEADERS *nt, SIZE_T 
         SIZE_T size = sec[i].SizeOfRawData;
         NtProtectVirtualMemory( NtCurrentProcess(), &addr,
                                 &size, protect_old[i], &protect_old[i] );
+    }
+
+    if (reloc_imagebase_enabled())
+    {
+        void *addr = nt;
+        SIZE_T size = sizeof(*nt);
+        ULONG old_prot;
+
+        if (!NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, PAGE_READWRITE, &old_prot ))
+        {
+            if (nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+                ((IMAGE_NT_HEADERS64 *)nt)->OptionalHeader.ImageBase = (ULONG_PTR)module;
+            else
+                ((IMAGE_NT_HEADERS32 *)nt)->OptionalHeader.ImageBase = (ULONG_PTR)module;
+            NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, old_prot, &old_prot );
+        }
     }
 
 done:

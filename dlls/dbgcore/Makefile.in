@@ -1,0 +1,4 @@
+MODULE    = dbgcore.dll
+
+SOURCES = \
+	main.c

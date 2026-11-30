@@ -197,6 +197,19 @@ static BOOL ios_dinput_pad_disabled( void )
      * XInput DLL loaded in between. */
     if (__atomic_load_n( &last_auto, __ATOMIC_RELAXED ) == 0) return FALSE;
     hide = ios_process_has_xinput();
+    if (hide)
+    {
+        /* "Once shown, stay shown", also against a second thread that answered "shown" between the
+         * load above and here: only replace a state that is not "shown" (0), so a late "hidden"
+         * answer cannot overwrite it (dinput-auto-sticky). */
+        int cur = __atomic_load_n( &last_auto, __ATOMIC_RELAXED ), expect = cur;
+        if (cur == 0) return FALSE;
+        if (!__atomic_compare_exchange_n( &last_auto, &expect, 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED ) && expect == 0)
+            return FALSE;
+        if (cur != 1)
+            ERR( "[dinput] iOS joystick hidden: this game loaded XInput, which already has the pad (MADEIRA_DINPUT_PAD=1 shows it anyway)\n" );
+        return TRUE;
+    }
     if (__atomic_exchange_n( &last_auto, hide, __ATOMIC_RELAXED ) != hide)
         ERR( hide ? "[dinput] iOS joystick hidden: this game loaded XInput, which already has the pad (MADEIRA_DINPUT_PAD=1 shows it anyway)\n"
                   : "[dinput] iOS joystick shown: no XInput DLL in this game (dinput-auto; MADEIRA_DINPUT_PAD=0 hides it)\n" );
