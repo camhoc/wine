@@ -5386,6 +5386,44 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
 }
 
 
+#ifdef WINE_IOS
+/***********************************************************************
+ *           deny_ec_native_exec_write
+ *
+ * Madeira (Hades II + Hell2Modding): an x64 detour library (MinHook/SafetyHook style)
+ * asks for PAGE_EXECUTE_READWRITE on a function of an ARM64EC builtin DLL (here
+ * madeira_d3d12.dll) and writes an x86 "ff 25 <disp32>" + nop patch over ARM64 code.
+ * The ARM64 side then runs those bytes: 0xC000001D. With
+ * MADEIRA_EC_NATIVE_NOWRITE=1 (per-game env line, default OFF) such a request on
+ * pages the EC bitmap marks as native ARM64EC code fails with
+ * STATUS_INVALID_PAGE_PROTECTION, so the hook library reports "failed to create hook"
+ * and the game runs unhooked. Only the exec+write protections hook libraries use are
+ * refused; the loader's relocation pass uses PAGE_READWRITE and is not affected.
+ */
+static BOOL deny_ec_native_exec_write( void *base, SIZE_T size, ULONG new_prot )
+{
+    static int enabled = -1;
+    char *p;
+
+    if (!is_arm64ec()) return FALSE;  /* 32-bit and native ARM64 helpers keep every RWX request */
+    if (enabled < 0)
+    {
+        const char *env = getenv( "MADEIRA_EC_NATIVE_NOWRITE" );
+        enabled = env && atoi( env ) == 1;
+    }
+    if (!enabled) return FALSE;
+    if (!(new_prot & (PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) return FALSE;
+    for (p = base; p < (char *)base + size; p += page_size)
+    {
+        if (is_emulated_code( (ULONG_PTR)p )) continue;
+        ERR( "[ec-native-nowrite] refused %08x on EC native code %p (+%#lx); MADEIRA_EC_NATIVE_NOWRITE=0 allows it\n",
+             (unsigned int)new_prot, base, (unsigned long)size );
+        return TRUE;
+    }
+    return FALSE;
+}
+#endif
+
 /***********************************************************************
  *             NtProtectVirtualMemory   (NTDLL.@)
  *             ZwProtectVirtualMemory   (NTDLL.@)
@@ -5444,6 +5482,10 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
         if (get_committed_size( view, base, size, &vprot, VPROT_COMMITTED ) >= size && (vprot & VPROT_COMMITTED))
         {
             old = get_win32_prot( vprot, view->protect );
+#ifdef WINE_IOS
+            if (deny_ec_native_exec_write( base, size, new_prot )) status = STATUS_INVALID_PAGE_PROTECTION;
+            else
+#endif
             status = set_protection( view, base, size, new_prot );
         }
         else status = STATUS_NOT_COMMITTED;
