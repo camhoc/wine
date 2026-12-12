@@ -2658,7 +2658,48 @@ static BOOL ios_getctx_guest( ARM64_NT_CONTEXT *arm_ctx )
     return TRUE;
 }
 
+/* madeira [getctx-null] rev=getctx-null-1: NtGetContextThread( thread, NULL ) read context->ContextFlags
+ * and faulted inside ntdll, so the caller got an exception where Windows gives a failure status.
+ * Return STATUS_ACCESS_VIOLATION before anything reads the pointer. Idea from armada-os/armada PR 988
+ * (Wine patch 0003, "Fail NtGetContextThread on a NULL context on ARM64EC", from DroidDeck-Proton by
+ * 66sam, for Crash Bandicoot N. Sane Trilogy); this is our own code, nothing copied.
+ * Off: env MADEIRA_GETCTX_NULL=0 (then a NULL context faults as before). */
+static BOOL ios_getctx_null_enabled( void )
+{
+    static LONG mode;  /* 0 not read yet, 1 off, 2 on (default) */
+
+    if (!mode)
+    {
+        UNICODE_STRING name, value;
+        WCHAR buffer[2];
+
+        RtlInitUnicodeString( &name, L"MADEIRA_GETCTX_NULL" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        mode = (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) &&
+                value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+    }
+    return mode == 2;
+}
+
+static NTSTATUS ios_get_context_thread( HANDLE handle, CONTEXT *context );
+
 NTSTATUS SYSCALL_API NtGetContextThread( HANDLE handle, CONTEXT *context )
+{
+    if (!context && ios_getctx_null_enabled())
+    {
+        static LONG null_n;
+        LONG n = InterlockedIncrement( &null_n );
+
+        if (n <= 8) ERR( "[getctx-null] rev=getctx-null-1 #%d handle=%p NULL context -> c0000005 status"
+                         " (MADEIRA_GETCTX_NULL=0 turns this off)\n", (int)n, handle );
+        return STATUS_ACCESS_VIOLATION;
+    }
+    return ios_get_context_thread( handle, context );
+}
+
+static NTSTATUS ios_get_context_thread( HANDLE handle, CONTEXT *context )
 {
     /* madeira [xstate-revert]: as in Wine 11.21, a CONTEXT_XSTATE request is not served
      * (the XSTATE bit is dropped from the request and from the result). */
