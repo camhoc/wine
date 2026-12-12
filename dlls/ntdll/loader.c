@@ -1341,6 +1341,7 @@ void ios_eager_delay_resolve( const char *when )
  */
 #include "arm64ec_x64_export_iat.c"
 #include "cs_x64_fastpath.c"   /* MADEIRA_CS_X64 / MADEIRA_TLS_X64 */
+#include "x64_api_bodies.c"    /* MADEIRA_X64_API_BODIES [x64-bodies] */
 
 /* madeira-duo: an EC importer's IAT value for a forwarded export. kernel32's
  * EnterCriticalSection is NTDLL.RtlEnterCriticalSection, so the name resolves to
@@ -6031,6 +6032,9 @@ static void load_arm64ec_module(void)
     /* MADEIRA_CS_X64 / MADEIRA_TLS_X64: x64 fast paths over the FFS of hot exports (off by
      * default); the emulator is up and no x64 code has run yet. */
     madeira_x64_fastpath_install();
+    /* madeira [x64-bodies]: MADEIRA_X64_API_BODIES (off by default), a real x64 body for
+     * kernelbase VirtualProtect; after the fast paths, before any x64 code runs. */
+    madeira_x64_api_bodies_install();
     /* madeira [ffs-walk]: MADEIRA_FFS_WALK_TRACE = 1 turns on the log-only trace in
      * signal_arm64ec.c (ffs_walk_trace.c). Read here once; default off. */
     if (flag( L"MADEIRA_FFS_WALK_TRACE", FALSE ))
