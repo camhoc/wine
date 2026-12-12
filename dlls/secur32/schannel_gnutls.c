@@ -432,9 +432,26 @@ static int pull_timeout(gnutls_transport_ptr_t transport, unsigned int timeout)
     return 0;
 }
 
+/* iOS-Madeira gta-chacha20: GTA V Enhanced EOS login fails once a server picks
+ * ChaCha20-Poly1305 (gnutls cipher 23). Windows SChannel has no CALG for it, so
+ * get_cipher_algid()/get_mac_algid()/get_cipher_len() all report 0 / unknown and
+ * the caller gives up. MADEIRA_GNUTLS_NO_CHACHA20=1 (opt-in, per game) drops it
+ * from what we offer so servers pick AES-GCM, the way a Windows client looks.
+ * Default (unset or anything else): ChaCha20 offered, as before. */
+static BOOL drop_chacha20(void)
+{
+    static int drop = -1;
+    if (drop < 0)
+    {
+        const char *e = getenv( "MADEIRA_GNUTLS_NO_CHACHA20" );
+        drop = (e && e[0] == '1' && !e[1]);
+    }
+    return drop;
+}
+
 static NTSTATUS set_priority(schan_credentials *cred, gnutls_session_t session)
 {
-    char priority[128] = "NORMAL:%LATEST_RECORD_VERSION", *p;
+    char priority[256] = "NORMAL:%LATEST_RECORD_VERSION", *p;
     BOOL server = !!(cred->credential_use & SECPKG_CRED_INBOUND);
     const struct protocol_priority_flag *protocols =
         server ? server_protocol_priority_flags : client_protocol_priority_flags;
@@ -477,6 +494,12 @@ static NTSTATUS set_priority(schan_credentials *cred, gnutls_session_t session)
         *p++ = ':';
         *p++ = disabled ? '-' : '+';
         strcpy(p, protocols[i].gnutls_flag);
+        p += strlen(p);
+    }
+
+    if (drop_chacha20())
+    {
+        strcpy(p, ":-CHACHA20-POLY1305");
         p += strlen(p);
     }
 
