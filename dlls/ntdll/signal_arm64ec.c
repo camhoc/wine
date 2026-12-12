@@ -7237,6 +7237,50 @@ static BOOL ios_er_guest_bytes_on(void)
     return mode == 2;
 }
 
+/* bo3-int2d-log (LOG ONLY, rev int2d-log-1): what the guest's exception handler is handed for a 0x80000003.
+ * Black Ops III's Arxan uses `int 0x2d` (anti-debug). Wine's own test (dlls/ntdll/tests/exception.c
+ * test_debug_service, run on Windows) expects Context.Rip = the int's address + 2, NumberParameters = 1 and
+ * ExceptionInformation[0] = Rax; Wine's signal_x86_64.c sets ExceptionAddress equal to Rip. Our 181 log had
+ * ExceptionAddress ...1D7 but ecRip ...1D6 for `cd 2d` at ...1D4. This prints the values plus the 5 bytes before
+ * Rip (read through NtReadVirtualMemory, so a bad address cannot fault) for the first 24 breakpoints.
+ * env.MADEIRA_INT2D_LOG = 0 turns it off. Changes nothing. */
+static LONG ios_i2d_mode, ios_i2d_n;
+
+static void ios_i2d_log( const EXCEPTION_RECORD *rec, const CONTEXT *ctx )
+{
+    LONG n;
+    unsigned char b[6] = { 0 };
+    SIZE_T got = 0;
+    char line[32];
+
+    if (rec->ExceptionCode != STATUS_BREAKPOINT) return;
+    if (!NtCurrentTeb()->Peb->FastPebLock) return;   /* before loader_init() the environment is not readable */
+    if (!ios_i2d_mode)
+    {
+        UNICODE_STRING var, value;
+        WCHAR buffer[2];
+        RtlInitUnicodeString( &var, L"MADEIRA_INT2D_LOG" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        ios_i2d_mode = (!RtlQueryEnvironmentVariable_U( NULL, &var, &value ) &&
+                        value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+    }
+    if (ios_i2d_mode != 2) return;
+    n = InterlockedIncrement( &ios_i2d_n );
+    if (n > 24 && (n % 2000)) return;
+    if (NtReadVirtualMemory( GetCurrentProcess(), (void *)(ULONG_PTR)(ctx->Rip - 5), b, 6, &got ) || got != 6)
+        strcpy( line, "unreadable" );
+    else
+        sprintf( line, "%02x %02x %02x %02x %02x %02x", b[0], b[1], b[2], b[3], b[4], b[5] );
+    ERR( "[int2d-log] rev=int2d-log-1 #%ld tid=%04x ExceptionAddress=%p Rip=%p (Rip-ExceptionAddress=%ld) Rax=%I64x "
+         "NumberParameters=%lu ExceptionInformation[0]=%I64x bytes[Rip-5..Rip]=%s\n",
+         n, (unsigned int)HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ), rec->ExceptionAddress,
+         (void *)(ULONG_PTR)ctx->Rip, (long)((LONG_PTR)ctx->Rip - (LONG_PTR)rec->ExceptionAddress),
+         (unsigned long long)ctx->Rax, (unsigned long)rec->NumberParameters,
+         rec->NumberParameters ? (unsigned long long)rec->ExceptionInformation[0] : 0ULL, line );
+}
+
 static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD *rec, struct xcontext *context, ARM64_NT_CONTEXT *arm_ctx )
 {
     LONG xr_index;   /* madeira [crashmailer-dump] */
@@ -7646,6 +7690,7 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD 
                  (void *)(ULONG_PTR)context->c.AMD64_Context.Rip, (void *)(ULONG_PTR)context->c.AMD64_Context.Rsp,
                  (void *)(ULONG_PTR)arm_ctx->Pc );
     }
+    ios_i2d_log( rec, (CONTEXT *)&context->c.AMD64_Context );   /* bo3-int2d-log: log only */
     if (rec->ExceptionCode != STATUS_EMULATION_SYSCALL)   /* madeira [crashmailer-dump]: the context handlers get */
         ios_cmd_exc_ctx( xr_index, rec, &context->c.AMD64_Context );
     /* call x64 dispatcher if the thunk or the function pointer was modified */
