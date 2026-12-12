@@ -7350,7 +7350,7 @@ static BOOL ios_er_guest_bytes_on(void)
  * ExceptionInformation[0] = Rax; Wine's signal_x86_64.c sets ExceptionAddress equal to Rip. Our 181 log had
  * ExceptionAddress ...1D7 but ecRip ...1D6 for `cd 2d` at ...1D4. This prints the values plus the 5 bytes before
  * Rip (read through NtReadVirtualMemory, so a bad address cannot fault) for the first 24 breakpoints.
- * env.MADEIRA_INT2D_LOG = 0 turns it off. Changes nothing. */
+ * Off by default since build 202: env.MADEIRA_INT2D_LOG = 1 (Black Ops III's own config) turns it on. Changes nothing. */
 static LONG ios_i2d_mode, ios_i2d_n;
 
 static void ios_i2d_log( const EXCEPTION_RECORD *rec, const CONTEXT *ctx )
@@ -7370,8 +7370,9 @@ static void ios_i2d_log( const EXCEPTION_RECORD *rec, const CONTEXT *ctx )
         value.Buffer = buffer;
         value.Length = 0;
         value.MaximumLength = sizeof(buffer);
+        /* batch 3 (202): opt-in, off by default; env.MADEIRA_INT2D_LOG = 1 turns it on */
         ios_i2d_mode = (!RtlQueryEnvironmentVariable_U( NULL, &var, &value ) &&
-                        value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+                        value.Length == sizeof(WCHAR) && buffer[0] == '1') ? 2 : 1;
     }
     if (ios_i2d_mode != 2) return;
     n = InterlockedIncrement( &ios_i2d_n );
