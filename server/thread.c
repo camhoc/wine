@@ -1814,8 +1814,32 @@ static int ios_apc_busy_queue_enabled( void )
     return enabled;
 }
 
+/* iOS-Madeira (apc-keep-inproc), OPT-IN, MADEIRA_APC_KEEP_INPROC=1, off by default: with the in-process
+ * engine (thread->alert_sync exists) the busy-thread keep above is skipped and the async I/O APC is
+ * dropped (243c626d56f: Explorer's first RPC to services.exe hung on every desktop start because a
+ * system APC queued on a busy thread does not interrupt an in-process wait; only APC_USER signals
+ * alert_sync). The EA installer's rundll32 helper (INST-14-1603) loses its named-pipe read the same way
+ * (STATUS_ALERTED, no data). With the switch on, such an APC stays on the busy thread AND alert_sync is
+ * signalled, so an ALERTABLE in-process wait returns to the server, which runs the system APC first
+ * (thread_dequeue_apc resets alert_sync again once the user queue is empty). A non-alertable in-process
+ * wait still does not see it: that is why this stays opt-in. Read once, like MADEIRA_APC_BUSY_QUEUE. */
+static int ios_apc_keep_inproc_enabled( void )
+{
+    static int enabled = -1;
+
+    if (enabled < 0)
+    {
+        const char *e = getenv( "MADEIRA_APC_KEEP_INPROC" );
+        enabled = e && e[0] && e[0] != '0';
+        if (enabled)
+            fprintf( stderr, "[apc-requeue] keep-inproc on (MADEIRA_APC_KEEP_INPROC=1: an async I/O APC no other thread "
+                     "can take stays on the busy thread and signals its in-process alert)\n" );
+    }
+    return enabled;
+}
+
 /* A waiting thread, the synchronous request's future waiter, the busy thread itself (unless
- * MADEIRA_APC_BUSY_QUEUE=0), or NULL to drop. */
+ * MADEIRA_APC_BUSY_QUEUE=0; with the in-process engine only with MADEIRA_APC_KEEP_INPROC=1), or NULL to drop. */
 static struct thread *ios_apc_requeue_target( struct thread *thread, const struct thread_apc *apc )
 {
     static unsigned int count;
@@ -1841,6 +1865,14 @@ static struct thread *ios_apc_requeue_target( struct thread *thread, const struc
     {
         target = thread;
         kept = "kept on the busy thread";
+    }
+    else if (!target && thread->alert_sync && ios_apc_busy_queue_enabled() && ios_apc_keep_inproc_enabled())
+    {
+        /* apc-keep-inproc: the server handles one request at a time, so the woken wait's next request
+         * is processed after queue_apc has put the APC on the queue. */
+        target = thread;
+        kept = "kept on the busy thread + in-process signal";
+        signal_inproc_sync( thread->alert_sync );
     }
     count++;
     if (count <= 16 || !(count & 1023))
