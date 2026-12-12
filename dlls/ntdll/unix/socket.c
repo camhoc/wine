@@ -1037,7 +1037,29 @@ static void ios_sock_tl( int fd, int is_send, const void *buf, long ret_bytes, i
     e->t_last = now;
     if (is_send) { e->n_send++; e->b_send += (unsigned long)ret_bytes; }
     else         { e->n_recv++; e->b_recv += (unsigned long)ret_bytes; }
-    if (rec == 0x15) e->alerts++;
+    if (rec == 0x15)
+    {
+        e->alerts++;
+        /* tls-alert-trace (diagnostic, off unless MADEIRA_TLS_ALERT_TRACE=1): a
+         * plaintext alert record is 15 vv vv 00 02 <level> <description>; name who
+         * sent it and the two alert bytes (no payload, nothing secret). 48 =
+         * unknown_ca, 46 = certificate_unknown, 42 = bad_certificate, 40 =
+         * handshake_failure, 70 = protocol_version. An encrypted alert (length
+         * other than 2) only gets its length. */
+        static int tl_alert_on = -1;
+        if (tl_alert_on < 0) { const char *v = getenv( "MADEIRA_TLS_ALERT_TRACE" ); tl_alert_on = (v && v[0] == '1'); }
+        if (tl_alert_on)
+        {
+            if (ret_bytes >= 7 && b[3] == 0 && b[4] == 2)
+                dprintf( 2, "[tls-alert] fd=%d gen=%u port=%u %s level=%u description=%u record-version=%02x%02x after tx=%u/%luB rx=%u/%luB\n",
+                         fd, e->gen, e->port, is_send ? "SENT by the program" : "RECEIVED from the server",
+                         b[5], b[6], b[1], b[2], e->n_send, e->b_send, e->n_recv, e->b_recv );
+            else
+                dprintf( 2, "[tls-alert] fd=%d gen=%u port=%u %s encrypted alert record (%ld bytes) after tx=%u/%luB rx=%u/%luB\n",
+                         fd, e->gen, e->port, is_send ? "SENT by the program" : "RECEIVED from the server",
+                         ret_bytes, e->n_send, e->b_send, e->n_recv, e->b_recv );
+        }
+    }
 
     if (is_send)
     {
