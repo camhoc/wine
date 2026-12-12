@@ -1966,7 +1966,11 @@ NTSTATUS WINAPI NtClose( HANDLE handle )
 
     server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
 
-    if (fd != -1) close( fd );
+    if (fd != -1)
+    {
+        madeira_record_event( fd, "close" );  /* record-fullsync */
+        close( fd );
+    }
 
     if (ret != STATUS_INVALID_HANDLE || !handle) return ret;
     if (!peb || !peb->BeingDebugged) return ret;

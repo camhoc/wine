@@ -6481,6 +6481,15 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
                 }
                 SERVER_END_REQ;
 
+                if (!status)  /* record-fullsync: flush a renamed Steam record and its folder */
+                {
+                    int rec_fd, rec_close;
+                    if (!server_get_unix_fd( handle, 0, &rec_fd, &rec_close, NULL, NULL ))
+                    {
+                        madeira_record_event( rec_fd, "rename" );
+                        if (rec_close) close( rec_fd );
+                    }
+                }
             }
             free( unix_name );
             free( nt_name.Buffer );
@@ -8748,6 +8757,107 @@ NTSTATUS WINAPI NtFlushBuffersFile( HANDLE handle, IO_STATUS_BLOCK *io )
 }
 
 
+/* ---- madeira record-fullsync begin ----
+ * Steam's library records (steamapps/appmanifest_*.acf, libraryfolders.vdf) were found full of NUL
+ * bytes on an exFAT external drive. Wine only calls fsync() on FlushFileBuffers, and nothing at close
+ * or after a rename. With MADEIRA_RECORD_FULLSYNC=1 those record files get F_FULLFSYNC (fsync when
+ * the volume refuses it) at flush, at close of a writable handle, and after a rename (file + folder).
+ * Off unless MADEIRA_RECORD_FULLSYNC=1. Every action is logged as [record-fullsync]. */
+static int madeira_record_switch( const char *name, int *cache )
+{
+    int v = *cache;
+    if (v < 0)
+    {
+        const char *e = getenv( name );
+        v = (e && e[0] == '1' && !e[1]);
+        *cache = v;
+        if (v) dprintf( 2, "[record-fullsync] %s=1\n", name );
+    }
+    return v;
+}
+
+static int madeira_is_record_name( const char *path )
+{
+    const char *base = strrchr( path, '/' );
+    base = base ? base + 1 : path;
+    if (!strncasecmp( base, "appmanifest_", 12 )) return 1;   /* also Steam's temp names for them */
+    if (!strncasecmp( base, "libraryfolders.vdf", 18 )) return 1;
+    return 0;
+}
+
+static int madeira_fd_path( int fd, char *path, size_t size )
+{
+#ifdef F_GETPATH
+    char buf[MAXPATHLEN];
+    if (fcntl( fd, F_GETPATH, buf ) == -1) return 0;
+    if (strlen( buf ) >= size) return 0;
+    strcpy( path, buf );
+    return 1;
+#else
+    char link[64];
+    ssize_t n;
+    snprintf( link, sizeof(link), "/proc/self/fd/%d", fd );
+    n = readlink( link, path, size - 1 );
+    if (n <= 0) return 0;
+    path[n] = 0;
+    return path[0] == '/';
+#endif
+}
+
+/* returns 0 when the hard flush worked, 1 when only fsync worked, -1 when both failed */
+static int madeira_full_sync( int fd, int *err )
+{
+    *err = 0;
+#ifdef F_FULLFSYNC
+    if (fcntl( fd, F_FULLFSYNC ) != -1) return 0;
+    *err = errno;
+#endif
+    if (fsync( fd ) != -1) return 1;
+    *err = errno;
+    return -1;
+}
+
+static void madeira_record_fullsync( int fd, const char *path, const char *why, int with_dir )
+{
+    static const char * const result[] = { "failed", "F_FULLFSYNC ok", "fsync only" };
+    int err, ret = madeira_full_sync( fd, &err );
+
+    dprintf( 2, "[record-fullsync] %s %s: %s (errno %d)\n", why, path, result[ret + 1], err );
+    if (with_dir)
+    {
+        char dir[MAXPATHLEN];
+        char *p;
+        int dirfd;
+
+        if (strlen( path ) >= sizeof(dir)) return;
+        strcpy( dir, path );
+        if (!(p = strrchr( dir, '/' )) || p == dir) return;
+        *p = 0;
+        if ((dirfd = open( dir, O_RDONLY )) == -1) return;
+        ret = madeira_full_sync( dirfd, &err );
+        dprintf( 2, "[record-fullsync] %s folder %s: %s (errno %d)\n", why, dir, result[ret + 1], err );
+        close( dirfd );
+    }
+}
+
+/* called at flush, at close (client fd, after the server closed the handle) and after a rename */
+void madeira_record_event( int fd, const char *why )
+{
+    static int fullsync = -1;
+    char path[MAXPATHLEN];
+    int is_close = !strcmp( why, "close" );
+    int is_rename = !strcmp( why, "rename" );
+
+    if (!madeira_record_switch( "MADEIRA_RECORD_FULLSYNC", &fullsync )) return;
+    if (fd == -1) return;
+    if (is_close && (fcntl( fd, F_GETFL ) & O_ACCMODE) == O_RDONLY) return;
+    if (!madeira_fd_path( fd, path, sizeof(path) )) return;
+    if (!madeira_is_record_name( path )) return;
+
+    if (fullsync) madeira_record_fullsync( fd, path, why, is_rename );
+}
+/* ---- madeira record-fullsync end ---- */
+
 /******************************************************************************
  *              NtFlushBuffersFileEx   (NTDLL.@)
  */
@@ -8772,6 +8882,7 @@ NTSTATUS WINAPI NtFlushBuffersFileEx( HANDLE handle, ULONG flags, void *params, 
     if (!ret && (type == FD_TYPE_FILE || type == FD_TYPE_DIR || type == FD_TYPE_CHAR))
     {
         if (fsync(fd)) ret = errno_to_status( errno );
+        else if (type == FD_TYPE_FILE) madeira_record_event( fd, "flush" );
         io->Status      = ret;
         io->Information = 0;
     }
