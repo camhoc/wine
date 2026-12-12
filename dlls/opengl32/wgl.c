@@ -2329,6 +2329,22 @@ int WINAPI wglGetLayerPaletteEntries( HDC hdc, int plane, int start, int count, 
     return 0;
 }
 
+/* Madeira (gl-trap-missing): env.MADEIRA_GL_TRAP_MISSING = 1 (off by default) names every
+ * wglGetProcAddress lookup that is refused, so a game that calls a NULL function pointer
+ * afterwards can be matched to its function. Ported to wgl.c (the lookup moved to the PE
+ * side in this Wine) by the laptop. */
+static void trap_refused_proc( const char *name, const char *why )
+{
+    static LONG enabled = -1;
+    if (enabled < 0)
+    {
+        char env[8];
+        DWORD len = GetEnvironmentVariableA( "MADEIRA_GL_TRAP_MISSING", env, sizeof(env) );
+        enabled = len && len < sizeof(env) && env[0] != '0';
+    }
+    if (enabled) ERR( "[winios-gl] trap: wglGetProcAddress(%s) refused: %s\n", debugstr_a(name), why );
+}
+
 /***********************************************************************
  *		wglGetProcAddress (OPENGL32.@)
  */
@@ -2338,11 +2354,16 @@ PROC WINAPI wglGetProcAddress( LPCSTR name )
     const enum opengl_extension *ext;
     struct context *ctx;
 
-    if (!(ctx = get_current_context())) return NULL;
+    if (!(ctx = get_current_context()))
+    {
+        trap_refused_proc( name, "no active context" );
+        return NULL;
+    }
 
     if (!(func = get_function_entry( name )))
     {
         WARN( "Function %s unknown\n", name );
+        trap_refused_proc( name, "not in the extension registry" );
         return NULL;
     }
 
@@ -2366,6 +2387,7 @@ PROC WINAPI wglGetProcAddress( LPCSTR name )
         if (ctx->base.extensions[*ext]) return func->func;
 
     WARN( "Extensions required for %s not supported\n", name );
+    trap_refused_proc( name, "required version/extension not supported by the context" );
     return NULL;
 }
 
