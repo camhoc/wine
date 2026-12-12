@@ -6031,6 +6031,15 @@ static void load_arm64ec_module(void)
     /* MADEIRA_CS_X64 / MADEIRA_TLS_X64: x64 fast paths over the FFS of hot exports (off by
      * default); the emulator is up and no x64 code has run yet. */
     madeira_x64_fastpath_install();
+    /* madeira [ffs-walk]: MADEIRA_FFS_WALK_TRACE = 1 turns on the log-only trace in
+     * signal_arm64ec.c (ffs_walk_trace.c). Read here once; default off. */
+    if (flag( L"MADEIRA_FFS_WALK_TRACE", FALSE ))
+    {
+        extern LONG madeira_ffs_walk_trace;
+        madeira_ffs_walk_trace = 1;
+        ERR( "[ffs-walk] v2 trace ON (MADEIRA_FFS_WALK_TRACE=1): read faults are checked against "
+             "system export thunks\n" );
+    }
 }
 
 #endif

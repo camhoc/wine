@@ -3690,6 +3690,7 @@ static void ios_xp_exit_event( const char *why );
 static void ios_xp_exit_hint( LONG *latch, const char *why );
 static LONG ios_xp_sppi_done;
 static void ios_xp_av_check( const EXCEPTION_RECORD *rec, const CONTEXT *c );
+#include "ffs_walk_trace.c"   /* MADEIRA_FFS_WALK_TRACE [ffs-walk] */
 static BOOL ios_xp_ring_last( ULONG_PTR ring, ULONG64 idx, ULONG64 *out, ULONG want );
 
 /* Read once, from LdrInitializeThunk of the first thread (before loader_init(), one thread, no lock: the
@@ -7758,6 +7759,8 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD 
     ios_i2d_log( rec, (CONTEXT *)&context->c.AMD64_Context );   /* bo3-int2d-log: log only */
     if (rec->ExceptionCode != STATUS_EMULATION_SYSCALL)   /* madeira [crashmailer-dump]: the context handlers get */
         ios_cmd_exc_ctx( xr_index, rec, &context->c.AMD64_Context );
+    /* madeira [ffs-walk]: MADEIRA_FFS_WALK_TRACE (log only, off by default) */
+    ffs_walk_trace_check( rec, &context->c.AMD64_Context );
     /* call x64 dispatcher if the thunk or the function pointer was modified */
     /* iOS-Madeira ml409 (#66): the fatal [bogus-ctx] walks a context whose Rsp
      * high dword became exactly 1 and whose Rip/Rbp/R12 turned into FEX-band
