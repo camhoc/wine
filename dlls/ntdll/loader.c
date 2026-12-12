@@ -2130,6 +2130,78 @@ static void call_tls_callbacks( HMODULE module, UINT reason )
     }
 }
 
+/* madeira [ucrt-attach-order] (rev ucrt-attach-order-1, Roblox Studio)
+ *
+ * On Windows the emulator (xtajit64.dll) imports only ntdll, so ucrtbase.dll is
+ * process-attached when the program's own import tree reaches it. Here the
+ * emulator is built against the UCRT, and load_arm64ec_module() attaches its
+ * whole dependency tree first ("Phase 1.5"), so ucrtbase already carries
+ * LDR_PROCESS_ATTACHED before the first DllMain of the program runs.
+ *
+ * mimalloc-redirect.dll (the first import of a program that overrides malloc
+ * with mimalloc) reads exactly that flag in its own DllMain: with
+ * (LDR_DATA_TABLE_ENTRY.Flags & 0x00080000) set on ucrtbase it reports
+ * "mimalloc-redirect.dll seems to be initialized after ucrtbase.dll" and does
+ * not redirect. Roblox Studio then stops with "Mimalloc integration is NOT
+ * detected".
+ *
+ * With env.MADEIRA_UCRT_ATTACH_ORDER = 1 (off by default) the flag is shown the
+ * way Windows shows it: cleared right before the program's own import tree is
+ * attached, and set again at the point where that walk reaches ucrtbase (or at
+ * the end of the walk if it never does). ucrtbase's DllMain is NOT called a
+ * second time, and nothing of the program is patched or skipped. */
+static WINE_MODREF *madeira_ucrt_deferred;
+
+static int madeira_ucrt_attach_order_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        UNICODE_STRING nm, val;
+        WCHAR buf[8];
+        RtlInitUnicodeString( &nm, L"MADEIRA_UCRT_ATTACH_ORDER" );
+        val.Buffer = buf; val.Length = 0; val.MaximumLength = sizeof(buf);
+        on = (!RtlQueryEnvironmentVariable_U( NULL, &nm, &val ) && val.Length && buf[0] == '1');
+    }
+    return on;
+}
+
+/* Right before the program's import tree is attached. loader_section is held. */
+static void madeira_ucrt_attach_order_hide(void)
+{
+    LIST_ENTRY *mark, *entry;
+
+    if (!madeira_ucrt_attach_order_on()) return;
+    mark = &NtCurrentTeb()->Peb->LdrData->InLoadOrderModuleList;
+    for (entry = mark->Flink; entry != mark; entry = entry->Flink)
+    {
+        LDR_DATA_TABLE_ENTRY *mod = CONTAINING_RECORD( entry, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks );
+
+        if (!(mod->Flags & LDR_PROCESS_ATTACHED)) continue;
+        if (mod->BaseDllName.Length < 8 * sizeof(WCHAR)) continue;
+        if (wcsnicmp( mod->BaseDllName.Buffer, L"ucrtbase", 8 )) continue;
+        mod->Flags &= ~LDR_PROCESS_ATTACHED;
+        madeira_ucrt_deferred = CONTAINING_RECORD( mod, WINE_MODREF, ldr );
+        ERR( "[ucrt-attach-order] rev=ucrt-attach-order-1 %s at %p: attached for the emulator, shown as "
+             "not yet attached until the program's imports reach it (off: remove env.MADEIRA_UCRT_ATTACH_ORDER)\n",
+             debugstr_w(mod->BaseDllName.Buffer), mod->DllBase );
+        return;
+    }
+    ERR( "[ucrt-attach-order] rev=ucrt-attach-order-1 on, but no attached ucrtbase found: nothing changed\n" );
+}
+
+/* The walk reached ucrtbase (reached=1) or ended without it (reached=0): show it as attached again. */
+static void madeira_ucrt_attach_order_show( int reached )
+{
+    WINE_MODREF *wm = madeira_ucrt_deferred;
+
+    if (!wm) return;
+    madeira_ucrt_deferred = NULL;
+    wm->ldr.Flags |= LDR_PROCESS_ATTACHED;
+    ERR( "[ucrt-attach-order] %s shown as attached again (%s)\n", debugstr_w(wm->ldr.BaseDllName.Buffer),
+         reached ? "the program's import walk reached it" : "end of the walk, never reached" );
+}
+
 /*************************************************************************
  *              MODULE_InitDLL
  */
@@ -2290,6 +2362,14 @@ static NTSTATUS process_attach( LDR_DDAG_NODE *node, LPVOID lpReserved )
     attach_win32u_first( wm, lpReserved );
     /* win32u's own dependency walk may have attached this module already (e.g. ntdll) */
     if (wm->ldr.Flags & LDR_PROCESS_ATTACHED) return status;
+
+    /* madeira [ucrt-attach-order]: its DllMain already ran for the emulator */
+    if (wm == madeira_ucrt_deferred)
+    {
+        if (lpReserved) wm->ldr.LoadCount = -1;
+        madeira_ucrt_attach_order_show( 1 );
+        return status;
+    }
 
     TRACE("(%s,%p) - START\n", debugstr_w(wm->ldr.BaseDllName.Buffer), lpReserved );
 
@@ -6504,7 +6584,10 @@ void loader_init( CONTEXT *context, void **entry )
             NtTerminateProcess( GetCurrentProcess(), status );
         }
 
-        if ((status = walk_node_dependencies( wm->ldr.DdagNode, context, process_attach )))
+        madeira_ucrt_attach_order_hide();   /* madeira [ucrt-attach-order], no-op unless switched on */
+        status = walk_node_dependencies( wm->ldr.DdagNode, context, process_attach );
+        madeira_ucrt_attach_order_show( 0 );
+        if (status)
         {
             if (last_failed_modref)
                 ERR( "%s failed to initialize, aborting\n",
