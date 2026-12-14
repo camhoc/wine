@@ -2818,6 +2818,73 @@ static void fa_attach( HMODULE base )
 }
 #endif  /* __arm64ec__ */
 
+/* madeira [hide-wine] (test only, OFF by default; Overwatch 2 diagnosis, rule 15):
+ * env MADEIRA_HIDE_WINE_EXPORTS = 1 makes GetProcAddress( ntdll, "wine_get_version" /
+ * "wine_get_build_id" / "wine_get_host_version" ) fail with STATUS_PROCEDURE_NOT_FOUND, as on
+ * Windows, and logs each hidden lookup; = 2 only logs the lookups (nothing hidden); unset or
+ * any other value: nothing changes and nothing is logged. Matched by NAME on the ntdll module,
+ * because on ARM64EC an x64 caller gets the export's .hexpthk thunk, never the function itself.
+ * Idea: Proton's HideWineExports, and DroidDeck-Proton PR 46 (name match for ARM64EC x64 callers,
+ * DRAGON BALL FighterZ quit ~40 s after launch). Written fresh for Madeira, camhawk. */
+static int madeira_hide_wine_mode(void)
+{
+    static int mode = -1;
+
+    if (mode == -1)
+    {
+        UNICODE_STRING nm, val;
+        WCHAR buf[8];
+        RtlInitUnicodeString( &nm, L"MADEIRA_HIDE_WINE_EXPORTS" );
+        val.Buffer = buf; val.Length = 0; val.MaximumLength = sizeof(buf);
+        if (!RtlQueryEnvironmentVariable_U( NULL, &nm, &val ) && val.Length == sizeof(WCHAR) &&
+            (buf[0] == '1' || buf[0] == '2'))
+            mode = buf[0] - '0';
+        else
+            mode = 0;
+    }
+    return mode;
+}
+
+static int madeira_hide_wine_index( const char *name )
+{
+    static const char * const names[] = { "wine_get_version", "wine_get_build_id", "wine_get_host_version" };
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(names); i++) if (!strcmp( name, names[i] )) return i;
+    return -1;
+}
+
+/* Set once load_arm64ec_module() has returned: FEX's own ProcessInit asks ntdll for
+ * wine_get_version (LdrGetProcedureAddress, ARM64EC Module.cpp) to know it runs on Wine; that
+ * lookup is before this point and must keep working. */
+#ifdef __arm64ec__
+static BOOL madeira_hide_wine_armed;
+#endif
+
+static void madeira_hide_wine_check( const WINE_MODREF *wm, const ANSI_STRING *name, NTSTATUS *ret, PVOID *address )
+{
+    static LONG logged[3];
+    int mode, idx;
+
+#if defined(__arm64ec__)
+    if (!madeira_hide_wine_armed) return;   /* FEX ProcessInit is still running */
+#elif !defined(__i386__)
+    return;   /* native 64-bit ntdll: callers are Wine, wow64 and FEX (libwow64fex) only */
+#endif
+    if (!name || !name->Buffer || !wm || wm->ldr.DdagNode != node_ntdll) return;
+    if ((idx = madeira_hide_wine_index( name->Buffer )) < 0) return;
+    if (!(mode = madeira_hide_wine_mode())) return;
+    if (InterlockedIncrement( &logged[idx] ) <= 16)
+        ERR( "[hide-wine] v1 %s %s found=%d exe=%s\n", mode == 1 ? "HIDDEN" : "seen (not hidden)",
+             name->Buffer, !*ret,
+             debugstr_us( &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName ) );
+    if (mode == 1 && !*ret)
+    {
+        *address = NULL;
+        *ret = STATUS_PROCEDURE_NOT_FOUND;
+    }
+}
+
 NTSTATUS WINAPI LdrGetProcedureAddress(HMODULE module, const ANSI_STRING *name,
                                        ULONG ord, PVOID *address)
 {
@@ -2874,6 +2941,8 @@ NTSTATUS WINAPI LdrGetProcedureAddress(HMODULE module, const ANSI_STRING *name,
             }
         }
 #endif
+        /* madeira [hide-wine]: MADEIRA_HIDE_WINE_EXPORTS (off by default), see above */
+        madeira_hide_wine_check( context.importer, name, &ret, address );
     }
 
     RtlLeaveCriticalSection( &loader_section );
@@ -6452,6 +6521,7 @@ void loader_init( CONTEXT *context, void **entry )
         ldr_order_ntdll_first();
         ERR( "loader_init: calling load_arm64ec_module\n" );
         load_arm64ec_module();
+        madeira_hide_wine_armed = TRUE;   /* madeira [hide-wine]: FEX init done */
         ERR( "loader_init: load_arm64ec_module returned, calling update_load_config\n" );
         update_load_config( wm->ldr.DllBase );
         ERR( "loader_init: update_load_config done, proceeding to load kernel32\n" );
