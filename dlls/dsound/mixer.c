@@ -1164,6 +1164,17 @@ static DWORD DSOUND_MixOne(IDirectSoundBufferImpl *dsb, float *mix_buffer, DWORD
 	return primary_done;
 }
 
+static BOOL madeira_dsound_zero_align_guard(void)
+{
+    static LONG state; /* 0 = not read yet, 1 = on, 2 = off */
+    if (!state) {
+        char v[8];
+        DWORD n = GetEnvironmentVariableA("MADEIRA_DSOUND_ZERO_ALIGN_GUARD", v, sizeof v);
+        InterlockedExchange(&state, (n == 1 && v[0] == '1') ? 1 : 2);
+    }
+    return state == 1;
+}
+
 static void DSOUND_MixToPrimary(DirectSoundDevice *device, float *mix_buffer, DWORD frames)
 {
     unsigned int channels = device->pwfx->nChannels;
@@ -1191,6 +1202,20 @@ static void DSOUND_MixToPrimary(DirectSoundDevice *device, float *mix_buffer, DW
 		TRACE("MixToPrimary for %p, state=%ld\n", dsb, dsb->state);
 
 		if (dsb->buflen && dsb->state) {
+			/* Madeira (dsound-zero-align-guard): nBlockAlign is checked to be
+			 * non-zero when the buffer is made and never written again, so 0
+			 * here means the buffer's memory was freed or overwritten. Skip
+			 * it instead of dividing by zero in get_samples (Fallout: New
+			 * Vegas, DSOUND+0xeac5). Off: MADEIRA_DSOUND_ZERO_ALIGN_GUARD=0. */
+			if (madeira_dsound_zero_align_guard() && (!dsb->pwfx || !dsb->pwfx->nBlockAlign)) {
+				static LONG logged;
+				if (InterlockedIncrement(&logged) <= 8)
+					ERR("[dsound-guard] skip buffer %p: pwfx %p tag %#x ch %u rate %lu align %u bits %u buflen %lu freq %lu state %ld flags %#lx\n",
+					    dsb, dsb->pwfx, dsb->pwfx ? dsb->pwfx->wFormatTag : 0, dsb->pwfx ? dsb->pwfx->nChannels : 0,
+					    dsb->pwfx ? dsb->pwfx->nSamplesPerSec : 0, dsb->pwfx ? dsb->pwfx->nBlockAlign : 0,
+					    dsb->pwfx ? dsb->pwfx->wBitsPerSample : 0, dsb->buflen, dsb->freq, dsb->state, dsb->dsbd.dwFlags);
+				continue;
+			}
 			TRACE("Checking %p, frames=%ld\n", dsb, frames);
 			AcquireSRWLockShared(&dsb->lock);
 			if (dsb->state != STATE_STOPPED) {

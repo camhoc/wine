@@ -368,10 +368,29 @@ static void DSOUND_Mix3DBuffer(IDirectSoundBufferImpl *dsb)
 	DSOUND_Calc3DBuffer(dsb);
 }
 
+/* Madeira (dsound-listener-lock): the buffer list can be changed by
+ * DirectSoundDevice_AddBuffer / _RemoveBuffer on another thread (a game
+ * releasing a sound while it moves the listener), which reallocates or frees
+ * device->buffers and frees the removed buffer. Walk the list under
+ * buffer_list_lock like the mixer does. Off: MADEIRA_DSOUND_LISTENER_LOCK=0. */
+static BOOL madeira_dsound_listener_lock(void)
+{
+	static LONG state; /* 0 = not read yet, 1 = on, 2 = off */
+	if (!state) {
+		char v[8];
+		DWORD n = GetEnvironmentVariableA("MADEIRA_DSOUND_LISTENER_LOCK", v, sizeof v);
+		InterlockedExchange(&state, (n == 1 && v[0] == '1') ? 1 : 2);
+	}
+	return state == 1;
+}
+
 static void DSOUND_ChangeListener(IDirectSoundBufferImpl *ds3dl)
 {
 	int i;
+	BOOL locked = madeira_dsound_listener_lock();
 	TRACE("(%p)\n",ds3dl);
+	if (locked)
+		AcquireSRWLockShared(&ds3dl->device->buffer_list_lock);
 	for (i = 0; i < ds3dl->device->nrofbuffers; i++)
 	{
 		AcquireSRWLockExclusive(&ds3dl->device->buffers[i]->lock);
@@ -382,6 +401,8 @@ static void DSOUND_ChangeListener(IDirectSoundBufferImpl *ds3dl)
 		}
 		ReleaseSRWLockExclusive(&ds3dl->device->buffers[i]->lock);
 	}
+	if (locked)
+		ReleaseSRWLockShared(&ds3dl->device->buffer_list_lock);
 }
 
 /*******************************************************************************
