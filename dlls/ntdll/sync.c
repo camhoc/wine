@@ -1342,14 +1342,85 @@ static struct futex_queue *get_futex_queue( const void *addr )
     return &ios_get_futex_table()[(val >> 4) % ARRAY_SIZE(futex_queues)];
 }
 
+#if defined __aarch64__ || defined __arm64ec__
+/* Madeira spin-lock-wfe: the spin lock from Wine MR 12951 "ntdll: Optimize spin_lock" by Ryan Houdek
+ * (https://gitlab.winehq.org/wine/wine/-/merge_requests/12951, LGPL like this file), taken from the MR's diff
+ * with its asm and logic unchanged: SEVL + PRFM PSTL1KEEP, then WFE / LDAXR / CBNZ / STLXR / SEVL, and a
+ * release store (WriteRelease = STLR) to unlock instead of SWPAL. The only Madeira change is the gate:
+ * MADEIRA_SPIN_WFE=1 in the process environment turns it on; unset or anything else = stock Wine.
+ * The environment block is scanned directly, once per process (no locks, no allocation:
+ * RtlQueryEnvironmentVariable can itself end up waiting on a lock taken here). */
+static int madeira_spin_wfe_state = -1;
+
+static int madeira_spin_wfe(void)
+{
+    static const WCHAR name[] = L"MADEIRA_SPIN_WFE=1";
+    int on = 0;
+    const WCHAR *env;
+
+    if (__atomic_load_n( &madeira_spin_wfe_state, __ATOMIC_RELAXED ) >= 0)
+        return madeira_spin_wfe_state;
+    env = NtCurrentTeb()->Peb->ProcessParameters ? NtCurrentTeb()->Peb->ProcessParameters->Environment : NULL;
+    while (env && *env)
+    {
+        const WCHAR *p = env, *q = name;
+        while (*q && *p == *q) { p++; q++; }
+        if (!*q && !*p) { on = 1; break; }
+        while (*env) env++;
+        env++;
+    }
+    __atomic_store_n( &madeira_spin_wfe_state, on, __ATOMIC_RELAXED );
+    return on;
+}
+#endif
+
 static void spin_lock( LONG *lock )
 {
+#if defined __aarch64__ || defined __arm64ec__
+    if (madeira_spin_wfe())
+    {
+        /* MR 12951 code, unchanged. */
+        LONG expected, desired;
+        desired = -1;
+        __asm__ (
+            /* Clear event register and prefetch line */
+            "sevl\n\t"
+            "prfm pstl1keep, %[lock]\n\t"
+
+            /* Attempt to acquire line with expected value
+             * When not zero, retry with wfe to efficiently wait
+             */
+            ".Lretry%=:\n\t"
+            "wfe\n\t"
+            "ldaxr %w[expected], %[lock]\n\t"
+            "cbnz %w[expected], .Lretry%=\n\t"
+
+            /* Try and store desired value exclusively
+             * Retry on failure, guarantee event register is cleared
+             */
+            "stlxr %w[expected], %w[desired], %[lock]\n\t"
+            "sevl\n\t"
+            "cbnz %w[expected], .Lretry%=\n\t"
+            : [expected] "=&r" (expected)
+            , [lock] "+Q" (*lock)
+            : [desired] "r" (desired)
+            : "memory");
+        return;
+    }
+#endif
     while (InterlockedCompareExchange( lock, -1, 0 ))
         YieldProcessor();
 }
 
 static void spin_unlock( LONG *lock )
 {
+#if defined __aarch64__ || defined __arm64ec__
+    if (madeira_spin_wfe())
+    {
+        WriteRelease( lock, 0 );  /* MR 12951 */
+        return;
+    }
+#endif
     InterlockedExchange( lock, 0 );
 }
 
