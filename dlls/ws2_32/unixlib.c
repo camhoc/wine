@@ -780,7 +780,7 @@ static int madeira_dns_getaddrinfo( const char *node, const char *service, const
         timeout_ms = (v >= 100 && v <= 120000) ? (int)v : 0;
     }
     if (n <= 400)
-        fprintf( stderr, "[dns] madeira-bcd begin #%d \"%s\" \"%s\" family=%d flags=0x%x type=%d%s\n", n,
+        fprintf( stderr, "[dns] madeira-cmp begin #%d \"%s\" \"%s\" family=%d flags=0x%x type=%d%s\n", n,
                  node ? node : "(null)", service ? service : "(null)", hints ? hints->ai_family : -1,
                  hints ? hints->ai_flags : 0, hints ? hints->ai_socktype : 0,
                  timeout_ms ? " (bounded)" : "" );
@@ -841,7 +841,7 @@ static int madeira_dns_getaddrinfo( const char *node, const char *service, const
     ms = madeira_dns_ms_since( &t0 );
     for (ai = ret ? NULL : *res; ai; ai = ai->ai_next) count++;
     if (n <= 400 || ms >= 1000 || timed_out)
-        fprintf( stderr, "[dns] madeira-bcd end #%d \"%s\" = %d after %ld ms (%d result(s))%s\n", n,
+        fprintf( stderr, "[dns] madeira-cmp end #%d \"%s\" = %d after %ld ms (%d result(s))%s\n", n,
                  node ? node : "(null)", ret, ms, count,
                  timed_out ? " -- TIMED OUT, EAI_AGAIN to the caller (MADEIRA_DNS_TIMEOUT_MS)" : "" );
     return ret;

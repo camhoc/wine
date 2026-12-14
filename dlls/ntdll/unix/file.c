@@ -5152,7 +5152,7 @@ static void madeira_file_trace( const char *what, unsigned int status, const UNI
         limit = l ? atoi( l ) : 4000;
         if (limit <= 0 || limit > 100000) limit = 4000;
         on = e && e[0] == '1';
-        if (on) dprintf( 2, "[file-trace] madeira-bcd on: every guest open / attribute query, %d lines (MADEIRA_FILE_TRACE)\n", limit );
+        if (on) dprintf( 2, "[file-trace] madeira-cmp on: every guest open / attribute query, %d lines (MADEIRA_FILE_TRACE)\n", limit );
     }
     if (!on || n >= limit) return;
     if (nt && nt->Buffer) { w = nt->Buffer; wl = nt->Length / sizeof(WCHAR); }
@@ -5202,7 +5202,7 @@ static void madeira_pipe_trace( HANDLE handle, const void *buffer, ULONG length 
         bytes = nb ? atoi( nb ) : 48;
         if (bytes < 16 || bytes > 1024) bytes = 48;
         on = e && e[0] == '1';
-        if (on) dprintf( 2, "[pipe-trace] madeira-bcd on: writes to rgsc_ pipes, %d lines, %d bytes (MADEIRA_PIPE_TRACE)\n", limit, bytes );
+        if (on) dprintf( 2, "[pipe-trace] madeira-cmp on: writes to rgsc_ pipes, %d lines, %d bytes (MADEIRA_PIPE_TRACE)\n", limit, bytes );
     }
     if (!on || n >= limit) return;
     for (i = 0; i < cache_n; i++)
@@ -8144,7 +8144,7 @@ static void ios_guest_log_mirror( int fd, const void *buffer, unsigned int lengt
         __atomic_store_n( &limit, lim, __ATOMIC_RELAXED );
         __atomic_store_n( &mode, m, __ATOMIC_RELAXED );
         if (!__atomic_exchange_n( &announced, 1, __ATOMIC_RELAXED ))
-            dprintf( 2, "[guest-log] madeira-bcd text-log mirror: %s, %u lines (MADEIRA_GUEST_LOG=all|0, "
+            dprintf( 2, "[guest-log] madeira-cmp text-log mirror: %s, %u lines (MADEIRA_GUEST_LOG=all|0, "
                      "MADEIRA_GUEST_LOG_LIMIT=N)\n", m == 0 ? "off" : m == 2 ? "every line" : "error/GPU/display lines",
                      lim );
     }
