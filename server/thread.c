@@ -269,7 +269,7 @@ static void apply_thread_priority( struct thread *thread )
         if (logged < 24)
         {
             logged++;
-            fprintf( stderr, "[thread-prio] madeira-bcd tid=%04x base=%d effective=%d -> %s\n",
+            fprintf( stderr, "[thread-prio] madeira-cmp tid=%04x base=%d effective=%d -> %s\n",
                      thread->id, thread->base_priority, effective_priority,
                      keep ? "kept at pthread QoS" : "Mach policies (MADEIRA_WIN_THREAD_PRIORITY=1)" );
         }

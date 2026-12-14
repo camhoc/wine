@@ -46,7 +46,7 @@ static ID3D11Texture2D *madeira_dc_target_texture(struct d2d_dc_render_target *r
     ID3D11Resource_QueryInterface(bitmap->resource, &IID_ID3D11Texture2D, (void **)&texture);
     ID2D1Image_Release(image);
     if (texture && !InterlockedExchange(&said, 1))
-        ERR("[d2d-dc] madeira-bcd: target texture has no IDXGISurface1, copying through a DIB and a staging read-back\n");
+        ERR("[d2d-dc] madeira-cmp: target texture has no IDXGISurface1, copying through a DIB and a staging read-back\n");
     return texture;
 }
 
