@@ -5214,6 +5214,23 @@ DWORD WINAPI IcmpSendEcho2( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc_rou
                             opts, reply, reply_size, timeout );
 }
 
+/* Madeira icmp-ctx-double-free: read MADEIRA_ICMP_CTX_FIX once (default off). Logs once when on. */
+static BOOL madeira_icmp_ctx_fix(void)
+{
+    static volatile LONG state = -1;
+    LONG cur = state;
+
+    if (cur < 0)
+    {
+        char buf[8];
+        DWORD len = GetEnvironmentVariableA( "MADEIRA_ICMP_CTX_FIX", buf, sizeof(buf) );
+        cur = (len == 1 && buf[0] == '1');
+        InterlockedExchange( &state, cur );
+        if (cur) ERR( "[icmp-ctx-fix] MADEIRA_ICMP_CTX_FIX=1: ICMP echo context freed only when the ioctl fails (Wine bug 60996)\n" );
+    }
+    return cur;
+}
+
 static NTSTATUS icmp_send_echo( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc_routine, void *apc_ctxt,
                                 SOCKADDR_INET *src_addr, SOCKADDR_INET *dst_addr, void *request,
                                 WORD request_size, IP_OPTION_INFORMATION *opts, void *reply, DWORD reply_size,
@@ -5289,7 +5306,12 @@ static NTSTATUS icmp_send_echo( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc
         status = iosb->Status;
 
     if (request_event) CloseHandle( request_event );
-    if (ctxt && status != STATUS_PENDING)
+    /* Madeira icmp-ctx-double-free (Wine bug 60996, reporter's fix; Roblox Studio hang after the network drops):
+     * a request that completes at once with success still queues a completion to the port bound by
+     * BindIoCompletionCallback, and icmp_iocp_callback() frees ctxt (and sets the event) itself. Freeing it here
+     * too is a double free. With MADEIRA_ICMP_CTX_FIX=1 only a failed ioctl (nothing queued) frees ctxt here.
+     * Unset or 0 = stock Wine. */
+    if (ctxt && status != STATUS_PENDING && (!madeira_icmp_ctx_fix() || NT_ERROR( status )))
     {
         if (ctxt->thread) CloseHandle( ctxt->thread );
         free( ctxt );
