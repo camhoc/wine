@@ -1669,6 +1669,25 @@ NTSTATUS WINAPI wow64_NtUserCallHwnd( UINT *args )
     return NtUserCallHwnd( hwnd, code );
 }
 
+/* MADEIRA: MADEIRA_WOW64_PRIVATE_DATA=0 turns off the guest-window conversion of
+ * NtUserCallHwndParam_GetPrivateData / _SetPrivateData below. */
+static BOOL wow64_private_data_enabled(void)
+{
+    static LONG enabled = -1;
+
+    if (enabled < 0)
+    {
+        UNICODE_STRING name = RTL_CONSTANT_STRING( L"MADEIRA_WOW64_PRIVATE_DATA" ), value;
+        WCHAR buffer[8];
+
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        enabled = !(!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) && value.Length && buffer[0] == '0');
+    }
+    return enabled;
+}
+
 NTSTATUS WINAPI wow64_NtUserCallHwndParam( UINT *args )
 {
     HWND hwnd = get_handle( &args );
@@ -1763,6 +1782,19 @@ NTSTATUS WINAPI wow64_NtUserCallHwndParam( UINT *args )
     case NtUserCallHwndParam_GetWindowThread:       /* DWORD * (out, may be NULL) */
     case NtUserCallHwndParam_ExposeWindowSurface:   /* struct expose_window_surface_params * */
     case NtUserCallHwndParam_SetRawWindowPos:       /* struct set_raw_window_pos_params * */
+        return NtUserCallHwndParam( hwnd, (UINT_PTR)guest_ptr32( param ), code );
+
+    /* MADEIRA: the user32 controls (button.c, static.c, edit.c, listbox.c,
+     * combo.c) keep their state with NtUserGet/SetPrivateData, which pass a
+     * pointer to a small params struct.  Both structs are layout-identical
+     * on i386 and the host ({UINT offset; UINT size;} plus, for Set, a
+     * LONG64 value at offset 8), so only the pointer needs the guest window.
+     * Without this the host reads the raw 32-bit address and faults: seen as
+     * a SEGV loop in NtUserCallHwndParam+0x298 with x2=0x1f (SetPrivateData)
+     * while the Fallout: New Vegas launcher creates its first button. */
+    case NtUserCallHwndParam_GetPrivateData:        /* struct get_private_data_params * (in) */
+    case NtUserCallHwndParam_SetPrivateData:        /* struct set_private_data_params * (in) */
+        if (!wow64_private_data_enabled()) return NtUserCallHwndParam( hwnd, param, code );
         return NtUserCallHwndParam( hwnd, (UINT_PTR)guest_ptr32( param ), code );
 
     /* MADEIRA, deliberately NOT converted (handles and opaque values never convert):
