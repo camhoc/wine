@@ -809,6 +809,49 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetHandleInformation( HANDLE handle, DWORD *flags 
 }
 
 
+/* madeira [machine-query] (LOG ONLY; env MADEIRA_MACHINE_QUERY_LOG = 0 turns it off).
+ *
+ * The host is ARM64.  A launcher can pick the ARM64 build of a game (which cannot
+ * run here) when Windows tells it the machine is ARM64 or that ARM64 programs can
+ * run.  [guest-machine-x64] already answers AMD64 in IsWow64Process2 and in
+ * PROCESSOR_ARCHITEW6432; the other ways to ask still give the host's answer.
+ * This names, once per question, which of them a program used and what it got,
+ * so a log shows whether a launcher saw "ARM64".  No answer is changed. */
+static BOOL machine_query_log_on(void)
+{
+    static LONG mode;   /* 0 not read, 1 off, 2 on */
+    LONG value = mode;
+
+    if (!value)
+    {
+        WCHAR buf[4];
+        DWORD err = GetLastError();
+        DWORD len = GetEnvironmentVariableW( L"MADEIRA_MACHINE_QUERY_LOG", buf, ARRAY_SIZE(buf) );
+
+        SetLastError( err );
+        value = (len == 1 && buf[0] == '0') ? 1 : 2;
+        mode = value;
+    }
+    return value == 2;
+}
+
+void madeira_log_machine_query( unsigned int slot, const char *api, USHORT asked, USHORT answer, DWORD extra )
+{
+    static LONG logged[8];
+    const RTL_USER_PROCESS_PARAMETERS *params;
+    const IMAGE_NT_HEADERS *nt;
+
+    /* the first call of each kind takes the slot, whoever makes it (a runtime DLL, or a
+     * question about another process) */
+    if (slot >= ARRAY_SIZE(logged) || InterlockedExchange( &logged[slot], 1 )) return;
+    if (!machine_query_log_on()) return;
+    params = NtCurrentTeb()->Peb->ProcessParameters;
+    nt = RtlImageNtHeader( NtCurrentTeb()->Peb->ImageBaseAddress );
+    ERR( "[machine-query] %s: asked %#x, answered %#x (%#lx); program %s (own machine %#x)\n",
+         api, asked, answer, extra, params ? debugstr_wn( params->ImagePathName.Buffer, params->ImagePathName.Length / sizeof(WCHAR) ) : "?",
+         nt ? nt->FileHeader.Machine : 0 );
+}
+
 /***********************************************************************
  *           GetMachineTypeAttributes   (kernelbase.@)
  */
@@ -837,6 +880,13 @@ HRESULT WINAPI GetMachineTypeAttributes( USHORT machine, MACHINE_ATTRIBUTES *att
         }
     }
 
+    switch (machine)
+    {
+    case IMAGE_FILE_MACHINE_ARM64: madeira_log_machine_query( 1, "GetMachineTypeAttributes", machine, 0, *attr ); break;
+    case IMAGE_FILE_MACHINE_AMD64: madeira_log_machine_query( 2, "GetMachineTypeAttributes", machine, 0, *attr ); break;
+    case IMAGE_FILE_MACHINE_I386:  madeira_log_machine_query( 3, "GetMachineTypeAttributes", machine, 0, *attr ); break;
+    default:                       madeira_log_machine_query( 4, "GetMachineTypeAttributes", machine, 0, *attr ); break;
+    }
     return S_OK;
 }
 
@@ -1105,6 +1155,8 @@ BOOL WINAPI DECLSPEC_HOTPATCH IsWow64Process2( HANDLE process, USHORT *machine, 
         if (!InterlockedExchange( &logged, 1 ))
             ERR( "[guest-machine-x64] IsWow64Process2: native machine reported as AMD64 to this x86/x64 program\n" );
     }
+    madeira_log_machine_query( 0, "IsWow64Process2", machine ? *machine : 0,
+                               native_machine ? *native_machine : 0, 0 );
     return TRUE;
 }
 
@@ -1160,6 +1212,8 @@ BOOL WINAPI GetProcessInformation( HANDLE process, PROCESS_INFORMATION_CLASS inf
                     if (machines[i].WoW64Container)
                         mi->MachineAttributes |= Wow64Container;
 
+                    madeira_log_machine_query( 5, "GetProcessInformation(ProcessMachineTypeInfo)", 0,
+                                               mi->ProcessMachine, mi->MachineAttributes );
                     return TRUE;
                 }
             }

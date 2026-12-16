@@ -218,6 +218,7 @@ void WINAPI DECLSPEC_HOTPATCH GetNativeSystemInfo( SYSTEM_INFO *si )
         GetSystemInfo( si );
         if (is_wow64 && native_machine != IMAGE_FILE_MACHINE_AMD64)
             si->wProcessorArchitecture = PROCESSOR_ARCHITECTURE_AMD64;
+        madeira_log_machine_query( 6, "GetNativeSystemInfo", 0, 0, si->wProcessorArchitecture );  /* bracket = what the caller got */
         return;
     }
 
@@ -228,6 +229,7 @@ void WINAPI DECLSPEC_HOTPATCH GetNativeSystemInfo( SYSTEM_INFO *si )
         return;
 
     fill_system_info( si, &basic_info, &cpu_info );
+    madeira_log_machine_query( 6, "GetNativeSystemInfo", 0, 0, si->wProcessorArchitecture );  /* bracket = what the caller got */
 }
 
 
