@@ -4843,13 +4843,13 @@ static BOOL apple_tsc_mhz_on(void)
  * 24 MHz -> 1536 MHz). Copy protection that compares those clocks (MetalSharp Wine reports this for
  * Overwatch's loader; their finding, not checked here) saw different answers. Report the TSC rate
  * here too, computed the same way as hw_registry_ios.h. Only used when the sysctl fails.
- * MADEIRA_CPU_MHZ_TSC=0 keeps the canned value. */
+ * Off unless MADEIRA_CPU_MHZ_TSC=1. */
 static unsigned long long madeira_tsc_mhz( unsigned long long fallback )
 {
     const char *env = getenv( "MADEIRA_CPU_MHZ_TSC" );
     unsigned long long hz = 0;
 
-    if (env && env[0] == '0' && !env[1]) return fallback;
+    if (!(env && env[0] == '1' && !env[1])) return fallback;
 #ifdef __aarch64__
     __asm__ volatile( "mrs %0, CNTFRQ_EL0" : "=r" (hz) );
 #endif

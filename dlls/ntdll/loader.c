@@ -4658,8 +4658,8 @@ static void madeira_log_gamedir_override( const UNICODE_STRING *nt_name )
         WCHAR v[4];
         UNICODE_STRING name = RTL_CONSTANT_STRING( L"MADEIRA_GAMEDIR_DLL_LOG" ), value;
         value.Buffer = v; value.Length = 0; value.MaximumLength = sizeof(v);
-        on = !(!RtlQueryEnvironmentVariable_U( NULL, &name, &value )
-               && value.Length == sizeof(WCHAR) && v[0] == '0');
+        on = !RtlQueryEnvironmentVariable_U( NULL, &name, &value )
+              && value.Length == sizeof(WCHAR) && v[0] == '1';
     }
     if (!on) return;
     path = nt_name->Buffer;
