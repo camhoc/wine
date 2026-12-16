@@ -4632,6 +4632,54 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
 }
 
 
+/* iOS-Madeira gamedir-dll-log (LOG ONLY): a d3d9.dll, dxgi.dll, dinput8.dll ...
+ * sitting next to the game (ReShade, ENB, a mod loader, a leftover wrapper) is
+ * loaded instead of ours (DXMT, our dinput), silently.  Name it once per DLL,
+ * with its path, so a log shows it.  Loading is not changed.  (The xinput names
+ * only fire with MADEIRA_NATIVE_XINPUT=1; otherwise they are forced to system32.)
+ * env MADEIRA_GAMEDIR_DLL_LOG=0 turns the line off.  Runs under the loader lock. */
+static void madeira_log_gamedir_override( const UNICODE_STRING *nt_name )
+{
+    static const WCHAR *const watched[] =
+    {
+        L"d3d8.dll", L"d3d9.dll", L"d3d10.dll", L"d3d10_1.dll", L"d3d10core.dll", L"d3d11.dll",
+        L"d3d12.dll", L"d3d12core.dll", L"dxgi.dll", L"ddraw.dll", L"dinput.dll", L"dinput8.dll",
+        L"xinput1_3.dll", L"xinput1_4.dll", L"xinput9_1_0.dll", L"dsound.dll", L"winmm.dll",
+        L"opengl32.dll", L"version.dll", L"winhttp.dll", L"dbghelp.dll",
+    };
+    static BOOL logged[ARRAY_SIZE(watched)];
+    static int on = -1;
+    const WCHAR *path, *base, *p;
+    unsigned int i, len;
+
+    if (!nt_name || !nt_name->Buffer) return;
+    if (on < 0)
+    {
+        WCHAR v[4];
+        UNICODE_STRING name = RTL_CONSTANT_STRING( L"MADEIRA_GAMEDIR_DLL_LOG" ), value;
+        value.Buffer = v; value.Length = 0; value.MaximumLength = sizeof(v);
+        on = !(!RtlQueryEnvironmentVariable_U( NULL, &name, &value )
+               && value.Length == sizeof(WCHAR) && v[0] == '0');
+    }
+    if (!on) return;
+    path = nt_name->Buffer;
+    len = nt_name->Length / sizeof(WCHAR);
+    base = path;
+    for (p = path; p < path + len && *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
+    for (i = 0; i < ARRAY_SIZE(watched); i++) if (!wcsicmp( base, watched[i] )) break;
+    if (i == ARRAY_SIZE(watched)) return;
+    /* ours live under <drive>:\windows (system32, syswow64, sysx64).  Only that top-level
+     * folder counts, so a game installed under ...\Windows\... is still reported. */
+    p = path;
+    if (len >= 4 && !wcsncmp( p, L"\\??\\", 4 )) p += 4;
+    if (p + 11 <= path + len && p[1] == ':' && !wcsnicmp( p + 2, L"\\windows\\", 9 )) return;
+    if (logged[i]) return;
+    logged[i] = TRUE;
+    ERR( "[gamedir-dll] %s was loaded from the game's folder instead of Madeira's own %s "
+         "(a mod, ReShade or an old wrapper next to the game?)\n",
+         debugstr_us( nt_name ), debugstr_w( watched[i] ) );
+}
+
 /***********************************************************************
  *	load_dll  (internal)
  *
@@ -4692,7 +4740,10 @@ static NTSTATUS load_dll( const WCHAR *load_path, const WCHAR *libname, DWORD fl
 
 done:
     if (nts == STATUS_SUCCESS)
+    {
         TRACE("Loaded module %s at %p\n", debugstr_us(&nt_name), (*pwm)->ldr.DllBase);
+        madeira_log_gamedir_override( &nt_name );
+    }
     else
     {
         /* iOS-Madeira ml336: NAME THE DLL THAT ISN'T THERE.
