@@ -45,6 +45,8 @@ extern const WCHAR system_dir[];
 
 static const BOOL is_win64 = (sizeof(void *) > sizeof(int));
 extern BOOL is_wow64;
+/* madeira [machine-query], process.c: log-only, once per slot */
+extern void madeira_log_machine_query( unsigned int slot, const char *api, USHORT asked, USHORT answer, DWORD extra );
 
 static inline BOOL set_ntstatus( NTSTATUS status )
 {
