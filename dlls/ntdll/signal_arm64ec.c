@@ -3508,9 +3508,82 @@ static BOOL ios_x64_identity(void)
     return ios_x64id_mode == 2;
 }
 
+/* is_bad_write_ptr() implementation is copied from kernel32. */
+static LONG WINAPI badptr_handler( EXCEPTION_POINTERS *eptr )
+{
+    EXCEPTION_RECORD *rec = eptr->ExceptionRecord;
+
+    if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION) return EXCEPTION_EXECUTE_HANDLER;
+    if (rec->ExceptionCode == STATUS_STACK_OVERFLOW)
+    {
+        /* restore stack guard page */
+        void *addr = (char *)NtCurrentTeb()->DeallocationStack + page_size;
+        SIZE_T size = (char *)rec - (char *)addr;
+        ULONG old_prot;
+        NtProtectVirtualMemory( GetCurrentProcess(), &addr, &size, PAGE_GUARD|PAGE_READWRITE, &old_prot );
+        return EXCEPTION_EXECUTE_HANDLER;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static BOOL is_bad_write_ptr( LPVOID ptr, UINT_PTR size )
+{
+    if (!size) return FALSE;  /* handle 0 size case w/o reference */
+    if (!ptr) return TRUE;
+    __TRY
+    {
+        volatile char *p = ptr;
+        UINT_PTR count = size;
+
+        while (count > page_size)
+        {
+            *p |= 0;
+            p += page_size;
+            count -= page_size;
+        }
+        p[0] |= 0;
+        p[count - 1] |= 0;
+    }
+    __EXCEPT( badptr_handler )
+    {
+        TRACE("%p caused page fault during write\n", ptr);
+        return TRUE;
+    }
+    __ENDTRY
+    return FALSE;
+}
+
+/* Madeira (fwtable-touch): the Proton change above is OFF unless MADEIRA_FWTABLE_TOUCH=1
+ * is in the game's own config. */
+static BOOL madeira_fwtable_touch(void)
+{
+    static int cached = -1;
+
+    if (cached < 0)
+    {
+        WCHAR buf[4];
+        UNICODE_STRING name = RTL_CONSTANT_STRING( L"MADEIRA_FWTABLE_TOUCH" );
+        UNICODE_STRING value = { 0, sizeof(buf), buf };
+
+        cached = (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) &&
+                  value.Length == sizeof(WCHAR) && buf[0] == '1');
+        if (cached) ERR( "[fwtable-touch] MADEIRA_FWTABLE_TOUCH=1: firmware table buffer is checked before the call\n" );
+    }
+    return cached;
+}
+
 NTSTATUS SYSCALL_API NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class, void *info, ULONG size, ULONG *ret_size )
 {
-    NTSTATUS status = syscall_NtQuerySystemInformation( class, info, size, ret_size );
+    NTSTATUS status;
+
+    if (class == SystemFirmwareTableInformation && info && size && madeira_fwtable_touch() &&
+        is_bad_write_ptr( info, size ))
+    {
+        ERR( "[fwtable-touch] buffer %p size %lu not writable: STATUS_ACCESS_VIOLATION\n", info, size );
+        return STATUS_ACCESS_VIOLATION;
+    }
+
+    status = syscall_NtQuerySystemInformation( class, info, size, ret_size );
 
     if (!status && class == SystemCpuInformation && pUpdateProcessorInformation) pUpdateProcessorInformation( info );
     if (!status && class == SystemEmulationProcessorInformation && pUpdateProcessorInformation &&
