@@ -8840,21 +8840,74 @@ static void madeira_record_fullsync( int fd, const char *path, const char *why, 
     }
 }
 
+/* record-readback: after a Steam record was written (close of a writable handle, or a rename), read it
+ * back twice, once through the cache and once with caching off, and log size, NUL count and a hash of
+ * each. Log only: nothing is repaired. Off unless MADEIRA_RECORD_READBACK=1. */
+static int madeira_readback_once( const char *path, int nocache, unsigned long long *size,
+                                  unsigned long long *nul, unsigned int *hash )
+{
+    unsigned char buf[16384];
+    ssize_t n;
+    int fd = open( path, O_RDONLY );
+
+    *size = *nul = 0;
+    *hash = 2166136261u;  /* FNV-1a */
+    if (fd == -1) return errno ? errno : -1;
+#ifdef F_NOCACHE
+    if (nocache) fcntl( fd, F_NOCACHE, 1 );
+#else
+    (void)nocache;
+#endif
+    while (*size < 4 * 1024 * 1024 && (n = read( fd, buf, sizeof(buf) )) > 0)
+    {
+        ssize_t i;
+        for (i = 0; i < n; i++)
+        {
+            if (!buf[i]) (*nul)++;
+            *hash = (*hash ^ buf[i]) * 16777619u;
+        }
+        *size += n;
+    }
+    close( fd );
+    return 0;
+}
+
+static void madeira_record_readback( const char *path, const char *why )
+{
+    unsigned long long size1, nul1, size2, nul2;
+    unsigned int hash1, hash2;
+    int err1 = madeira_readback_once( path, 0, &size1, &nul1, &hash1 );
+    int err2 = madeira_readback_once( path, 1, &size2, &nul2, &hash2 );
+    const char *verdict = "OK";
+
+    if (err1 || err2) verdict = "BAD: cannot open";
+    else if (!size1 || !size2) verdict = "BAD: empty";
+    else if (nul1 || nul2) verdict = "BAD: NUL bytes";
+    else if (size1 != size2 || hash1 != hash2) verdict = "BAD: cached and uncached differ";
+
+    dprintf( 2, "[record-readback] %s %s: cached size %llu nul %llu hash %08x err %d | "
+             "uncached size %llu nul %llu hash %08x err %d | %s\n",
+             why, path, size1, nul1, hash1, err1, size2, nul2, hash2, err2, verdict );
+}
+
 /* called at flush, at close (client fd, after the server closed the handle) and after a rename */
 void madeira_record_event( int fd, const char *why )
 {
-    static int fullsync = -1;
+    static int fullsync = -1, readback = -1;
     char path[MAXPATHLEN];
     int is_close = !strcmp( why, "close" );
     int is_rename = !strcmp( why, "rename" );
 
-    if (!madeira_record_switch( "MADEIRA_RECORD_FULLSYNC", &fullsync )) return;
+    madeira_record_switch( "MADEIRA_RECORD_FULLSYNC", &fullsync );
+    madeira_record_switch( "MADEIRA_RECORD_READBACK", &readback );
+    if (!fullsync && !readback) return;
     if (fd == -1) return;
     if (is_close && (fcntl( fd, F_GETFL ) & O_ACCMODE) == O_RDONLY) return;
     if (!madeira_fd_path( fd, path, sizeof(path) )) return;
     if (!madeira_is_record_name( path )) return;
 
     if (fullsync) madeira_record_fullsync( fd, path, why, is_rename );
+    if (readback && (is_close || is_rename)) madeira_record_readback( path, why );
 }
 /* ---- madeira record-fullsync end ---- */
 
