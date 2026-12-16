@@ -4637,7 +4637,7 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
  * loaded instead of ours (DXMT, our dinput), silently.  Name it once per DLL,
  * with its path, so a log shows it.  Loading is not changed.  (The xinput names
  * only fire with MADEIRA_NATIVE_XINPUT=1; otherwise they are forced to system32.)
- * env MADEIRA_GAMEDIR_DLL_LOG=0 turns the line off.  Runs under the loader lock. */
+ * off unless env MADEIRA_GAMEDIR_DLL_LOG=1.  Runs under the loader lock. */
 static void madeira_log_gamedir_override( const UNICODE_STRING *nt_name )
 {
     static const WCHAR *const watched[] =
