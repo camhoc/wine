@@ -809,7 +809,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetHandleInformation( HANDLE handle, DWORD *flags 
 }
 
 
-/* madeira [machine-query] (LOG ONLY; env MADEIRA_MACHINE_QUERY_LOG = 0 turns it off).
+/* madeira [machine-query] (LOG ONLY; off unless env MADEIRA_MACHINE_QUERY_LOG = 1).
  *
  * The host is ARM64.  A launcher can pick the ARM64 build of a game (which cannot
  * run here) when Windows tells it the machine is ARM64 or that ARM64 programs can
@@ -829,7 +829,7 @@ static BOOL machine_query_log_on(void)
         DWORD len = GetEnvironmentVariableW( L"MADEIRA_MACHINE_QUERY_LOG", buf, ARRAY_SIZE(buf) );
 
         SetLastError( err );
-        value = (len == 1 && buf[0] == '0') ? 1 : 2;
+        value = (len == 1 && buf[0] == '1') ? 2 : 1;
         mode = value;
     }
     return value == 2;
