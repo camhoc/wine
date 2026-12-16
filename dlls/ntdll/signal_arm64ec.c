@@ -1280,14 +1280,14 @@ DEFINE_SYSCALL(NtOpenKeyedEvent, (HANDLE *handle, ACCESS_MASK access, const OBJE
 DEFINE_WRAPPED_SYSCALL(NtOpenMutant, (HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr))
 DEFINE_SYSCALL(NtOpenPrivateNamespace, (HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr, const OBJECT_BOUNDARY_DESCRIPTOR *boundary_descriptor))
 DEFINE_SYSCALL(NtOpenProcess, (HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr, const CLIENT_ID *id))
-DEFINE_SYSCALL(NtOpenProcessToken, (HANDLE process, DWORD access, HANDLE *handle))
-DEFINE_SYSCALL(NtOpenProcessTokenEx, (HANDLE process, DWORD access, DWORD attributes, HANDLE *handle))
+DEFINE_WRAPPED_SYSCALL(NtOpenProcessToken, (HANDLE process, DWORD access, HANDLE *handle))
+DEFINE_WRAPPED_SYSCALL(NtOpenProcessTokenEx, (HANDLE process, DWORD access, DWORD attributes, HANDLE *handle))
 DEFINE_WRAPPED_SYSCALL(NtOpenSection, (HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr))
 DEFINE_SYSCALL(NtOpenSemaphore, (HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr))
 DEFINE_SYSCALL(NtOpenSymbolicLinkObject, (HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr))
 DEFINE_SYSCALL(NtOpenThread, (HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr, const CLIENT_ID *id))
-DEFINE_SYSCALL(NtOpenThreadToken, (HANDLE thread, DWORD access, BOOLEAN self, HANDLE *handle))
-DEFINE_SYSCALL(NtOpenThreadTokenEx, (HANDLE thread, DWORD access, BOOLEAN self, DWORD attributes, HANDLE *handle))
+DEFINE_WRAPPED_SYSCALL(NtOpenThreadToken, (HANDLE thread, DWORD access, BOOLEAN self, HANDLE *handle))
+DEFINE_WRAPPED_SYSCALL(NtOpenThreadTokenEx, (HANDLE thread, DWORD access, BOOLEAN self, DWORD attributes, HANDLE *handle))
 DEFINE_SYSCALL(NtOpenTimer, (HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr))
 DEFINE_SYSCALL(NtPowerInformation, (POWER_INFORMATION_LEVEL level, void *input, ULONG in_size, void *output, ULONG out_size))
 DEFINE_SYSCALL(NtPrivilegeCheck, (HANDLE token, PRIVILEGE_SET *privs, BOOLEAN *res))
@@ -3332,6 +3332,137 @@ NTSTATUS SYSCALL_API NtMapViewOfSectionEx( HANDLE handle, HANDLE process, PVOID 
     return status;
 }
 
+/* [mcd-guards] Minecraft Dungeons (Steam 1672970). Ported from zeolsas's willfaust/Madeira PR #677
+ * (ntdll.patch; Wine is LGPL-2.1+), adapted to this tree and made OPT-IN: it does nothing unless the
+ * game's own config has env.MADEIRA_MCD_FIXES = 1 and the process is Dungeons-Win64-Shipping.exe.
+ * env.MADEIRA_MCD_TOKEN_GUARD / _PROTECT_GUARD / _GUEST_RESULT = 0 turn a single piece off.
+ * Off line: env.MADEIRA_MCD_FIXES = 0 (or no line). NOT device-tested. */
+BOOL mcd_enabled( const WCHAR *option )
+{
+    static const WCHAR name[] = L"Dungeons-Win64-Shipping.exe";
+    static LONG exe_match;   /* 0 not checked, 1 other process, 2 Dungeons-Win64-Shipping.exe */
+    PEB *peb = NtCurrentTeb()->Peb;
+    UNICODE_STRING var, val;
+    WCHAR buf[2];
+
+    if (exe_match != 1)
+    {
+        const UNICODE_STRING *path;
+        unsigned int len, start, i;
+        BOOL ok = TRUE;
+
+        if (!peb || !peb->ProcessParameters) return FALSE;
+        if (!exe_match)
+        {
+            path = &peb->ProcessParameters->ImagePathName;
+            len = path->Length / sizeof(WCHAR);
+            if (!path->Buffer || len < ARRAY_SIZE(name)-1) ok = FALSE;
+            else
+            {
+                start = len - (ARRAY_SIZE(name)-1);
+                if (start && path->Buffer[start-1] != '\\' && path->Buffer[start-1] != '/') ok = FALSE;
+                for (i = 0; ok && i < ARRAY_SIZE(name)-1; ++i)
+                {
+                    WCHAR a = path->Buffer[start+i], b = name[i];
+                    if (a >= 'A' && a <= 'Z') a += 'a'-'A';
+                    if (b >= 'A' && b <= 'Z') b += 'a'-'A';
+                    if (a != b) ok = FALSE;
+                }
+            }
+            exe_match = ok ? 2 : 1;
+        }
+        if (exe_match != 2) return FALSE;
+    }
+    if (!peb->ProcessParameters->Environment) return FALSE;
+    /* master switch: must be exactly "1" */
+    RtlInitUnicodeString( &var, L"MADEIRA_MCD_FIXES" );
+    val.Buffer = buf; val.Length = 0; val.MaximumLength = sizeof(buf);
+    if (RtlQueryEnvironmentVariable_U( peb->ProcessParameters->Environment, &var, &val ) ||
+        val.Length != sizeof(WCHAR) || buf[0] != '1') return FALSE;
+    if (option)
+    {
+        RtlInitUnicodeString( &var, option );
+        val.Length = 0;
+        if (!RtlQueryEnvironmentVariable_U( peb->ProcessParameters->Environment, &var, &val ) &&
+            val.Length == sizeof(WCHAR) && buf[0] == '0') return FALSE;
+    }
+    {
+        static LONG announced;
+        if (!announced) { announced = 1; ERR( "[mcd-guards] on rev=mcd-ntdll-guards\n" ); }
+    }
+    return TRUE;
+}
+
+/* The Madeira self-read validates its destination and performs the actual copy
+ * under Wine's syscall fault guard. Keep the original server operation and
+ * never hand an untrusted output address to its unguarded initial store. */
+static NTSTATUS mcd_copy_handle( HANDLE *out, HANDLE value )
+{
+    SIZE_T copied = 0;
+    NTSTATUS status = NtReadVirtualMemory( NtCurrentProcess(), &value, out, sizeof(value), &copied );
+    if (!status && copied == sizeof(value)) return STATUS_SUCCESS;
+    return STATUS_ACCESS_VIOLATION;
+}
+
+static NTSTATUS mcd_open_token( HANDLE thread, DWORD access, BOOLEAN self, DWORD attrs,
+                                HANDLE *out, BOOL extended )
+{
+    HANDLE opened = NULL;
+    NTSTATUS status;
+
+    if (!mcd_enabled( L"MADEIRA_MCD_TOKEN_GUARD" ))
+        return extended ? syscall_NtOpenThreadTokenEx( thread, access, self, attrs, out )
+                        : syscall_NtOpenThreadToken( thread, access, self, out );
+    status = mcd_copy_handle( out, NULL );
+    if (status) return status;
+    status = extended ? syscall_NtOpenThreadTokenEx( thread, access, self, attrs, &opened )
+                      : syscall_NtOpenThreadToken( thread, access, self, &opened );
+    if (status) return status;
+    status = mcd_copy_handle( out, opened );
+    if (status && opened) syscall_NtClose( opened );
+    return status;
+}
+
+static NTSTATUS mcd_open_process_token( HANDLE process, DWORD access, DWORD attrs,
+                                        HANDLE *out, BOOL extended )
+{
+    HANDLE opened = NULL;
+    NTSTATUS status;
+
+    if (!mcd_enabled( L"MADEIRA_MCD_TOKEN_GUARD" ))
+        return extended ? syscall_NtOpenProcessTokenEx( process, access, attrs, out )
+                        : syscall_NtOpenProcessToken( process, access, out );
+    status = mcd_copy_handle( out, NULL );
+    if (status) return status;
+    status = extended ? syscall_NtOpenProcessTokenEx( process, access, attrs, &opened )
+                      : syscall_NtOpenProcessToken( process, access, &opened );
+    if (status) return status;
+    status = mcd_copy_handle( out, opened );
+    if (status && opened) syscall_NtClose( opened );
+    return status;
+}
+
+NTSTATUS SYSCALL_API NtOpenProcessToken( HANDLE process, DWORD access, HANDLE *out )
+{
+    return mcd_open_process_token( process, access, 0, out, FALSE );
+}
+
+NTSTATUS SYSCALL_API NtOpenProcessTokenEx( HANDLE process, DWORD access, DWORD attrs, HANDLE *out )
+{
+    return mcd_open_process_token( process, access, attrs, out, TRUE );
+}
+
+NTSTATUS SYSCALL_API NtOpenThreadToken( HANDLE thread, DWORD access, BOOLEAN self, HANDLE *out )
+{
+    return mcd_open_token( thread, access, self, 0, out, FALSE );
+}
+
+NTSTATUS SYSCALL_API NtOpenThreadTokenEx( HANDLE thread, DWORD access, BOOLEAN self, DWORD attrs, HANDLE *out )
+{
+    return mcd_open_token( thread, access, self, attrs, out, TRUE );
+}
+
+
 /* iOS-Madeira ml206: shared guard for ALL THREE NotifyMemoryProtect paths.
  *
  * A protect spanning >= 1GB is never a code-permission change; it is an allocator managing
@@ -3359,8 +3490,8 @@ static BOOL ios_bulk_protect_suppressed( const char *via, void *addr, SIZE_T siz
     return TRUE;
 }
 
-NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr,
-                                             ULONG new_prot, ULONG *old_prot )
+static NTSTATUS mcd_protect_impl( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr,
+                                  ULONG new_prot, ULONG *old_prot )
 {
     BOOL is_current = RtlIsCurrentProcess( process );
     NTSTATUS status;
@@ -3470,6 +3601,55 @@ NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SI
         pNotifyMemoryProtect( *addr_ptr, *size_ptr, new_prot, TRUE, status );
 
     leave_syscall_callback();
+    return status;
+}
+
+/* [mcd-guards] Minecraft Dungeons, opt-in (see mcd_enabled). The original protect sequence and its
+ * FEX notifications run unchanged; only the write of the previous protection to the caller's
+ * old_prot goes through the guarded self-copy. An error after the protection has changed never
+ * retries the syscall. Slot-specific store: limited to the observed output RVA 0x4f020c5 of the tested
+ * game version (may move with game updates), requires a matching readback. */
+static BOOL DECLSPEC_NOINLINE mcd_guest_result( void *out, ULONG value )
+{
+    ULONG observed = ~value;
+    __TRY
+    {
+        typedef ULONG unaligned_word __attribute__((aligned(1),may_alias));
+        volatile unaligned_word *slot = out;
+        *slot = value;
+        observed = *slot;
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        return FALSE;
+    }
+    __ENDTRY
+    return observed == value;
+}
+
+NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr,
+                                             ULONG new_prot, ULONG *old_prot )
+{
+    ULONG previous = ~0u;
+    NTSTATUS status, copy;
+    SIZE_T done = 0;
+
+    if (!mcd_enabled( L"MADEIRA_MCD_PROTECT_GUARD" ) || !RtlIsCurrentProcess( process ))
+        return mcd_protect_impl( process, addr_ptr, size_ptr, new_prot, old_prot );
+
+    if (!old_prot) return STATUS_ACCESS_VIOLATION;
+    status = mcd_protect_impl( process, addr_ptr, size_ptr, new_prot, &previous );
+    /* Some early errors leave the output untouched. */
+    if (status && previous == ~0u) return status;
+    copy = NtReadVirtualMemory( NtCurrentProcess(), &previous, old_prot, sizeof(previous), &done );
+    if (copy || done != sizeof(previous))
+    {
+        if (!status && copy == STATUS_ACCESS_VIOLATION && !done &&
+            (ULONG_PTR)old_prot - (ULONG_PTR)NtCurrentTeb()->Peb->ImageBaseAddress == 0x4f020c5 &&
+            mcd_enabled( L"MADEIRA_MCD_GUEST_RESULT" ) && mcd_guest_result( old_prot, previous ))
+            return status;
+        return status ? status : STATUS_ACCESS_VIOLATION;
+    }
     return status;
 }
 

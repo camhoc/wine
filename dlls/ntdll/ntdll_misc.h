@@ -219,5 +219,8 @@ extern LONG ios_po_mode;   /* 0 not read, 1 off, 2 on */
 extern void ios_po_heap( ULONG op, void *heap, SIZE_T size, void *ptr, void *caller );
 #endif
 extern void ios_xp_nt_init(void);
+#ifdef __arm64ec__
+extern BOOL mcd_enabled( const WCHAR *option );   /* [mcd-guards] opt-in, Minecraft Dungeons only */
+#endif
 
 #endif

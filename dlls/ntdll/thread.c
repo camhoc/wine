@@ -182,6 +182,28 @@ int __cdecl __wine_dbg_output( const char *str )
     const char *end = strrchr( str, '\n' );
     int ret = 0;
 
+#ifdef __arm64ec__
+    /* Dungeons: DXMT can print a complete draw summary larger than the
+     * TEB line buffer. Stream it without appending past the buffer. Never
+     * change the TEB layout or the original handling of other messages. */
+    if (end && info->out_pos < sizeof(info->output) &&
+        end + 1 - str >= sizeof(info->output) - info->out_pos &&
+        end + 1 - str <= 65536 && strstr(str, "[draw-cost]") && mcd_enabled( L"MADEIRA_MCD_DRAW_LOG" ))
+    {
+        size_t count = end + 1 - str, off = 0;
+        if (info->out_pos) __wine_dbg_write(info->output, info->out_pos);
+        info->out_pos = 0;
+        while (off < count)
+        {
+            unsigned int part = min(count - off, sizeof(info->output) - 1);
+            __wine_dbg_write(str + off, part);
+            off += part;
+        }
+        ret = count;
+        str = end + 1;
+        end = NULL;
+    }
+#endif
     if (end)
     {
         ret += append_output( info, str, end + 1 - str );
