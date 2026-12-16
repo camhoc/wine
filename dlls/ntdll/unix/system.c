@@ -4836,6 +4836,29 @@ static BOOL apple_tsc_mhz_on(void)
 }
 #endif
 
+#if defined(__APPLE__)
+/* MADEIRA cpu-mhz-tsc: Apple silicon has no hw.cpufrequency, so ProcessorInformation fell back to a
+ * canned 1000 MHz, while the registry's ~MHz (server_ios.c, hw-registry) and the clock x86 code
+ * measures with RDTSC are FEX's TSC rate: CNTFRQ_EL0 doubled until it reaches 1 GHz (SmallTSCScale,
+ * 24 MHz -> 1536 MHz). Copy protection that compares those clocks (MetalSharp Wine reports this for
+ * Overwatch's loader; their finding, not checked here) saw different answers. Report the TSC rate
+ * here too, computed the same way as hw_registry_ios.h. Only used when the sysctl fails.
+ * MADEIRA_CPU_MHZ_TSC=0 keeps the canned value. */
+static unsigned long long madeira_tsc_mhz( unsigned long long fallback )
+{
+    const char *env = getenv( "MADEIRA_CPU_MHZ_TSC" );
+    unsigned long long hz = 0;
+
+    if (env && env[0] == '0' && !env[1]) return fallback;
+#ifdef __aarch64__
+    __asm__ volatile( "mrs %0, CNTFRQ_EL0" : "=r" (hz) );
+#endif
+    if (!hz) return fallback;
+    while (hz < 1000000000ull) hz <<= 1;
+    return hz / 1000000;
+}
+#endif
+
 /******************************************************************************
  *              NtPowerInformation  (NTDLL.@)
  */
@@ -4996,7 +5019,7 @@ NTSTATUS WINAPI NtPowerInformation( POWER_INFORMATION_LEVEL level, void *input, 
             }
 #endif
             else
-                currentMhz = cannedMHz;
+                currentMhz = madeira_tsc_mhz( cannedMHz );
 
             valSize = sizeof(maxMhz);
             if (!sysctlbyname("hw.cpufrequency_max", &maxMhz, &valSize, NULL, 0))
