@@ -3819,6 +3819,56 @@ NTSTATUS SYSCALL_API NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
     return status;
 }
 
+/* madeira [ec-ctx-keep-native] (env MADEIRA_EC_CTX_KEEP_NATIVE = 1 turns it on; unset or 0 = off). rev=ec-ctx-keep-native-1.
+ *
+ * Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine patch 0367 "ntdll: Keep a thread's
+ * native registers when its x64 context is written back" (Dec 15 2026, https://github.com/metalsharp/MetalSharp-Wine,
+ * patches/wine/0367-*.patch). Wine code, LGPL-2.1-or-later (Wine's licence); ported for Madeira by camhawk.
+ *
+ * An x64 context has no room for x13, x14, x23, x24, x28 and v16-v31, so context_x64_to_arm() zeroes them and
+ * NtSetContextThread cleared them in the target thread. ARM64EC code doesn't use them, but FEX does on its way
+ * between x64 and native code: a thread suspended there whose context was read and written back unchanged
+ * (SuspendThread + GetThreadContext + SetThreadContext, as anti-tamper, debuggers and some GCs do) crashed as soon
+ * as it went on. With the switch on they are taken from the thread's current context, unless the new context moves
+ * the thread elsewhere (a different Pc). */
+static BOOL ios_ctx_keep_native(void)
+{
+    static LONG mode;  /* 0 not read yet, 1 off, 2 on */
+
+    if (!mode)
+    {
+        UNICODE_STRING var, value;
+        WCHAR buffer[2];
+
+        RtlInitUnicodeString( &var, L"MADEIRA_EC_CTX_KEEP_NATIVE" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        mode = (!RtlQueryEnvironmentVariable_U( NULL, &var, &value ) &&
+                value.Length == sizeof(WCHAR) && buffer[0] == '1') ? 2 : 1;
+        if (mode == 2) ERR( "[ec-ctx-keep-native] rev=ec-ctx-keep-native-1 on\n" );
+    }
+    return mode == 2;
+}
+
+static void ios_keep_native_registers( HANDLE handle, ARM64_NT_CONTEXT *arm_ctx )
+{
+    static LONG kept;
+    ARM64_NT_CONTEXT cur = { .ContextFlags = CONTEXT_ARM64_FULL };
+
+    if (!ios_ctx_keep_native()) return;
+    if (handle == GetCurrentThread()) return;
+    if (syscall_NtGetContextThread( handle, &cur )) return;
+    if ((arm_ctx->ContextFlags & CONTEXT_ARM64_CONTROL) == CONTEXT_ARM64_CONTROL && arm_ctx->Pc != cur.Pc) return;
+    arm_ctx->X13 = cur.X13;
+    arm_ctx->X14 = cur.X14;
+    arm_ctx->X23 = cur.X23;
+    arm_ctx->X24 = cur.X24;
+    arm_ctx->X28 = cur.X28;
+    memcpy( arm_ctx->V + 16, cur.V + 16, 16 * sizeof(cur.V[0]) );
+    if (InterlockedIncrement( &kept ) <= 16) ERR( "[ec-ctx-keep-native] kept native registers of thread handle %p pc %I64x\n", handle, cur.Pc );
+}
+
 NTSTATUS SYSCALL_API NtSetContextThread( HANDLE handle, const CONTEXT *context )
 {
     ARM64_NT_CONTEXT arm_ctx;
@@ -3839,6 +3889,7 @@ NTSTATUS SYSCALL_API NtSetContextThread( HANDLE handle, const CONTEXT *context )
     if ((context->ContextFlags & CONTEXT_AMD64_CONTROL) == CONTEXT_AMD64_CONTROL && ios_df_enabled() &&
         ios_dr_is_self( handle ))
         ios_df_stash( context );     /* madeira [df-ctx] */
+    ios_keep_native_registers( handle, &arm_ctx );
     return syscall_NtSetContextThread( handle, &arm_ctx );
 }
 
