@@ -586,6 +586,44 @@ static HANDLE get_admin_token(void)
     return linked.LinkedToken;
 }
 
+/* madeira [msi-ca-wait] (env MADEIRA_MSI_CA_WAIT_PROC = 1 turns it on; unset or 0 = off). rev=msi-ca-wait-1.
+ * msiexec64-bundle: custom_start_server() starts system32\msiexec.exe -Embedding and then waits in ConnectNamedPipe()
+ * for it with no limit. When that program cannot start (0xc0000135 when this build has no 64-bit msiexec.exe: s&box's
+ * dotnet-runtime-win-x64 setup waited 601 s, player log Dec 16 2026) nobody ever connects and the installer hangs
+ * forever. With the switch on, the wait also ends when the server process ends, and the custom action fails with
+ * ERROR_INSTALL_FAILURE instead. ConnectNamedPipe runs in a helper thread (the pipe is not an overlapped one, and the
+ * other pipe calls in this file are synchronous). A thread left waiting on a pipe nobody connects to is not freed. */
+struct ca_connect
+{
+    HANDLE pipe;
+    BOOL ok;
+    DWORD err;
+};
+
+static DWORD WINAPI ca_connect_thread(void *arg)
+{
+    struct ca_connect *c = arg;
+
+    c->ok = ConnectNamedPipe(c->pipe, NULL);
+    c->err = c->ok ? 0 : GetLastError();
+    return 0;
+}
+
+static BOOL ca_wait_proc_on(void)
+{
+    static LONG mode;  /* 0 not read yet, 1 off, 2 on */
+
+    if (!mode)
+    {
+        WCHAR buffer[2];
+        DWORD len = GetEnvironmentVariableW(L"MADEIRA_MSI_CA_WAIT_PROC", buffer, ARRAY_SIZE(buffer));
+
+        mode = (len == 1 && buffer[0] == '1') ? 2 : 1;
+        if (mode == 2) ERR("[msi-ca-wait] rev=msi-ca-wait-1 on\n");
+    }
+    return mode == 2;
+}
+
 static DWORD custom_start_server(MSIPACKAGE *package, DWORD arch, USHORT machine)
 {
     WCHAR path[MAX_PATH], cmdline[MAX_PATH + 23], buffer[24];
@@ -654,6 +692,54 @@ static DWORD custom_start_server(MSIPACKAGE *package, DWORD arch, USHORT machine
     {
         package->custom_server_64_process = pi.hProcess;
         package->custom_server_64_pipe = pipe;
+    }
+
+    if (ca_wait_proc_on() && !pi.hProcess)
+    {
+        ERR("[msi-ca-wait] the custom action server could not be started (%s bit, error %lu): custom action fails\n",
+            arch == SCS_32BIT_BINARY ? "32" : "64", GetLastError());
+        if (arch == SCS_32BIT_BINARY) package->custom_server_32_pipe = NULL;
+        else package->custom_server_64_pipe = NULL;
+        return ERROR_INSTALL_FAILURE;
+    }
+    if (ca_wait_proc_on() && pi.hProcess)
+    {
+        struct ca_connect *c = calloc(1, sizeof(*c));
+        HANDLE thread = NULL;
+
+        if (c)
+        {
+            c->pipe = pipe;
+            thread = CreateThread(NULL, 0, ca_connect_thread, c, 0, NULL);
+        }
+        if (thread)
+        {
+            HANDLE waits[2] = { thread, pi.hProcess };
+            DWORD r = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+
+            if (r == WAIT_OBJECT_0 + 1 && WaitForSingleObject(thread, 0) != WAIT_OBJECT_0)
+            {
+                DWORD code = 0;
+
+                GetExitCodeProcess(pi.hProcess, &code);
+                ERR("[msi-ca-wait] the custom action server (%s bit) ended with %#lx before it connected: custom action fails\n",
+                    arch == SCS_32BIT_BINARY ? "32" : "64", code);
+                CloseHandle(thread);   /* c and the waiting thread are left as they are */
+                CloseHandle(pi.hProcess);
+                if (arch == SCS_32BIT_BINARY) { package->custom_server_32_process = NULL; package->custom_server_32_pipe = NULL; }
+                else { package->custom_server_64_process = NULL; package->custom_server_64_pipe = NULL; }
+                return ERROR_INSTALL_FAILURE;
+            }
+            CloseHandle(thread);
+            if (!c->ok)
+            {
+                ERR("failed to connect to custom action server: %lu\n", c->err);
+                return c->err;
+            }
+            free(c);
+            return ERROR_SUCCESS;
+        }
+        free(c);   /* no thread: the plain wait below */
     }
 
     if (!ConnectNamedPipe(pipe, NULL))
@@ -836,7 +922,11 @@ static custom_action_info *do_msidbCustomActionTypeDll(
         return NULL;
     }
 
-    custom_start_server(package, info->arch, machine);
+    if (custom_start_server(package, info->arch, machine) == ERROR_INSTALL_FAILURE && ca_wait_proc_on())
+    {
+        free_custom_action_data( info );   /* madeira [msi-ca-wait]: its server ended before it connected */
+        return NULL;
+    }
 
     info->handle = CreateThread(NULL, 0, custom_client_thread, info, 0, NULL);
     if (!info->handle)
