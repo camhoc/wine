@@ -295,6 +295,24 @@ static BOOL start_scm_on_demand(void)
     if (!len || len >= ARRAY_SIZE(dir)) return FALSE;
     lstrcpyW( path, dir );
     lstrcatW( path, L"\\services.exe" );
+    /* iOS-Madeira: env.MADEIRA_SCM_WOW64_NATIVE (default off; 1 = on, per game).
+     * In a 32-bit (WoW64) process the path above is redirected to syswow64\services.exe, which the
+     * i386 farm does not have ("wine: failed to start L"C:\\windows\\syswow64\\services.exe": c0000135",
+     * then "[scm-demand] ... failed, error 126"). The service manager is a 64-bit program: start it
+     * through sysnative, which ntdll maps to system32 even under redirection. */
+    {
+        BOOL is_wow64 = FALSE;
+        WCHAR on[4], win[MAX_PATH];
+        UINT wlen;
+        if (GetEnvironmentVariableW( L"MADEIRA_SCM_WOW64_NATIVE", on, ARRAY_SIZE(on) ) && on[0] == '1' &&
+            IsWow64Process( GetCurrentProcess(), &is_wow64 ) && is_wow64 &&
+            (wlen = GetWindowsDirectoryW( win, ARRAY_SIZE(win) )) && wlen < ARRAY_SIZE(win) - 32)
+        {
+            lstrcpyW( path, win );
+            lstrcatW( path, L"\\sysnative\\services.exe" );
+            ERR( "[scm-wow64] 32-bit caller: starting the 64-bit service manager %s\n", debugstr_w(path) );
+        }
+    }
     if (!CreateProcessW( path, NULL, NULL, NULL, FALSE, DETACHED_PROCESS, NULL, dir, &si, &pi ))
     {
         ERR( "[scm-demand] no service manager running; starting %s failed, error %lu\n", debugstr_w(path), GetLastError() );
