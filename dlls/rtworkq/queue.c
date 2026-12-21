@@ -26,6 +26,19 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(mfplat);
 
+/* wine12rc2-fixes (Madeira, Dec 21 2026): upstream Wine 12.0-rc2 commits on 11.22, picked by emrah1818/madeira-wine.
+ * env MADEIRA_WINE12_FIXES = 1 turns them on (default off; a game's own list turns it on). Off = 11.22 behaviour. */
+static BOOL madeira_wine12_fixes(void)
+{
+    static int cached = -1;
+    if (cached < 0)
+    {
+        WCHAR flag[4];
+        cached = GetEnvironmentVariableW( L"MADEIRA_WINE12_FIXES", flag, ARRAY_SIZE(flag) ) == 1 && flag[0] == '1';
+    }
+    return cached;
+}
+
 #define FIRST_USER_QUEUE_HANDLE 5
 #define MAX_USER_QUEUE_HANDLES 124
 
@@ -609,6 +622,8 @@ static struct work_item * alloc_work_item(struct queue *queue, LONG priority, IR
     struct work_item *item;
 
     item = calloc(1, sizeof(*item));
+    if (!item && madeira_wine12_fixes())
+        return NULL;
 
     item->IUnknown_iface.lpVtbl = &work_item_vtbl;
     item->result = result;
@@ -1211,6 +1226,8 @@ static HRESULT create_async_result(IUnknown *object, IRtwqAsyncCallback *callbac
     if (!out)
         return E_INVALIDARG;
 
+    if (madeira_wine12_fixes()) *out = NULL;
+
     if (!(result = async_result_cache_pop()))
     {
         if (!(result = calloc(1, sizeof(*result))))
@@ -1482,8 +1499,9 @@ HRESULT WINAPI RtwqAddPeriodicCallback(RTWQPERIODICCALLBACK callback, IUnknown *
 
     /* Same period MFGetTimerPeriodicity() returns. */
     hr = queue_submit_timer(queue, result, 0, 10, key ? &workitem_key : NULL);
-
     IRtwqAsyncResult_Release(result);
+    if (FAILED(hr) && madeira_wine12_fixes())
+        return hr;
 
     if (key)
         *key = workitem_key;

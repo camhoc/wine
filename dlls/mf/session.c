@@ -40,6 +40,19 @@ DEFINE_GUID(_MF_TOPONODE_IMFActivate, 0x33706f4a, 0x309a, 0x49be, 0xa8, 0xdd, 0x
 
 WINE_DEFAULT_DEBUG_CHANNEL(mfplat);
 
+/* wine12rc2-fixes (Madeira, Dec 21 2026): upstream Wine 12.0-rc2 commits on 11.22, picked by emrah1818/madeira-wine.
+ * env MADEIRA_WINE12_FIXES = 1 turns them on (default off; a game's own list turns it on). Off = 11.22 behaviour. */
+static BOOL madeira_wine12_fixes(void)
+{
+    static int cached = -1;
+    if (cached < 0)
+    {
+        WCHAR flag[4];
+        cached = GetEnvironmentVariableW( L"MADEIRA_WINE12_FIXES", flag, ARRAY_SIZE(flag) ) == 1 && flag[0] == '1';
+    }
+    return cached;
+}
+
 enum session_command
 {
     SESSION_CMD_CLEAR_TOPOLOGIES,
@@ -209,6 +222,8 @@ struct topo_node
         {
             IMFMediaSource *source;
             DWORD stream_id;
+            /* Requests made before the source sent the streams. */
+            unsigned int requests;
         } source;
         struct
         {
@@ -3148,6 +3163,12 @@ static HRESULT session_add_media_stream(struct media_session *session, IMFMediaS
 
             node->object.source_stream = stream;
             IMFMediaStream_AddRef(node->object.source_stream);
+            while (node->u.source.requests)
+            {
+                if (FAILED(hr = IMFMediaStream_RequestSample(stream, NULL)))
+                    WARN("Sample request failed, hr %#lx.\n", hr);
+                node->u.source.requests--;
+            }
             break;
         }
     }
@@ -4203,7 +4224,9 @@ static HRESULT session_request_sample_from_node(struct media_session *session, s
     switch (topo_node->type)
     {
         case MF_TOPOLOGY_SOURCESTREAM_NODE:
-            if (FAILED(hr = IMFMediaStream_RequestSample(topo_node->object.source_stream, NULL)))
+            if (!topo_node->object.source_stream && madeira_wine12_fixes())
+                topo_node->u.source.requests++;
+            else if (FAILED(hr = IMFMediaStream_RequestSample(topo_node->object.source_stream, NULL)))
                 WARN("Sample request failed, hr %#lx.\n", hr);
             break;
         case MF_TOPOLOGY_TRANSFORM_NODE:

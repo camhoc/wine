@@ -36,6 +36,19 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(quartz);
 
+/* wine12rc2-fixes (Madeira, Dec 21 2026): upstream Wine 12.0-rc2 commits on 11.22, picked by emrah1818/madeira-wine.
+ * env MADEIRA_WINE12_FIXES = 1 turns them on (default off; a game's own list turns it on). Off = 11.22 behaviour. */
+static BOOL madeira_wine12_fixes(void)
+{
+    static int cached = -1;
+    if (cached < 0)
+    {
+        WCHAR flag[4];
+        cached = GetEnvironmentVariableW( L"MADEIRA_WINE12_FIXES", flag, ARRAY_SIZE(flag) ) == 1 && flag[0] == '1';
+    }
+    return cached;
+}
+
 static const GUID MEDIASUBTYPE_CVID = {mmioFOURCC('c','v','i','d'), 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 static const GUID MEDIASUBTYPE_IV50 = {mmioFOURCC('I','V','5','0'), 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 static const GUID MEDIASUBTYPE_VC1S = {mmioFOURCC('V','C','1','S'), 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
@@ -2002,7 +2015,7 @@ static HRESULT WINAPI stream_select_Info(IAMStreamSelect *iface, LONG index,
 static HRESULT WINAPI stream_select_Enable(IAMStreamSelect *iface, LONG index, DWORD flags)
 {
     FIXME("iface %p, index %ld, flags %#lx, stub!\n", iface, index, flags);
-    return E_NOTIMPL;
+    return madeira_wine12_fixes() ? S_OK : E_NOTIMPL;
 }
 
 static const IAMStreamSelectVtbl stream_select_vtbl =

@@ -41,9 +41,29 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(winhttp);
 
+/* wine12rc2-fixes (Madeira, Dec 21 2026): upstream Wine 12.0-rc2 commits on 11.22, picked by emrah1818/madeira-wine.
+ * env MADEIRA_WINE12_FIXES = 1 turns them on (default off; a game's own list turns it on). Off = 11.22 behaviour. */
+static BOOL madeira_wine12_fixes(void)
+{
+    static int cached = -1;
+    if (cached < 0)
+    {
+        WCHAR flag[4];
+        cached = GetEnvironmentVariableW( L"MADEIRA_WINE12_FIXES", flag, ARRAY_SIZE(flag) ) == 1 && flag[0] == '1';
+    }
+    return cached;
+}
+
 #define DEFAULT_KEEP_ALIVE_TIMEOUT 30000
 
 #define ACTUAL_DEFAULT_RECEIVE_RESPONSE_TIMEOUT 21000
+
+/* 11.22 used 21 s for the default (-1, infinite) receive timeout; Wine 12.0-rc2 restores infinite. */
+static int get_receive_response_timeout( struct request *request )
+{
+    if (request->receive_response_timeout == -1 && !madeira_wine12_fixes()) return ACTUAL_DEFAULT_RECEIVE_RESPONSE_TIMEOUT;
+    return request->receive_response_timeout;
+}
 
 /* return the size of data available to be read immediately */
 static DWORD query_data_stream( struct request *request, DWORD *size )
@@ -1996,12 +2016,6 @@ static DWORD ensure_cred_handle( struct request *request )
     return ERROR_SUCCESS;
 }
 
-static int get_receive_response_timeout( struct request *request )
-{
-    if (request->receive_response_timeout == -1) return ACTUAL_DEFAULT_RECEIVE_RESPONSE_TIMEOUT;
-    return request->receive_response_timeout;
-}
-
 static DWORD open_connection( struct request *request )
 {
     BOOL is_secure = request->hdr.flags & WINHTTP_FLAG_SECURE;
@@ -2117,7 +2131,7 @@ static DWORD open_connection( struct request *request )
             return ret;
         }
         netconn_set_timeout( netconn, TRUE, request->send_timeout );
-        netconn_set_timeout( netconn, FALSE, get_receive_response_timeout( request ));
+        netconn_set_timeout( netconn, FALSE, get_receive_response_timeout( request ) );
 
         request->netconn = netconn;
 
@@ -2155,7 +2169,7 @@ static DWORD open_connection( struct request *request )
         TRACE("using connection %p\n", netconn);
 
         netconn_set_timeout( netconn, TRUE, request->send_timeout );
-        netconn_set_timeout( netconn, FALSE, get_receive_response_timeout( request ));
+        netconn_set_timeout( netconn, FALSE, get_receive_response_timeout( request ) );
         request->netconn = netconn;
     }
 
@@ -2740,6 +2754,23 @@ static DWORD handle_authorization( struct request *request, DWORD status )
     return ERROR_WINHTTP_LOGIN_FAILURE;
 }
 
+static void remove_raw_header( struct request *request, const WCHAR *header )
+{
+    WCHAR *p, *q;
+    int len = wcslen( request->raw_headers ) + 1;
+
+    while ((p = wcsstr( request->raw_headers, header )))
+    {
+        if ((q = wcsstr( p, L"\r\n" )))
+        {
+            q += 2;
+            memmove( p, q, (len - (q - request->raw_headers)) * sizeof(WCHAR) );
+            len -= q - p;
+        }
+        else p += wcslen( header );
+    }
+}
+
 static DWORD init_gzip_stream( struct request *request, BOOL is_gzip )
 {
     struct gzip_stream *gzip_stream;
@@ -2770,6 +2801,7 @@ static DWORD init_gzip_stream( struct request *request, BOOL is_gzip )
     request->data_stream = &gzip_stream->data_stream;
 
     remove_header( request, L"Content-Length", FALSE );
+    if (madeira_wine12_fixes()) remove_raw_header( request, L"Content-Length" );
     request->content_length = ~0ull;
     return ERROR_SUCCESS;
 }
@@ -3292,7 +3324,7 @@ static DWORD receive_response( struct request *request )
     request->state = REQUEST_STATE_RECEIVING_RESPONSE;
     send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_RECEIVING_RESPONSE, NULL, 0 );
 
-    netconn_set_timeout( request->netconn, FALSE, get_receive_response_timeout( request ));
+    netconn_set_timeout( request->netconn, FALSE, get_receive_response_timeout( request ) );
     ret = read_reply( request );
 
     request->state = REQUEST_STATE_RESPONSE_RECEIVED;
