@@ -3854,7 +3854,7 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
     {
         len = cpu_count * sizeof(SYSTEM_INTERRUPT_INFORMATION);
 #ifdef __APPLE__
-        /* madeira [cpu-count-random] rev=cpu-count-random-1 (env MADEIRA_CPU_COUNT_RANDOM = 1 turns it on).
+        /* madeira [cpu-count-random] rev=cpu-count-random-2 (env MADEIRA_CPU_COUNT_RANDOM = 1 turns it on).
          * RtlGenRandom (cryptbase SystemFunction036) asks for exactly PEB->NumberOfProcessors
          * entries. With a cpu-count override (ml1122) the PEB reports fewer CPUs than cpu_count
          * (Forza Horizon 5: "reporting 6 processors (host 8)"), so the size check above failed
@@ -3867,7 +3867,7 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
             {
                 const char *e = getenv( "MADEIRA_CPU_COUNT_RANDOM" );
                 on = (e && e[0] == '1' && !e[1]);
-                fprintf( stderr, "[cpu-count-random] rev=cpu-count-random-1 %s (reported %u, host %u)\n",
+                fprintf( stderr, "[cpu-count-random] rev=cpu-count-random-2 %s (reported %u, host %u)\n",
                          on ? "on: interrupt info sized by the reported CPU count" : "off (MADEIRA_CPU_COUNT_RANDOM=1 turns it on)",
                          (unsigned)madeira_peb_cpu_count, (unsigned)cpu_count );
             }

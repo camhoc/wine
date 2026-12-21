@@ -283,6 +283,64 @@ static HRESULT WINAPI IDirectSoundBufferImpl_SetFrequency(IDirectSoundBuffer8 *i
 	return DS_OK;
 }
 
+
+/* Madeira (dsound-free-quarantine): Fallout: New Vegas keeps mixing a sound whose
+ * buffer memory was freed and reused ([dsound-guard] lines with changing format
+ * fields, then a call through a NULL pointer at DSOUND+0xebe9 on 0.2.221). When
+ * on, a released secondary buffer is not freed at once: it is stopped, emptied
+ * (buflen 0, so the mixer skips it) and kept in a ring of the last 256 released
+ * buffers, so its memory cannot be reused by a new sound while something still
+ * points at it. Calls on a released buffer and a buffer still in the mix list
+ * after removal are logged ([dsound-quarantine], first 16 lines).
+ * Off (default): MADEIRA_DSOUND_FREE_QUARANTINE unset or 0. Credits: camhawk. */
+#define MADEIRA_DSOUND_QUARANTINE_MAGIC 0x51554152 /* 'QUAR' */
+#define MADEIRA_DSOUND_QUARANTINE_SLOTS 256
+
+static BOOL madeira_dsound_free_quarantine(void)
+{
+    static LONG state; /* 0 = not read yet, 1 = on, 2 = off */
+    if (!state) {
+        char v[8];
+        DWORD n = GetEnvironmentVariableA("MADEIRA_DSOUND_FREE_QUARANTINE", v, sizeof v);
+        InterlockedExchange(&state, (n == 1 && v[0] == '1') ? 1 : 2);
+    }
+    return state == 1;
+}
+
+static BOOL madeira_dsound_is_released(const IDirectSoundBufferImpl *dsb)
+{
+    return dsb->dsbd.dwReserved == MADEIRA_DSOUND_QUARANTINE_MAGIC;
+}
+
+static void madeira_dsound_note(const char *what, const IDirectSoundBufferImpl *dsb)
+{
+    static LONG logged;
+    if (InterlockedIncrement(&logged) <= 16)
+        ERR("[dsound-quarantine] %s: buffer %p buflen %lu freq %lu flags %#lx\n",
+            what, dsb, dsb->buflen, dsb->freq, dsb->dsbd.dwFlags);
+}
+
+typedef struct { IDirectSoundBufferImpl *dsb; BufferMemory *mem; } madeira_dsound_qentry;
+static madeira_dsound_qentry madeira_dsound_ring[MADEIRA_DSOUND_QUARANTINE_SLOTS];
+static unsigned int madeira_dsound_ring_next;
+static SRWLOCK madeira_dsound_ring_lock = SRWLOCK_INIT;
+
+static void madeira_dsound_quarantine(IDirectSoundBufferImpl *dsb, BufferMemory *mem)
+{
+    madeira_dsound_qentry old;
+    AcquireSRWLockExclusive(&madeira_dsound_ring_lock);
+    old = madeira_dsound_ring[madeira_dsound_ring_next];
+    madeira_dsound_ring[madeira_dsound_ring_next].dsb = dsb;
+    madeira_dsound_ring[madeira_dsound_ring_next].mem = mem;
+    madeira_dsound_ring_next = (madeira_dsound_ring_next + 1) % MADEIRA_DSOUND_QUARANTINE_SLOTS;
+    ReleaseSRWLockExclusive(&madeira_dsound_ring_lock);
+    if (old.dsb) {
+        free(old.dsb->pwfx);
+        free(old.dsb);
+    }
+    free(old.mem); /* the sample memory lives in the same block */
+}
+
 static HRESULT WINAPI IDirectSoundBufferImpl_Play(IDirectSoundBuffer8 *iface, DWORD reserved1,
         DWORD reserved2, DWORD flags)
 {
@@ -291,6 +349,11 @@ static HRESULT WINAPI IDirectSoundBufferImpl_Play(IDirectSoundBuffer8 *iface, DW
 	int i;
 
 	TRACE("(%p,%08lx,%08lx,%08lx)\n",This,reserved1,reserved2,flags);
+
+	if (madeira_dsound_is_released(This)) {
+		madeira_dsound_note("Play on a released buffer (not started)", This);
+		return DS_OK;
+	}
 
 	AcquireSRWLockExclusive(&This->lock);
 
@@ -1105,7 +1168,16 @@ HRESULT secondarybuffer_create(DirectSoundDevice *device, const DSBUFFERDESC *ds
 
 void secondarybuffer_destroy(IDirectSoundBufferImpl *This)
 {
-    ULONG ref = InterlockedIncrement(&This->numIfaces);
+    ULONG ref;
+    BOOL quarantine = madeira_dsound_free_quarantine();
+    BufferMemory *keep_mem = NULL;
+
+    if (quarantine && madeira_dsound_is_released(This)) {
+        madeira_dsound_note("released again (ignored)", This);
+        return;
+    }
+
+    ref = InterlockedIncrement(&This->numIfaces);
 
     if (ref > 1)
         WARN("Destroying buffer with %lu in use interfaces\n", ref - 1);
@@ -1115,13 +1187,29 @@ void secondarybuffer_destroy(IDirectSoundBufferImpl *This)
 
     DirectSoundDevice_RemoveBuffer(This->device, This);
 
+    if (quarantine) {
+        int i;
+        AcquireSRWLockShared(&This->device->buffer_list_lock);
+        for (i = 0; i < This->device->nrofbuffers; i++)
+            if (This->device->buffers[i] == This) {
+                madeira_dsound_note("still in the mix list after remove", This);
+                break;
+            }
+        ReleaseSRWLockShared(&This->device->buffer_list_lock);
+    }
+
     This->buffer->ref--;
     list_remove(&This->entry);
-    if (This->buffer->ref == 0)
-        free(This->buffer);
+    if (This->buffer->ref == 0) {
+        if (quarantine)
+            keep_mem = This->buffer;
+        else
+            free(This->buffer);
+    }
 
     free(This->notifies);
-    free(This->pwfx);
+    if (!quarantine)
+        free(This->pwfx);
     free(This->input_tail);
 
     if (This->filters) {
@@ -1134,6 +1222,21 @@ void secondarybuffer_destroy(IDirectSoundBufferImpl *This)
     }
 
     TRACE("(%p) released\n", This);
+
+    if (quarantine) {
+        AcquireSRWLockExclusive(&This->lock);
+        This->notifies = NULL;
+        This->nrofnotifies = 0;
+        This->input_tail = NULL;
+        This->filters = NULL;
+        This->num_filters = 0;
+        This->state = STATE_STOPPED;
+        This->buflen = 0;
+        This->dsbd.dwReserved = MADEIRA_DSOUND_QUARANTINE_MAGIC;
+        ReleaseSRWLockExclusive(&This->lock);
+        madeira_dsound_quarantine(This, keep_mem);
+        return;
+    }
 
     free(This);
 }
@@ -1159,6 +1262,12 @@ HRESULT IDirectSoundBufferImpl_Duplicate(
     void *input_tail;
 
     TRACE("(%p,%p,%p)\n", device, ppdsb, pdsb);
+
+    if (madeira_dsound_is_released(pdsb)) {
+        madeira_dsound_note("Duplicate of a released buffer (refused)", pdsb);
+        *ppdsb = NULL;
+        return DSERR_INVALIDCALL;
+    }
 
     dsb = malloc(sizeof(*dsb));
     if (dsb == NULL) {
