@@ -5195,7 +5195,7 @@ void ios_orphan_check( const unsigned long long *live_stamps, int nstamps )
     if (mode && !strcmp( mode, "0" )) return;
     {
         const char *safe = getenv( "MADEIRA_ORPHAN_SAFE_READ" );
-        safe_read = !(safe && !strcmp( safe, "0" ));
+        safe_read = (safe && !strcmp( safe, "1" ));
     }
     for (k = 0; k < nstamps; k++)
     {
@@ -5225,7 +5225,8 @@ void ios_orphan_check( const unsigned long long *live_stamps, int nstamps )
          * readable, and the plain read then stopped the whole app (player
          * report, build 225: SIGBUS in ios_orphan_check on the pool warmer
          * thread). Read the word through Mach, which fails without a fault.
-         * env.MADEIRA_ORPHAN_SAFE_READ = 0 reads it the old way. */
+         * Off by default (a test row turns it on for Age of Empires II: Definitive Edition);
+         * env.MADEIRA_ORPHAN_SAFE_READ = 1 reads it through Mach, unset or 0 reads it the old way. */
         if (safe_read)
         {
             if (!ios_alert_waiter_read( &word, (const void *)(ULONG_PTR)lock, sizeof(word) ))
