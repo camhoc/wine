@@ -77,7 +77,7 @@ static BOOL desktop_movable_icons_enabled(void)
     {
         WCHAR val[8] = {0};
         DWORD len = GetEnvironmentVariableW( L"MADEIRA_DESKTOP_MOVABLE_ICONS", val, ARRAY_SIZE(val) );
-        cached = (len == 1 && val[0] == L'0') ? 0 : 1;   /* Madeira: on unless env.MADEIRA_DESKTOP_MOVABLE_ICONS = 0 */
+        cached = (len == 1 && val[0] == '0') ? 0 : 1;   /* Madeira: on unless env.MADEIRA_DESKTOP_MOVABLE_ICONS = 0 */
     }
     return cached == 1;
 }
