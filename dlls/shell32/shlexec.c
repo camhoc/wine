@@ -316,7 +316,7 @@ static HANDLE get_admin_token(void)
  * argument; it hands the answer to the Studio that waits and exits. On iOS no browser runs inside the session: the
  * app shows the page (WineProcessBridge.m, signin_open_page) and writes the address to C:\madeira-signin-link.txt.
  * A thread here waits for that file, deletes it and starts the program that asked with the address.
- * Off by default: MADEIRA_SIGNIN_LINK=1 turns it on. */
+ * MADEIRA_SIGNIN_LINK=0 turns it off. */
 #define SIGNIN_FILE    L"C:\\madeira-signin-link.txt"
 #define SIGNIN_SCHEME  "roblox-studio-auth:"
 #define SIGNIN_MINUTES 15
@@ -329,7 +329,7 @@ static BOOL signin_is_page( const WCHAR *cmd )
 {
     WCHAR off[4];
 
-    if (!(GetEnvironmentVariableW( L"MADEIRA_SIGNIN_LINK", off, ARRAY_SIZE(off) ) == 1 && off[0] == '1')) return FALSE;   /* off unless 1 */
+    if (GetEnvironmentVariableW( L"MADEIRA_SIGNIN_LINK", off, ARRAY_SIZE(off) ) == 1 && off[0] == '0') return FALSE;
     return StrStrIW( cmd, L"winebrowser.exe" ) && StrStrIW( cmd, L"https://" ) &&
            StrStrIW( cmd, L"roblox.com" ) && StrStrIW( cmd, L"roblox-studio-auth" );
 }
