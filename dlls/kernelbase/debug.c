@@ -598,6 +598,28 @@ static void crash_mark( unsigned long long addr )
     if (m) crash_used[m - crash_mods] = 1;
 }
 
+/* (crash-code-bytes) The program's own instructions around an address, only when a loaded module holds it: a log can then
+ * tell which pointer was null without the game's files. Code bytes only, never data. Off with MADEIRA_CRASH_REPORT = 0. */
+static void crash_code( const char *what, ULONG_PTR addr, unsigned int before, unsigned int after )
+{
+    static unsigned char bytes[96];
+    const struct crash_mod *m = crash_find_module( crash_mods, crash_nmods, addr );
+    unsigned int i, len = before + after;
+
+    if (!m || len > sizeof(bytes) || addr - m->base < before || m->size - (addr - m->base) < after) return;
+    if (!crash_read( (void *)(addr - before), bytes, len, NULL )) return;
+    crash_begin();
+    crash_str( &crash_text, what );
+    crash_addr( &crash_text, crash_mods, crash_nmods, addr, sizeof(void *) * 2 );
+    crash_str( &crash_text, ":" );
+    for (i = 0; i < len; i++)
+    {
+        crash_str( &crash_text, i == before ? " | " : i % 8 ? "" : " " );
+        crash_hex( &crash_text, bytes[i], 2 );
+    }
+    crash_flush();
+}
+
 static void crash_report( EXCEPTION_POINTERS *ep )
 {
     const int dg = sizeof(void *) * 2;
@@ -700,6 +722,15 @@ static void crash_report( EXCEPTION_POINTERS *ep )
             crash_hex( &crash_text, crash_stack[i + j], dg );
         }
         crash_flush();
+    }
+
+    crash_code( "code ", ip, 64, 32 );
+    for (i = 0, shown = 0; i < slots && shown < 4; i++)   /* the calls that led here: the bytes before each return address */
+    {
+        const struct crash_mod *m = crash_find_module( crash_mods, count, crash_stack[i] );
+        if (!m || m == crash_find_module( crash_mods, count, (ULONG_PTR)crash_report )) continue;
+        crash_code( "code before ", crash_stack[i], 48, 16 );
+        shown++;
     }
 
     crash_begin();
