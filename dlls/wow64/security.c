@@ -413,6 +413,23 @@ NTSTATUS WINAPI wow64_NtPrivilegeCheck( UINT *args )
 /**********************************************************************
  *           wow64_NtQueryInformationToken
  */
+/* wine-wow64-token-null-sid: ported from BCD 0.1.1023 tools/patch-wine-wow64-token-null-sid.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
+static BOOL madeira_token_null_sid(void)   /* env.MADEIRA_WOW64_TOKEN_NULL_SID = 1 */
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        WCHAR buffer[4];
+        UNICODE_STRING name = RTL_CONSTANT_STRING( L"MADEIRA_WOW64_TOKEN_NULL_SID" ), value;
+
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        on = (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) && value.Length == sizeof(WCHAR) && buffer[0] == '1');
+    }
+    return on;
+}
+
 NTSTATUS WINAPI wow64_NtQueryInformationToken( UINT *args )
 {
     HANDLE handle = get_handle( &args );
@@ -474,6 +491,13 @@ NTSTATUS WINAPI wow64_NtQueryInformationToken( UINT *args )
         status = NtQueryInformationToken( handle, class, &buffer, sizeof(buffer), &ret_size );
         if (status) return status;
         sid = owner->Owner;
+        if (!sid && madeira_token_null_sid())   /* NULL SID: TokenAppContainerSid of a token that is not an AppContainer's */
+        {
+            if (len >= sizeof(*owner32)) owner32->Owner = 0;
+            else status = STATUS_BUFFER_TOO_SMALL;
+            if (retlen) *retlen = sizeof(*owner32);
+            return status;
+        }
         sid_len = offsetof( SID, SubAuthority[sid->SubAuthorityCount] );
         if (len >= sizeof(*owner32) + sid_len)
         {

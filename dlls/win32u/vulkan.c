@@ -2066,6 +2066,9 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
         client_surface_update( surface->client );
     }
 
+#ifdef WINE_IOS
+    madeira_vk_fps_cap_pace();   /* vulkan-fps-cap (build/win32u-unix/vulkan_ios.c): the app's frame-rate limit; off: env.MADEIRA_VK_FPS_CAP = 0 */
+#endif
     res = device->p_vkQueuePresentKHR( queue->host.queue, present_info );
 
     for (uint32_t i = 0; i < present_info->swapchainCount; i++)

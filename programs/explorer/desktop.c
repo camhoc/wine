@@ -49,6 +49,10 @@ struct launcher
     WCHAR *path;
     HICON  icon;
     WCHAR *title;
+/* wine-desktop-movable-icons: ported from BCD 0.1.1023 tools/patch-wine-explorer-desktop-drag.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
+    /* madeira-bcd: desktop-movable-icons (build 1006, Discord #ideas #3) */
+    int    x, y;
+    BOOL   has_pos;
 };
 
 static WCHAR *desktop_folder;
@@ -56,10 +60,127 @@ static WCHAR *desktop_folder_public;
 
 static int icon_cx, icon_cy, icon_offset_cx, icon_offset_cy;
 static int title_cx, title_cy, title_offset_cx, title_offset_cy;
-static int desktop_width, launcher_size, launchers_per_row;
+static int desktop_width, desktop_height, launcher_size, launchers_per_row;
 
 static struct launcher **launchers;
 static unsigned int nb_launchers, nb_allocated;
+static CRITICAL_SECTION launchers_cs;
+static BOOL launchers_cs_ready;
+static struct launcher *drag_launcher;
+static BOOL drag_pending, drag_active;
+static int drag_start_x, drag_start_y, drag_off_x, drag_off_y;
+
+static BOOL desktop_movable_icons_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0)
+    {
+        WCHAR val[8] = {0};
+        DWORD len = GetEnvironmentVariableW( L"MADEIRA_DESKTOP_MOVABLE_ICONS", val, ARRAY_SIZE(val) );
+        cached = (len == 1 && val[0] == L'0') ? 0 : 1;   /* Madeira: on unless env.MADEIRA_DESKTOP_MOVABLE_ICONS = 0 */
+    }
+    return cached == 1;
+}
+
+static const WCHAR *launcher_pos_key_name( const WCHAR *path )
+{
+    const WCHAR *slash = wcsrchr( path, L'\\' );
+    return slash && slash[1] ? slash + 1 : path;
+}
+
+static int clamp_icon_coord( int v, int limit )
+{
+    int max_v = limit - launcher_size;
+    if (max_v < 0) max_v = 0;
+    if (v < 0) return 0;
+    if (v > max_v) return max_v;
+    return v;
+}
+
+static int snap_icon_coord( int v, int limit )
+{
+    int cell = launcher_size > 0 ? launcher_size : 1;
+    int snapped = ((v + cell / 2) / cell) * cell;
+    return clamp_icon_coord( snapped, limit );
+}
+
+static BOOL load_launcher_pos( const WCHAR *path, int *out_x, int *out_y )
+{
+    HKEY key;
+    WCHAR buf[64];
+    DWORD type = 0, size = sizeof(buf);
+    WCHAR *end1 = NULL, *end2 = NULL;
+    long x, y;
+
+    if (RegOpenKeyExW( HKEY_CURRENT_USER, L"Software\\Wine\\Explorer\\Desktops\\Default\\IconPositions",
+                       0, KEY_READ, &key ) != ERROR_SUCCESS)
+        return FALSE;
+    if (RegQueryValueExW( key, launcher_pos_key_name( path ), NULL, &type, (BYTE *)buf, &size ) != ERROR_SUCCESS ||
+        type != REG_SZ || size < sizeof(WCHAR))
+    {
+        RegCloseKey( key );
+        return FALSE;
+    }
+    RegCloseKey( key );
+    buf[ARRAY_SIZE(buf) - 1] = 0;
+    x = wcstol( buf, &end1, 10 );
+    if (!end1 || *end1 != L',') return FALSE;
+    y = wcstol( end1 + 1, &end2, 10 );
+    if (!end2 || end2 == end1 + 1) return FALSE;
+    *out_x = clamp_icon_coord( (int)x, desktop_width );
+    *out_y = clamp_icon_coord( (int)y, desktop_height );
+    return TRUE;
+}
+
+static void save_launcher_pos( const WCHAR *path, int x, int y )
+{
+    HKEY key;
+    WCHAR buf[64];
+    int n;
+
+    if (RegCreateKeyExW( HKEY_CURRENT_USER, L"Software\\Wine\\Explorer\\Desktops\\Default\\IconPositions",
+                         0, NULL, 0, KEY_WRITE, NULL, &key, NULL ) != ERROR_SUCCESS)
+        return;
+    n = swprintf( buf, ARRAY_SIZE(buf), L"%d,%d", x, y );
+    if (n > 0)
+        RegSetValueExW( key, launcher_pos_key_name( path ), 0, REG_SZ,
+                        (const BYTE *)buf, (DWORD)((n + 1) * sizeof(WCHAR)) );
+    RegCloseKey( key );
+}
+
+static BOOL grid_cell_occupied( int x, int y, const struct launcher *ignore )
+{
+    unsigned int i;
+    for (i = 0; i < nb_launchers; i++)
+    {
+        if (launchers[i] == ignore || !launchers[i]->has_pos) continue;
+        if (abs( launchers[i]->x - x ) < launcher_size / 2 &&
+            abs( launchers[i]->y - y ) < launcher_size / 2)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static void assign_default_launcher_pos( struct launcher *launcher, unsigned int slot_hint )
+{
+    unsigned int cols = launchers_per_row ? (unsigned int)launchers_per_row : 1;
+    unsigned int k;
+    for (k = slot_hint; k < slot_hint + nb_launchers + cols + 4; k++)
+    {
+        int x = clamp_icon_coord( (int)((k % cols) * (unsigned int)launcher_size), desktop_width );
+        int y = clamp_icon_coord( (int)((k / cols) * (unsigned int)launcher_size), desktop_height );
+        if (!grid_cell_occupied( x, y, launcher ))
+        {
+            launcher->x = x;
+            launcher->y = y;
+            launcher->has_pos = TRUE;
+            return;
+        }
+    }
+    launcher->x = clamp_icon_coord( (int)((slot_hint % cols) * (unsigned int)launcher_size), desktop_width );
+    launcher->y = clamp_icon_coord( (int)((slot_hint / cols) * (unsigned int)launcher_size), desktop_height );
+    launcher->has_pos = TRUE;
+}
 
 static REFIID tid_ids[] =
 {
@@ -207,15 +328,27 @@ static inline struct shellbrowserwindow *impl_from_IShellBrowser(IShellBrowser *
 static void shellwindows_init(void);
 static void desktopshellbrowserwindow_init(void);
 
+static void get_launcher_origin( unsigned int index, int *ox, int *oy )
+{
+    if (desktop_movable_icons_enabled() && launchers[index]->has_pos)
+    {
+        *ox = launchers[index]->x;
+        *oy = launchers[index]->y;
+        return;
+    }
+    *ox = (int)((index % launchers_per_row) * launcher_size);
+    *oy = (int)((index / launchers_per_row) * launcher_size);
+}
+
 static RECT get_icon_rect( unsigned int index )
 {
     RECT rect;
-    unsigned int row = index / launchers_per_row;
-    unsigned int col = index % launchers_per_row;
+    int ox, oy;
+    get_launcher_origin( index, &ox, &oy );
 
-    rect.left   = col * launcher_size + icon_offset_cx;
+    rect.left   = ox + icon_offset_cx;
     rect.right  = rect.left + icon_cx;
-    rect.top    = row * launcher_size + icon_offset_cy;
+    rect.top    = oy + icon_offset_cy;
     rect.bottom = rect.top + icon_cy;
     return rect;
 }
@@ -223,22 +356,39 @@ static RECT get_icon_rect( unsigned int index )
 static RECT get_title_rect( unsigned int index )
 {
     RECT rect;
-    unsigned int row = index / launchers_per_row;
-    unsigned int col = index % launchers_per_row;
+    int ox, oy;
+    get_launcher_origin( index, &ox, &oy );
 
-    rect.left   = col * launcher_size + title_offset_cx;
+    rect.left   = ox + title_offset_cx;
     rect.right  = rect.left + title_cx;
-    rect.top    = row * launcher_size + title_offset_cy;
+    rect.top    = oy + title_offset_cy;
     rect.bottom = rect.top + title_cy;
     return rect;
 }
 
-static const struct launcher *launcher_from_point( int x, int y )
+static struct launcher *launcher_from_point_locked( int x, int y, int *out_ox, int *out_oy )
 {
     RECT icon, title;
     unsigned int index;
 
     if (!nb_launchers) return NULL;
+    if (desktop_movable_icons_enabled())
+    {
+        unsigned int i;
+        for (i = nb_launchers; i-- > 0; )
+        {
+            icon = get_icon_rect( i );
+            title = get_title_rect( i );
+            if ((x >= icon.left && x <= icon.right && y >= icon.top && y <= icon.bottom) ||
+                (x >= title.left && x <= title.right && y >= title.top && y <= title.bottom))
+            {
+                if (out_ox && out_oy) get_launcher_origin( i, out_ox, out_oy );
+                return launchers[i];
+            }
+        }
+        return NULL;
+    }
+    if (x < 0 || y < 0) return NULL;
     index = x / launcher_size + (y / launcher_size) * launchers_per_row;
     if (index >= nb_launchers) return NULL;
 
@@ -246,6 +396,7 @@ static const struct launcher *launcher_from_point( int x, int y )
     title = get_title_rect( index );
     if ((x < icon.left || x > icon.right || y < icon.top || y > icon.bottom) &&
         (x < title.left || x > title.right || y < title.top || y > title.bottom)) return NULL;
+    if (out_ox && out_oy) get_launcher_origin( index, out_ox, out_oy );
     return launchers[index];
 }
 
@@ -260,6 +411,7 @@ static void draw_launchers( HDC hdc, RECT update_rect )
     SystemParametersInfoW( SPI_GETICONTITLELOGFONT, sizeof(lf), &lf, 0 );
     font = SelectObject( hdc, CreateFontIndirectW( &lf ) );
 
+    if (launchers_cs_ready) EnterCriticalSection( &launchers_cs );
     for (i = 0; i < nb_launchers; i++)
     {
         RECT dummy, icon = get_icon_rect( i ), title = get_title_rect( i );
@@ -272,6 +424,7 @@ static void draw_launchers( HDC hdc, RECT update_rect )
             DrawTextW( hdc, launchers[i]->title, -1, &title,
                        DT_CENTER|DT_WORDBREAK|DT_EDITCONTROL|DT_END_ELLIPSIS );
     }
+    if (launchers_cs_ready) LeaveCriticalSection( &launchers_cs );
 
     font = SelectObject( hdc, font );
     DeleteObject( font );
@@ -365,16 +518,7 @@ static BOOL add_launcher( const WCHAR *folder, const WCHAR *filename, int len_fi
     struct launcher *launcher;
     IShellLinkW *link;
 
-    if (nb_launchers == nb_allocated)
-    {
-        unsigned int count = nb_allocated * 2;
-        struct launcher **tmp = realloc( launchers, count * sizeof(*tmp) );
-        if (!tmp) return FALSE;
-        launchers = tmp;
-        nb_allocated = count;
-    }
-
-    if (!(launcher = malloc( sizeof(*launcher) ))) return FALSE;
+    if (!(launcher = calloc( 1, sizeof(*launcher) ))) return FALSE;
     if (!(launcher->path = append_path( folder, filename, len_filename ))) goto error;
     if (!(link = load_shelllink( launcher->path ))) goto error;
 
@@ -383,7 +527,37 @@ static BOOL add_launcher( const WCHAR *folder, const WCHAR *filename, int len_fi
     IShellLinkW_Release( link );
     if (launcher->icon && launcher->title)
     {
+        if (launchers_cs_ready) EnterCriticalSection( &launchers_cs );
+        if (nb_launchers == nb_allocated)
+        {
+            unsigned int count = nb_allocated ? nb_allocated * 2 : 2;
+            struct launcher **tmp = realloc( launchers, count * sizeof(*tmp) );
+            if (!tmp)
+            {
+                if (launchers_cs_ready) LeaveCriticalSection( &launchers_cs );
+                free( launcher->title );
+                DestroyIcon( launcher->icon );
+                goto error;
+            }
+            launchers = tmp;
+            nb_allocated = count;
+        }
+        if (desktop_movable_icons_enabled())
+        {
+            int px = 0, py = 0;
+            if (load_launcher_pos( launcher->path, &px, &py ))
+            {
+                launcher->x = px;
+                launcher->y = py;
+                launcher->has_pos = TRUE;
+            }
+            else
+            {
+                assign_default_launcher_pos( launcher, nb_launchers );
+            }
+        }
         launchers[nb_launchers++] = launcher;
+        if (launchers_cs_ready) LeaveCriticalSection( &launchers_cs );
         return TRUE;
     }
     free( launcher->title );
@@ -410,10 +584,17 @@ static BOOL remove_launcher( const WCHAR *folder, const WCHAR *filename, int len
     BOOL ret = FALSE;
 
     if (!(path = append_path( folder, filename, len_filename ))) return FALSE;
+    if (launchers_cs_ready) EnterCriticalSection( &launchers_cs );
     for (i = 0; i < nb_launchers; i++)
     {
         if (!wcsicmp( launchers[i]->path, path ))
         {
+            if (drag_launcher == launchers[i])
+            {
+                drag_launcher = NULL;
+                drag_pending = FALSE;
+                drag_active = FALSE;
+            }
             free_launcher( launchers[i] );
             if (--nb_launchers)
                 memmove( &launchers[i], &launchers[i + 1], sizeof(launchers[i]) * (nb_launchers - i) );
@@ -421,6 +602,7 @@ static BOOL remove_launcher( const WCHAR *folder, const WCHAR *filename, int len
             break;
         }
     }
+    if (launchers_cs_ready) LeaveCriticalSection( &launchers_cs );
     free( path );
     return ret;
 }
@@ -586,8 +768,14 @@ static void initialize_launchers( HWND hwnd )
     title_offset_cx = BORDER_SIZE;
     title_offset_cy = BORDER_SIZE + icon_size + PADDING_SIZE;
     desktop_width = GetSystemMetrics( SM_CXSCREEN );
+    desktop_height = GetSystemMetrics( SM_CYSCREEN );
     launchers_per_row = desktop_width / launcher_size;
     if (!launchers_per_row) launchers_per_row = 1;
+    if (!launchers_cs_ready)
+    {
+        InitializeCriticalSection( &launchers_cs );
+        launchers_cs_ready = TRUE;
+    }
 
     hr = SHGetKnownFolderPath( &FOLDERID_Desktop, KF_FLAG_CREATE, NULL, &desktop_folder );
     if (FAILED( hr ))
@@ -828,11 +1016,115 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
         handle_parent_notify( (HWND)lp, wp );
         return 0;
 
+    case WM_LBUTTONDOWN:
+        if (!using_root && desktop_movable_icons_enabled())
+        {
+            int mx = (short)LOWORD(lp), my = (short)HIWORD(lp), ox = 0, oy = 0;
+            struct launcher *hit;
+            if (launchers_cs_ready) EnterCriticalSection( &launchers_cs );
+            hit = launcher_from_point_locked( mx, my, &ox, &oy );
+            drag_launcher = hit;
+            drag_pending = (hit != NULL);
+            drag_active = FALSE;
+            drag_start_x = mx;
+            drag_start_y = my;
+            drag_off_x = mx - ox;
+            drag_off_y = my - oy;
+            if (launchers_cs_ready) LeaveCriticalSection( &launchers_cs );
+            if (hit)
+            {
+                SetCapture( hwnd );
+                return 0;
+            }
+        }
+        break;
+
+    case WM_MOUSEMOVE:
+        if (!using_root && desktop_movable_icons_enabled() && drag_pending)
+        {
+            int mx = (short)LOWORD(lp), my = (short)HIWORD(lp);
+            int thresh_x = GetSystemMetrics( SM_CXDRAG );
+            int thresh_y = GetSystemMetrics( SM_CYDRAG );
+            BOOL moved = FALSE;
+            if (thresh_x < 6) thresh_x = 6;
+            if (thresh_y < 6) thresh_y = 6;
+            if (launchers_cs_ready) EnterCriticalSection( &launchers_cs );
+            if (drag_launcher)
+            {
+                if (!drag_active &&
+                    (abs( mx - drag_start_x ) >= thresh_x || abs( my - drag_start_y ) >= thresh_y))
+                    drag_active = TRUE;
+                if (drag_active)
+                {
+                    int nx = clamp_icon_coord( mx - drag_off_x, desktop_width );
+                    int ny = clamp_icon_coord( my - drag_off_y, desktop_height );
+                    if (!drag_launcher->has_pos || drag_launcher->x != nx || drag_launcher->y != ny)
+                    {
+                        drag_launcher->x = nx;
+                        drag_launcher->y = ny;
+                        drag_launcher->has_pos = TRUE;
+                        moved = TRUE;
+                    }
+                }
+            }
+            if (launchers_cs_ready) LeaveCriticalSection( &launchers_cs );
+            if (moved) InvalidateRect( hwnd, NULL, TRUE );
+            return 0;
+        }
+        break;
+
+    case WM_LBUTTONUP:
+        if (!using_root && desktop_movable_icons_enabled() && drag_pending)
+        {
+            WCHAR save_path[MAX_PATH] = {0};
+            int sx = 0, sy = 0;
+            BOOL did_drag = FALSE;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            if (launchers_cs_ready) EnterCriticalSection( &launchers_cs );
+            if (drag_launcher && drag_active)
+            {
+                sx = snap_icon_coord( drag_launcher->x, desktop_width );
+                sy = snap_icon_coord( drag_launcher->y, desktop_height );
+                drag_launcher->x = sx;
+                drag_launcher->y = sy;
+                drag_launcher->has_pos = TRUE;
+                lstrcpynW( save_path, drag_launcher->path, ARRAY_SIZE(save_path) );
+                did_drag = TRUE;
+            }
+            drag_launcher = NULL;
+            drag_pending = FALSE;
+            drag_active = FALSE;
+            if (launchers_cs_ready) LeaveCriticalSection( &launchers_cs );
+            if (did_drag)
+            {
+                if (save_path[0]) save_launcher_pos( save_path, sx, sy );
+                InvalidateRect( hwnd, NULL, TRUE );
+            }
+            return 0;
+        }
+        break;
+
+    case WM_CAPTURECHANGED:
+        if (drag_pending || drag_active)
+        {
+            if (launchers_cs_ready) EnterCriticalSection( &launchers_cs );
+            drag_launcher = NULL;
+            drag_pending = FALSE;
+            drag_active = FALSE;
+            if (launchers_cs_ready) LeaveCriticalSection( &launchers_cs );
+        }
+        break;
+
     case WM_LBUTTONDBLCLK:
         if (!using_root)
         {
-            const struct launcher *launcher = launcher_from_point( (short)LOWORD(lp), (short)HIWORD(lp) );
-            if (launcher) ShellExecuteW( NULL, L"open", launcher->path, NULL, NULL, 0 );
+            WCHAR open_path[MAX_PATH] = {0};
+            const struct launcher *launcher;
+            if (launchers_cs_ready) EnterCriticalSection( &launchers_cs );
+            launcher = launcher_from_point_locked( (short)LOWORD(lp), (short)HIWORD(lp), NULL, NULL );
+            if (launcher) lstrcpynW( open_path, launcher->path, ARRAY_SIZE(open_path) );
+            if (launchers_cs_ready) LeaveCriticalSection( &launchers_cs );
+            if (open_path[0]) ShellExecuteW( NULL, L"open", open_path, NULL, NULL, 0 );
         }
         return 0;
 

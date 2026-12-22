@@ -37,6 +37,32 @@ static void apply_escape_sequences(char *str);
 
 #define YY_USER_ACTION update_location(yyget_extra(yyscanner), yyget_lloc(yyscanner));
 
+/* wine-hlsl-keyword-names: ported from BCD 0.1.1023 tools/patch-wine-vkd3d-keyword-names.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md;
+ * modified for Madeira 2026-12-21: opt-in. env.MADEIRA_HLSL_KEYWORD_NAMES = 1 turns it on; unset, every word below is the keyword as before. */
+static int madeira_hlsl_keyword_names(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv("MADEIRA_HLSL_KEYWORD_NAMES");
+        on = (e && e[0] == '1' && !e[1]);
+    }
+    return on;
+}
+
+/* wine-hlsl-point-name: ported from BCD 0.1.1023 tools/patch-wine-vkd3d-point-ident.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md;
+ * modified for Madeira 2026-12-21: opt-in. env.MADEIRA_HLSL_POINT_NAME = 1 turns it on; unset, every word below is the keyword as before. */
+static int madeira_hlsl_point_name(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv("MADEIRA_HLSL_POINT_NAME");
+        on = (e && e[0] == '1' && !e[1]);
+    }
+    return on;
+}
+
 %}
 
 %option bison-bridge
@@ -81,7 +107,22 @@ Buffer                  {return KW_BUFFER;              }
 ByteAddressBuffer       {return KW_BYTEADDRESSBUFFER;   }
 case                    {return KW_CASE;                }
 cbuffer                 {return KW_CBUFFER;             }
-centroid                {return KW_CENTROID;            }
+centroid/({WS}|{NEWLINE})+[A-Za-z_] {return KW_CENTROID;}
+centroid                {
+                            /* wine-hlsl-keyword-names:
+                             * `centroid` is the keyword only where white space and a type or a modifier follow it; anywhere else it
+                             * is a name (Direct3D 9 shaders use it so), which before was a syntax error. Same action as {IDENTIFIER}. */
+                            struct hlsl_ctx *ctx = yyget_extra(yyscanner);
+
+                            if (!madeira_hlsl_keyword_names()) return KW_CENTROID;
+
+                            yylval->name = hlsl_strdup(ctx, yytext);
+                            if (hlsl_get_var(ctx->cur_scope, yytext) || hlsl_get_function(ctx, yytext))
+                                return VAR_IDENTIFIER;
+                            if (hlsl_get_type(ctx->cur_scope, yytext, true, true))
+                                return TYPE_IDENTIFIER;
+                            return NEW_IDENTIFIER;
+                        }
 column_major            {return KW_COLUMN_MAJOR;        }
 ComputeShader           {return KW_COMPUTESHADER;       }
 compile                 {return KW_COMPILE;             }
@@ -109,9 +150,54 @@ inline                  {return KW_INLINE;              }
 inout                   {return KW_INOUT;               }
 InputPatch              {return KW_INPUTPATCH;          }
 LineStream              {return KW_LINESTREAM;          }
-line                    {return KW_LINE;                }
-lineadj                 {return KW_LINEADJ;             }
-linear                  {return KW_LINEAR;              }
+line/({WS}|{NEWLINE})+[A-Za-z_] {return KW_LINE;}
+line                    {
+                            /* wine-hlsl-keyword-names:
+                             * `line` is the keyword only where white space and a type or a modifier follow it; anywhere else it
+                             * is a name (Direct3D 9 shaders use it so), which before was a syntax error. Same action as {IDENTIFIER}. */
+                            struct hlsl_ctx *ctx = yyget_extra(yyscanner);
+
+                            if (!madeira_hlsl_keyword_names()) return KW_LINE;
+
+                            yylval->name = hlsl_strdup(ctx, yytext);
+                            if (hlsl_get_var(ctx->cur_scope, yytext) || hlsl_get_function(ctx, yytext))
+                                return VAR_IDENTIFIER;
+                            if (hlsl_get_type(ctx->cur_scope, yytext, true, true))
+                                return TYPE_IDENTIFIER;
+                            return NEW_IDENTIFIER;
+                        }
+lineadj/({WS}|{NEWLINE})+[A-Za-z_] {return KW_LINEADJ;}
+lineadj                 {
+                            /* wine-hlsl-keyword-names:
+                             * `lineadj` is the keyword only where white space and a type or a modifier follow it; anywhere else it
+                             * is a name (Direct3D 9 shaders use it so), which before was a syntax error. Same action as {IDENTIFIER}. */
+                            struct hlsl_ctx *ctx = yyget_extra(yyscanner);
+
+                            if (!madeira_hlsl_keyword_names()) return KW_LINEADJ;
+
+                            yylval->name = hlsl_strdup(ctx, yytext);
+                            if (hlsl_get_var(ctx->cur_scope, yytext) || hlsl_get_function(ctx, yytext))
+                                return VAR_IDENTIFIER;
+                            if (hlsl_get_type(ctx->cur_scope, yytext, true, true))
+                                return TYPE_IDENTIFIER;
+                            return NEW_IDENTIFIER;
+                        }
+linear/({WS}|{NEWLINE})+[A-Za-z_] {return KW_LINEAR;}
+linear                  {
+                            /* wine-hlsl-keyword-names:
+                             * `linear` is the keyword only where white space and a type or a modifier follow it; anywhere else it
+                             * is a name (Direct3D 9 shaders use it so), which before was a syntax error. Same action as {IDENTIFIER}. */
+                            struct hlsl_ctx *ctx = yyget_extra(yyscanner);
+
+                            if (!madeira_hlsl_keyword_names()) return KW_LINEAR;
+
+                            yylval->name = hlsl_strdup(ctx, yytext);
+                            if (hlsl_get_var(ctx->cur_scope, yytext) || hlsl_get_function(ctx, yytext))
+                                return VAR_IDENTIFIER;
+                            if (hlsl_get_type(ctx->cur_scope, yytext, true, true))
+                                return TYPE_IDENTIFIER;
+                            return NEW_IDENTIFIER;
+                        }
 matrix                  {return KW_MATRIX;              }
 namespace               {return KW_NAMESPACE;           }
 nointerpolation         {return KW_NOINTERPOLATION;     }
@@ -124,7 +210,23 @@ pass                    {return KW_PASS;                }
 PixelShader             {return KW_PIXELSHADER;         }
 PointStream             {return KW_POINTSTREAM;         }
 pixelshader             {return KW_PIXELSHADER;         }
-point                   {return KW_POINT;               }
+point/({WS}|{NEWLINE})+[A-Za-z_] {return KW_POINT;      }
+point                   {
+                            /* wine-hlsl-point-name:
+                             * `point` is the geometry-shader primitive only where white space and a type or a
+                             * modifier follow it; anywhere else it is a name (Direct3D 9 shaders use it so), which
+                             * before was a syntax error. Same action as {IDENTIFIER}. */
+                            struct hlsl_ctx *ctx = yyget_extra(yyscanner);
+
+                            if (!madeira_hlsl_point_name()) return KW_POINT;
+
+                            yylval->name = hlsl_strdup(ctx, yytext);
+                            if (hlsl_get_var(ctx->cur_scope, yytext) || hlsl_get_function(ctx, yytext))
+                                return VAR_IDENTIFIER;
+                            if (hlsl_get_type(ctx->cur_scope, yytext, true, true))
+                                return TYPE_IDENTIFIER;
+                            return NEW_IDENTIFIER;
+                        }
 RasterizerOrderedBuffer           {return KW_RASTERIZERORDEREDBUFFER;            }
 RasterizerOrderedStructuredBuffer {return KW_RASTERIZERORDEREDSTRUCTUREDBUFFER;  }
 RasterizerOrderedTexture1D        {return KW_RASTERIZERORDEREDTEXTURE1D;         }
@@ -182,8 +284,38 @@ TextureCube             {return KW_TEXTURECUBE;         }
 textureCUBE             {return KW_TEXTURECUBE;         }
 TextureCubeArray        {return KW_TEXTURECUBEARRAY;    }
 TriangleStream          {return KW_TRIANGLESTREAM;      }
-triangle                {return KW_TRIANGLE;            }
-triangleadj             {return KW_TRIANGLEADJ;         }
+triangle/({WS}|{NEWLINE})+[A-Za-z_] {return KW_TRIANGLE;}
+triangle                {
+                            /* wine-hlsl-keyword-names:
+                             * `triangle` is the keyword only where white space and a type or a modifier follow it; anywhere else it
+                             * is a name (Direct3D 9 shaders use it so), which before was a syntax error. Same action as {IDENTIFIER}. */
+                            struct hlsl_ctx *ctx = yyget_extra(yyscanner);
+
+                            if (!madeira_hlsl_keyword_names()) return KW_TRIANGLE;
+
+                            yylval->name = hlsl_strdup(ctx, yytext);
+                            if (hlsl_get_var(ctx->cur_scope, yytext) || hlsl_get_function(ctx, yytext))
+                                return VAR_IDENTIFIER;
+                            if (hlsl_get_type(ctx->cur_scope, yytext, true, true))
+                                return TYPE_IDENTIFIER;
+                            return NEW_IDENTIFIER;
+                        }
+triangleadj/({WS}|{NEWLINE})+[A-Za-z_] {return KW_TRIANGLEADJ;}
+triangleadj             {
+                            /* wine-hlsl-keyword-names:
+                             * `triangleadj` is the keyword only where white space and a type or a modifier follow it; anywhere else it
+                             * is a name (Direct3D 9 shaders use it so), which before was a syntax error. Same action as {IDENTIFIER}. */
+                            struct hlsl_ctx *ctx = yyget_extra(yyscanner);
+
+                            if (!madeira_hlsl_keyword_names()) return KW_TRIANGLEADJ;
+
+                            yylval->name = hlsl_strdup(ctx, yytext);
+                            if (hlsl_get_var(ctx->cur_scope, yytext) || hlsl_get_function(ctx, yytext))
+                                return VAR_IDENTIFIER;
+                            if (hlsl_get_type(ctx->cur_scope, yytext, true, true))
+                                return TYPE_IDENTIFIER;
+                            return NEW_IDENTIFIER;
+                        }
 true                    {return KW_TRUE;                }
 typedef                 {return KW_TYPEDEF;             }
 unsigned                {return KW_UNSIGNED;            }

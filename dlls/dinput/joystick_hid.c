@@ -1362,7 +1362,8 @@ static HRESULT hid_joystick_enum_created_effect_objects( IDirectInputDevice8W *i
     TRACE( "iface %p, callback %p, context %p, flags %#lx.\n", iface, callback, context, flags );
 
     LIST_FOR_EACH_ENTRY_SAFE(effect, next, &impl->effect_list, struct hid_joystick_effect, entry)
-        if (callback( &effect->IDirectInputEffect_iface, context ) != DIENUM_CONTINUE) break;
+/* wine-dinput-cdecl-callbacks: ported from BCD 0.1.1023 tools/patch-wine-dinput-cdecl-callbacks.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
+        if (madeira_enum_cb( callback, &effect->IDirectInputEffect_iface, context ) != DIENUM_CONTINUE) break;
 
     return DI_OK;
 }

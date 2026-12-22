@@ -45,6 +45,20 @@ static inline struct dinput *impl_from_IDirectInput8W( IDirectInput8W *iface )
     return CONTAINING_RECORD( iface, struct dinput, IDirectInput8W_iface );
 }
 
+/* wine-dinput-cdecl-callbacks: ported from BCD 0.1.1023 tools/patch-wine-dinput-cdecl-callbacks.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
+BOOL madeira_dinput_cdecl_callbacks(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        WCHAR value[4];
+        DWORD len = GetEnvironmentVariableW( L"MADEIRA_DINPUT_CDECL_CALLBACKS", value, ARRAY_SIZE(value) );
+        on = (len == 1 && value[0] == '1');
+    }
+    return on;
+}
+
+
 #if defined __i386__ && defined _MSC_VER
 __declspec(naked) BOOL enum_callback_wrapper(void *callback, const void *instance, void *ref)
 {
@@ -76,6 +90,43 @@ __ASM_GLOBAL_FUNC( enum_callback_wrapper,
     "ret" )
 #else
 #define enum_callback_wrapper(callback, instance, ref) (callback)((instance), (ref))
+#endif
+
+/* madeira-bcd: dinput-cdecl-callbacks-v1: the five-argument twin of enum_callback_wrapper, for EnumDevicesBySemantics' callback */
+#if defined __i386__ && defined _MSC_VER
+__declspec(naked) BOOL enum_callback_wrapper5(void *callback, const void *a, const void *b, DWORD c, DWORD d, void *ref)
+{
+    __asm
+    {
+        push ebp
+        mov ebp, esp
+        push [ebp+28]
+        push [ebp+24]
+        push [ebp+20]
+        push [ebp+16]
+        push [ebp+12]
+        call [ebp+8]
+        leave
+        ret
+    }
+}
+#elif defined __i386__ && defined __GNUC__
+__ASM_GLOBAL_FUNC( enum_callback_wrapper5,
+    "pushl %ebp\n\t"
+    __ASM_CFI(".cfi_adjust_cfa_offset 4\n\t")
+    __ASM_CFI(".cfi_rel_offset %ebp,0\n\t")
+    "movl %esp,%ebp\n\t"
+    __ASM_CFI(".cfi_def_cfa_register %ebp\n\t")
+    "pushl 28(%ebp)\n\t"
+    "pushl 24(%ebp)\n\t"
+    "pushl 20(%ebp)\n\t"
+    "pushl 16(%ebp)\n\t"
+    "pushl 12(%ebp)\n\t"
+    "call *8(%ebp)\n\t"
+    "leave\n\t"
+    __ASM_CFI(".cfi_def_cfa %esp,4\n\t")
+    __ASM_CFI(".cfi_same_value %ebp\n\t")
+    "ret" )
 #endif
 
 static HRESULT WINAPI dinput7_EnumDevices( IDirectInput7W *iface, DWORD type, LPDIENUMDEVICESCALLBACKW callback,
@@ -590,7 +641,7 @@ static HRESULT WINAPI dinput8_EnumDevicesBySemantics( IDirectInput8W *iface, con
         else if (FAILED(hr = IDirectInputDevice8_EnumObjects( device, enum_device_object_semantics, &object_params, DIDFT_ALL )))
             WARN( "Failed to enumerate device %p objects, hr %#lx\n", device, hr );
         else
-            ret = callback( &object_params.instance, device, object_params.flags, params.device_count, context );
+            ret = madeira_enum_cb5( callback, &object_params.instance, device, object_params.flags, params.device_count, context );
 
         IDirectInputDevice8_Release( device );
         if (ret == DIENUM_STOP) goto cleanup;

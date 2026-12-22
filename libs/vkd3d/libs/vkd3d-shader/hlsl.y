@@ -1411,6 +1411,52 @@ static void add_effect_group(struct hlsl_ctx *ctx, const char *name, struct hlsl
     hlsl_add_var(ctx, var);
 }
 
+/* wine-hlsl-register-target: ported from BCD 0.1.1023 tools/patch-wine-vkd3d-register-target.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only,
+ * see LICENSE-BCD.md; modified for Madeira 2026-12-21: opt-in (env.MADEIRA_HLSL_REGISTER_TARGET = 1). A reservation that names a shader
+ * target, register(ps, c0) or register(ps_3_0, c0), applies only when compiling for that shader type, as Direct3D's compiler does;
+ * for another type it is ignored. Before, every such reservation was a compile error (hlsl_fixme). */
+static bool madeira_reservation_target_applies(struct hlsl_ctx *ctx, const char *target,
+        const struct vkd3d_shader_location *loc)
+{
+    static const struct
+    {
+        const char *name;
+        enum vkd3d_shader_type type;
+    }
+    types[] =
+    {
+        {"ps", VKD3D_SHADER_TYPE_PIXEL},
+        {"vs", VKD3D_SHADER_TYPE_VERTEX},
+        {"gs", VKD3D_SHADER_TYPE_GEOMETRY},
+        {"hs", VKD3D_SHADER_TYPE_HULL},
+        {"ds", VKD3D_SHADER_TYPE_DOMAIN},
+        {"cs", VKD3D_SHADER_TYPE_COMPUTE},
+    };
+    static int on = -1;
+    size_t len = strcspn(target, "_");
+    unsigned int i;
+
+    if (on < 0)
+    {
+        const char *e = getenv("MADEIRA_HLSL_REGISTER_TARGET");
+        on = (e && e[0] == '1' && !e[1]);
+    }
+    if (!on)   /* as before: not supported */
+    {
+        hlsl_fixme(ctx, loc, "Reservation shader target %s.", target);
+        return true;
+    }
+
+    for (i = 0; i < ARRAY_SIZE(types); ++i)
+    {
+        if (len == 2 && !ascii_strncasecmp(target, types[i].name, 2))
+            return ctx->profile->type == types[i].type;
+    }
+    hlsl_warning(ctx, loc, VKD3D_SHADER_WARNING_HLSL_UNKNOWN_ATTRIBUTE,
+            "Unknown shader target '%s' in a register reservation; the reservation is kept.", target);
+    return true;
+}
+
 static bool parse_reservation_index(struct hlsl_ctx *ctx, const char *string, unsigned int bracket_offset,
         struct hlsl_reg_reservation *reservation)
 {
@@ -8040,12 +8086,17 @@ colon_attributes:
         }
     | colon_attributes register_reservation
         {
-            if ($$.reg_reservation.reg_type)
-                hlsl_fixme(ctx, &@2, "Multiple register() reservations.");
+            /* wine-hlsl-register-target: reservations for another stage are empty.
+             * Keep any earlier binding selected for the current stage. */
+            if ($2.reg_type)
+            {
+                if ($$.reg_reservation.reg_type)
+                    hlsl_fixme(ctx, &@2, "Multiple register() reservations.");
 
-            $$.reg_reservation.reg_type = $2.reg_type;
-            $$.reg_reservation.reg_index = $2.reg_index;
-            $$.reg_reservation.reg_space = $2.reg_space;
+                $$.reg_reservation.reg_type = $2.reg_type;
+                $$.reg_reservation.reg_index = $2.reg_index;
+                $$.reg_reservation.reg_space = $2.reg_space;
+            }
         }
     | colon_attributes packoffset_reservation
         {
@@ -8120,7 +8171,9 @@ register_reservation:
             memset(&$$, 0, sizeof($$));
             if (parse_reservation_index(ctx, $6, 0, &$$))
             {
-                hlsl_fixme(ctx, &@4, "Reservation shader target %s.", $4);
+                /* madeira-bcd: register-target */
+                if (!madeira_reservation_target_applies(ctx, $4, &@4))
+                    memset(&$$, 0, sizeof($$));
             }
             else if (parse_reservation_space($6, &$$.reg_space))
             {
@@ -8157,7 +8210,8 @@ register_reservation:
         }
     | ':' KW_REGISTER '(' any_identifier ',' any_identifier '[' expr ']' ')'
         {
-            hlsl_fixme(ctx, &@4, "Reservation shader target %s.", $4);
+            /* madeira-bcd: register-target */
+            bool madeira_applies = madeira_reservation_target_applies(ctx, $4, &@4);
 
             memset(&$$, 0, sizeof($$));
             if (!parse_reservation_index(ctx, $6, evaluate_static_expression_as_uint(ctx, $8, &@8), &$$))
@@ -8166,13 +8220,16 @@ register_reservation:
                         "Invalid register reservation '%s'.", $6);
             }
 
+            if (!madeira_applies)
+                memset(&$$, 0, sizeof($$));
             vkd3d_free($4);
             vkd3d_free($6);
             vkd3d_free($8);
         }
     | ':' KW_REGISTER '(' any_identifier ',' any_identifier ',' any_identifier ')'
         {
-            hlsl_fixme(ctx, &@4, "Reservation shader target %s.", $4);
+            /* madeira-bcd: register-target */
+            bool madeira_applies = madeira_reservation_target_applies(ctx, $4, &@4);
 
             memset(&$$, 0, sizeof($$));
             if (!parse_reservation_index(ctx, $6, 0, &$$))
@@ -8183,13 +8240,16 @@ register_reservation:
                 hlsl_error(ctx, &@8, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
                         "Invalid register space reservation '%s'.", $8);
 
+            if (!madeira_applies)
+                memset(&$$, 0, sizeof($$));
             vkd3d_free($4);
             vkd3d_free($6);
             vkd3d_free($8);
         }
     | ':' KW_REGISTER '(' any_identifier ',' any_identifier '[' expr ']' ',' any_identifier ')'
         {
-            hlsl_fixme(ctx, &@4, "Reservation shader target %s.", $4);
+            /* madeira-bcd: register-target */
+            bool madeira_applies = madeira_reservation_target_applies(ctx, $4, &@4);
 
             memset(&$$, 0, sizeof($$));
             if (!parse_reservation_index(ctx, $6, evaluate_static_expression_as_uint(ctx, $8, &@8), &$$))
@@ -8202,6 +8262,8 @@ register_reservation:
                 hlsl_error(ctx, &@11, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
                         "Invalid register space reservation '%s'.", $11);
 
+            if (!madeira_applies)
+                memset(&$$, 0, sizeof($$));
             vkd3d_free($4);
             vkd3d_free($6);
             vkd3d_free($8);

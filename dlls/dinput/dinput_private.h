@@ -27,6 +27,23 @@
 #include "dinputd.h"
 #include "wine/list.h"
 
+/* wine-dinput-cdecl-callbacks: ported from BCD 0.1.1023 tools/patch-wine-dinput-cdecl-callbacks.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
+/* madeira-bcd: dinput-cdecl-callbacks-v1 (tools/patch-wine-dinput-cdecl-callbacks.py, round 669): a program's callback is called through a
+ * frame, so a cdecl callback cannot unbalance the stack (enum_callback_wrapper is defined in dinput.c). */
+#if defined __i386__ && (defined __GNUC__ || defined _MSC_VER)
+extern BOOL enum_callback_wrapper( void *callback, const void *instance, void *ref );
+extern BOOL enum_callback_wrapper5( void *callback, const void *a, const void *b, DWORD c, DWORD d, void *ref );
+#else
+#define enum_callback_wrapper(callback, instance, ref) (callback)((instance), (ref))
+#define enum_callback_wrapper5(callback, a, b, c, d, ref) (callback)((a), (b), (c), (d), (ref))
+#endif
+/* env.MADEIRA_DINPUT_CDECL_CALLBACKS = 1 turns the framed calls on; unset, every callback is called directly, as before. */
+extern BOOL madeira_dinput_cdecl_callbacks(void);
+#define madeira_enum_cb(callback, instance, ref) \
+    (madeira_dinput_cdecl_callbacks() ? enum_callback_wrapper( (callback), (instance), (ref) ) : (callback)( (instance), (ref) ))
+#define madeira_enum_cb5(callback, a, b, c, d, ref) \
+    (madeira_dinput_cdecl_callbacks() ? enum_callback_wrapper5( (callback), (a), (b), (c), (d), (ref) ) : (callback)( (a), (b), (c), (d), (ref) ))
+
 extern HINSTANCE DINPUT_instance;
 
 struct dinput

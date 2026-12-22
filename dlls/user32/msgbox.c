@@ -321,6 +321,31 @@ static void MSGBOX_OnInit(HWND hwnd, LPMSGBOXPARAMSW lpmb)
 }
 
 
+/* wine-msgbox-timeout: ported from BCD 0.1.1023 tools/patch-wine-msgbox-timeout.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
+/* madeira-bcd: MessageBoxTimeout (tools/patch-wine-msgbox-timeout.py, round 660 M106): the dialog's parameter is a copy of the caller's
+ * MSGBOXPARAMSW (first, so a cast to LPMSGBOXPARAMSW stays valid) and the time in milliseconds; 0 = no timer. */
+#define MADEIRA_MSGBOX_TIMER    0x4d42
+#define MADEIRA_MB_TIMEDOUT     32000
+struct madeira_msgbox_args
+{
+    MSGBOXPARAMSW mbp;
+    DWORD         timeout;
+};
+static BOOL madeira_msgbox_timeout(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        WCHAR value[4];
+        DWORD len = GetEnvironmentVariableW( L"MADEIRA_MSGBOX_TIMEOUT", value, ARRAY_SIZE(value) );
+        on = (len == 1 && value[0] == '1');
+    }
+    return on;
+}
+
+static INT msgbox_indirect_a( LPMSGBOXPARAMSA msgbox, DWORD timeout );
+static INT msgbox_indirect_w( LPMSGBOXPARAMSW msgbox, DWORD timeout );
+
 /**************************************************************************
  *           MSGBOX_DlgProc
  *
@@ -336,8 +361,21 @@ static INT_PTR CALLBACK MSGBOX_DlgProc( HWND hwnd, UINT message,
        NtUserSetWindowContextHelpId(hwnd, mbp->dwContextHelpId);
        MSGBOX_OnInit(hwnd, mbp);
        SetPropA(hwnd, "WINE_MSGBOX_HELPCALLBACK", mbp->lpfnMsgBoxCallback);
+       {   /* madeira-bcd: MessageBoxTimeout */
+           DWORD timeout = ((struct madeira_msgbox_args *)lParam)->timeout;
+           if (timeout && timeout != INFINITE && timeout <= 0x7fffffff)
+               SetTimer(hwnd, MADEIRA_MSGBOX_TIMER, timeout, NULL);
+       }
        break;
    }
+
+   case WM_TIMER:
+    if (wParam == MADEIRA_MSGBOX_TIMER)   /* madeira-bcd: MessageBoxTimeout */
+    {
+        NtUserKillTimer(hwnd, MADEIRA_MSGBOX_TIMER);   /* user32.spec forwards KillTimer to this */
+        EndDialog(hwnd, MADEIRA_MB_TIMEDOUT);
+    }
+    break;
 
    case WM_COMMAND:
     switch (LOWORD(wParam))
@@ -451,8 +489,21 @@ INT WINAPI MessageBoxExW( HWND hWnd, LPCWSTR text, LPCWSTR title,
 INT WINAPI MessageBoxTimeoutA( HWND hWnd, LPCSTR text, LPCSTR title,
                                UINT type, WORD langid, DWORD timeout )
 {
-    FIXME("timeout not supported (%lu)\n", timeout);
-    return MessageBoxExA( hWnd, text, title, type, langid );
+    MSGBOXPARAMSA msgbox;
+
+    msgbox.cbSize = sizeof(msgbox);
+    msgbox.hwndOwner = hWnd;
+    msgbox.hInstance = 0;
+    msgbox.lpszText = text;
+    msgbox.lpszCaption = title;
+    msgbox.dwStyle = type;
+    msgbox.lpszIcon = NULL;
+    msgbox.dwContextHelpId = 0;
+    msgbox.lpfnMsgBoxCallback = NULL;
+    msgbox.dwLanguageId = langid;
+
+    if (!madeira_msgbox_timeout()) timeout = 0;   /* off: no timer, as before */
+    return msgbox_indirect_a( &msgbox, timeout );
 }
 
 /**************************************************************************
@@ -461,14 +512,32 @@ INT WINAPI MessageBoxTimeoutA( HWND hWnd, LPCSTR text, LPCSTR title,
 INT WINAPI MessageBoxTimeoutW( HWND hWnd, LPCWSTR text, LPCWSTR title,
                                UINT type, WORD langid, DWORD timeout )
 {
-    FIXME("timeout not supported (%lu)\n", timeout);
-    return MessageBoxExW( hWnd, text, title, type, langid );
+    MSGBOXPARAMSW msgbox;
+
+    msgbox.cbSize = sizeof(msgbox);
+    msgbox.hwndOwner = hWnd;
+    msgbox.hInstance = 0;
+    msgbox.lpszText = text;
+    msgbox.lpszCaption = title;
+    msgbox.dwStyle = type;
+    msgbox.lpszIcon = NULL;
+    msgbox.dwContextHelpId = 0;
+    msgbox.lpfnMsgBoxCallback = NULL;
+    msgbox.dwLanguageId = langid;
+
+    if (!madeira_msgbox_timeout()) timeout = 0;   /* off: no timer, as before */
+    return msgbox_indirect_w( &msgbox, timeout );
 }
 
 /**************************************************************************
  *		MessageBoxIndirectA (USER32.@)
  */
 INT WINAPI MessageBoxIndirectA( LPMSGBOXPARAMSA msgbox )
+{
+    return msgbox_indirect_a( msgbox, 0 );
+}
+
+static INT msgbox_indirect_a( LPMSGBOXPARAMSA msgbox, DWORD timeout )
 {
     MSGBOXPARAMSW msgboxW;
     UNICODE_STRING textW, captionW, iconW;
@@ -504,7 +573,7 @@ INT WINAPI MessageBoxIndirectA( LPMSGBOXPARAMSA msgbox )
     msgboxW.lpfnMsgBoxCallback = msgbox->lpfnMsgBoxCallback;
     msgboxW.dwLanguageId = msgbox->dwLanguageId;
 
-    ret = MessageBoxIndirectW(&msgboxW);
+    ret = msgbox_indirect_w(&msgboxW, timeout);
 
     if (!IS_INTRESOURCE(textW.Buffer)) RtlFreeUnicodeString(&textW);
     if (!IS_INTRESOURCE(captionW.Buffer)) RtlFreeUnicodeString(&captionW);
@@ -517,6 +586,12 @@ INT WINAPI MessageBoxIndirectA( LPMSGBOXPARAMSA msgbox )
  */
 INT WINAPI MessageBoxIndirectW( LPMSGBOXPARAMSW msgbox )
 {
+    return msgbox_indirect_w( msgbox, 0 );
+}
+
+static INT msgbox_indirect_w( LPMSGBOXPARAMSW msgbox, DWORD timeout )
+{
+    struct madeira_msgbox_args args;
     LPVOID tmplate;
     HRSRC hRes;
     int ret;
@@ -541,8 +616,10 @@ INT WINAPI MessageBoxIndirectW( LPMSGBOXPARAMSW msgbox )
     }
 
     NtUserModifyUserStartupInfoFlags( STARTF_USESHOWWINDOW, 0 );
+    args.mbp = *msgbox;   /* madeira-bcd: MessageBoxTimeout */
+    args.timeout = timeout;
     ret=DialogBoxIndirectParamW(msgbox->hInstance, tmplate,
-                                msgbox->hwndOwner, MSGBOX_DlgProc, (LPARAM)msgbox);
+                                msgbox->hwndOwner, MSGBOX_DlgProc, (LPARAM)&args);
 
     if ((msgbox->dwStyle & MB_TASKMODAL) && (msgbox->hwndOwner==NULL))
     {
