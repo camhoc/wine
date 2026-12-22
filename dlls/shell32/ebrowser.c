@@ -654,8 +654,24 @@ static LRESULT navpane_on_wm_size_move(ExplorerBrowserImpl *This)
     return FALSE;
 }
 
+/* wine-shell32-navpane-null: ported from BCD 0.1.1023 tools/patch-wine-shell32-navpane-null.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
+static BOOL madeira_navpane_null(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        WCHAR value[4];
+        DWORD len = GetEnvironmentVariableW( L"MADEIRA_SHELL32_NAVPANE", value, ARRAY_SIZE(value) );
+        on = (len == 1 && value[0] == '1');
+    }
+    return on;
+}
+
 static LRESULT navpane_on_wm_destroy(ExplorerBrowserImpl *This)
 {
+    /* madeira-bcd: navpane null (tools/patch-wine-shell32-navpane-null.py, night round 2026-11-11, A4 S5): when explorerframe.dll is missing the tree control
+     * was never created (navpane_on_wm_create failed and left pnstc2 NULL); closing the window must not call through it. */
+    if (!This->navpane.pnstc2 && madeira_navpane_null()) return TRUE;   /* env.MADEIRA_SHELL32_NAVPANE = 1 */
     INameSpaceTreeControl2_TreeUnadvise(This->navpane.pnstc2, This->navpane.nstc_cookie);
     INameSpaceTreeControl2_Release(This->navpane.pnstc2);
     This->navpane.pnstc2 = NULL;

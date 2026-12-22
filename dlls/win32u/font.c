@@ -5173,6 +5173,18 @@ static INT enum_fonts( const LOGFONTW *lf, const TEXTMETRICW *tm, DWORD type, LP
 /***********************************************************************
  *           NtGdiEnumFonts    (win32u.@)
  */
+/* wine-enumfonts-facename: ported from BCD 0.1.1023 tools/patch-wine-enumfonts-facename.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
+static int madeira_enumfonts_facename(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_ENUMFONTS_FACENAME" );
+        on = (e && e[0] == '1' && !e[1]);
+    }
+    return on;
+}
+
 BOOL WINAPI NtGdiEnumFonts( HDC hdc, ULONG type, ULONG win32_compat, ULONG face_name_len,
                             const WCHAR *face_name, ULONG charset, ULONG *count, void *buf )
 {
@@ -5186,6 +5198,12 @@ BOOL WINAPI NtGdiEnumFonts( HDC hdc, ULONG type, ULONG win32_compat, ULONG face_
 
     memset( &lf, 0, sizeof(lf) );
     lf.lfCharSet = charset;
+    /* madeira-bcd: NtGdiEnumFonts face name (tools/patch-wine-enumfonts-facename.py, night round 2026-11-11, FINAL FANTASY VII's Qt 4 launcher, 9J06NQ):
+     * gdi32's EnumFontFamiliesExW passes lstrlenW(lf->lfFaceName). A LOGFONTW whose face name holds 32 characters and no terminator
+     * (Qt 4 copies qMin(length + 1, 32) characters of a family name of 32 or more) makes that 33, and the copy overran the 32-WCHAR
+     * field of `lf`: the iOS SDK fortifies memcpy, so the host aborted in __chk_fail_overflow and the program ended with c0000026.
+     * A name that does not fit is cut to 31 characters (the field keeps its terminator); 32 or fewer are copied as before. */
+    if (face_name_len > LF_FACESIZE && madeira_enumfonts_facename()) face_name_len = LF_FACESIZE - 1;   /* env.MADEIRA_ENUMFONTS_FACENAME = 1 */
     if (face_name_len) memcpy( lf.lfFaceName, face_name, face_name_len * sizeof(WCHAR) );
 
     fe.hdc     = hdc;

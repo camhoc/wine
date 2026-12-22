@@ -4848,6 +4848,25 @@ static NTSTATUS strip_globalroot( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_na
  *
  * nt_name.Buffer and unix_name must be freed by caller in all cases.
  */
+/* wine-hide-host-version-plist: ported from BCD 0.1.1023 tools/patch-wine-hide-host-version-plist.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
+#ifdef WINE_IOS
+/* madeira-bcd: hide host version plist (tools/patch-wine-hide-host-version-plist.py, round 630): the iOS host's own version file. A Windows
+ * Python's platform.mac_ver() (Ren'Py 6.99 calls it at import) found it through Wine's "absolute /path is a Unix path" rule,
+ * decided it runs on a Mac and called os.uname(), which a Windows build does not have. Exactly this one file is reported as not
+ * found; every other host path is untouched. */
+static BOOL ios_hidden_host_file( const char *unix_name, ULONG len )
+{
+    static const char hidden[] = "/System/Library/CoreServices/SystemVersion.plist";
+    static int on = -1;
+    if (on < 0)   /* env.MADEIRA_HIDE_HOST_VERSION_PLIST = 1 */
+    {
+        const char *e = getenv( "MADEIRA_HIDE_HOST_VERSION_PLIST" );
+        on = (e && e[0] == '1' && !e[1]);
+    }
+    return on && len == sizeof(hidden) - 1 && !strncasecmp( unix_name, hidden, len );
+}
+#endif
+
 NTSTATUS get_nt_and_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name,
                                 char **unix_name_ret, UINT disposition, BOOL open_reparse )
 {
@@ -4871,6 +4890,10 @@ NTSTATUS get_nt_and_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name
         lenA = ntdll_wcstoumbs( name, lenW, unix_name, lenW * 3, FALSE );
         for (ULONG i = 0; i < lenA; i++) if (unix_name[i] == '\\') unix_name[i] = '/';
 
+#ifdef WINE_IOS
+        /* madeira-bcd: hide host version plist: *unix_name_ret is set, the caller frees it */
+        if (ios_hidden_host_file( unix_name, lenA )) return STATUS_OBJECT_NAME_NOT_FOUND;
+#endif
         status = find_drive_nt_root( unix_name, lenA, &buffer, disposition );
         if (buffer)
         {

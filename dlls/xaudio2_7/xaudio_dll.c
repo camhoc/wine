@@ -469,6 +469,37 @@ static const FAudioVoiceCallback FAudioVoiceCallback_Vtbl = {
     XA2VCB_OnVoiceProcessingPassStart
 };
 
+/* wine-xaudio2-callbacks: ported from BCD 0.1.1023 tools/patch-wine-xaudio2-callbacks.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
+/* madeira-bcd: xaudio2 engine callbacks (tools/patch-wine-xaudio2-callbacks.py, round 630, Skyrim 93EMSH): with env
+ * MADEIRA_XAUDIO2_CALLBACK_ORDER=1 (only the exact value 1) RegisterForCallbacks publishes the array before the count and the
+ * engine-callback passes, which FAudio's audio thread runs without the engine's lock, read the count before the array. The old
+ * order (count, realloc, store) let a pass see the new count with a NULL array. Unset, 0 or anything else: unchanged. */
+static BOOL xa2_callback_order(void)
+{
+    static LONG enabled = -1;
+
+    if (enabled < 0)
+    {
+        WCHAR value[4];
+        DWORD err = GetLastError();
+        DWORD len = GetEnvironmentVariableW( L"MADEIRA_XAUDIO2_CALLBACK_ORDER", value, ARRAY_SIZE(value) );
+        LONG on = (len == 1 && value[0] == '1');
+        SetLastError( err );
+        if (InterlockedCompareExchange( &enabled, on, -1 ) == -1 && on)
+            ERR( "[xaudio2-cb] MADEIRA_XAUDIO2_CALLBACK_ORDER=1: callbacks are published before their count\n" );
+    }
+    return enabled > 0;
+}
+
+/* the count first, then the array (RegisterForCallbacks publishes them in the opposite order) */
+static UINT32 xa2_callbacks_snapshot(IXAudio2Impl *This, IXAudio2EngineCallback ***cbs)
+{
+    UINT32 n = *(volatile UINT32 *)&This->ncbs;
+    MemoryBarrier();
+    *cbs = *(IXAudio2EngineCallback ** volatile *)&This->cbs;
+    return *cbs ? n : 0;
+}
+
 /* Engine Callbacks */
 
 static inline IXAudio2Impl *impl_from_FAudioEngineCallback(FAudioEngineCallback *iface)
@@ -481,6 +512,14 @@ static void FAUDIOCALL XA2ECB_OnProcessingPassStart(FAudioEngineCallback *iface)
     IXAudio2Impl *This = impl_from_FAudioEngineCallback(iface);
     int i;
     TRACE("%p\n", This);
+    if (xa2_callback_order())   /* madeira-bcd: xaudio2 engine callbacks */
+    {
+        IXAudio2EngineCallback **cbs;
+        UINT32 n = xa2_callbacks_snapshot(This, &cbs);
+        for(i = 0; i < n && cbs[i]; ++i)
+            IXAudio2EngineCallback_OnProcessingPassStart(cbs[i]);
+        return;
+    }
     for(i = 0; i < This->ncbs && This->cbs[i]; ++i)
         IXAudio2EngineCallback_OnProcessingPassStart(This->cbs[i]);
 }
@@ -490,6 +529,14 @@ static void FAUDIOCALL XA2ECB_OnProcessingPassEnd(FAudioEngineCallback *iface)
     IXAudio2Impl *This = impl_from_FAudioEngineCallback(iface);
     int i;
     TRACE("%p\n", This);
+    if (xa2_callback_order())   /* madeira-bcd: xaudio2 engine callbacks */
+    {
+        IXAudio2EngineCallback **cbs;
+        UINT32 n = xa2_callbacks_snapshot(This, &cbs);
+        for(i = 0; i < n && cbs[i]; ++i)
+            IXAudio2EngineCallback_OnProcessingPassEnd(cbs[i]);
+        return;
+    }
     for(i = 0; i < This->ncbs && This->cbs[i]; ++i)
         IXAudio2EngineCallback_OnProcessingPassEnd(This->cbs[i]);
 }
@@ -500,6 +547,14 @@ static void FAUDIOCALL XA2ECB_OnCriticalError(FAudioEngineCallback *iface,
     IXAudio2Impl *This = impl_from_FAudioEngineCallback(iface);
     int i;
     TRACE("%p\n", This);
+    if (xa2_callback_order())   /* madeira-bcd: xaudio2 engine callbacks */
+    {
+        IXAudio2EngineCallback **cbs;
+        UINT32 n = xa2_callbacks_snapshot(This, &cbs);
+        for(i = 0; i < n && cbs[i]; ++i)
+            IXAudio2EngineCallback_OnCriticalError(cbs[i], error);
+        return;
+    }
     for(i = 0; i < This->ncbs && This->cbs[i]; ++i)
         IXAudio2EngineCallback_OnCriticalError(This->cbs[i], error);
 }
@@ -1548,6 +1603,29 @@ static HRESULT WINAPI IXAudio2Impl_RegisterForCallbacks(IXAudio2 *iface,
             LeaveCriticalSection(&This->lock);
             return S_OK;
         }
+    }
+
+    if (xa2_callback_order())   /* madeira-bcd: xaudio2 engine callbacks */
+    {
+        /* a new array, filled, then published, then the count (i == This->ncbs here). The old array stays allocated: a pass
+         * on the audio thread may still be reading it. */
+        IXAudio2EngineCallback **cbs = malloc((This->ncbs + 1) * sizeof(*cbs));
+        UINT32 k;
+
+        if (!cbs)
+        {
+            LeaveCriticalSection(&This->lock);
+            return E_OUTOFMEMORY;
+        }
+        for (k = 0; k < This->ncbs; ++k)
+            cbs[k] = This->cbs[k];
+        cbs[i] = pCallback;
+        MemoryBarrier();
+        *(IXAudio2EngineCallback ** volatile *)&This->cbs = cbs;
+        MemoryBarrier();
+        *(volatile UINT32 *)&This->ncbs = i + 1;
+        LeaveCriticalSection(&This->lock);
+        return S_OK;
     }
 
     This->ncbs++;

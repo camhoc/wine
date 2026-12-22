@@ -3563,11 +3563,42 @@ NTSTATUS WINAPI NtSignalAndWaitForSingleObject( HANDLE signal, HANDLE wait,
 }
 
 
+/* wine-overlapped-system-apc: ported from BCD 0.1.1023 tools/patch-wine-overlapped-system-apc.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
+#ifdef WINE_IOS
+/* overlapped-system-apc:begin -- dispatch system completions without an alertable wait or consuming an event. */
+static void ios_yield_system_apcs(void)
+{
+    static int enabled = -1;
+    static __thread int active;
+    int saved_errno = errno;
+    struct user_apc apc;
+    extern int ios_alert_exit_safe(void);
+
+    if (__atomic_load_n( &enabled, __ATOMIC_ACQUIRE ) == -1)
+    {
+        const char *value = getenv( "MADEIRA_OVERLAPPED_SYSTEM_APC" );
+        __atomic_store_n( &enabled, value && value[0] == '1' && !value[1], __ATOMIC_RELEASE );
+    }
+    if (__atomic_load_n( &enabled, __ATOMIC_ACQUIRE ) && !active && ios_alert_exit_safe())
+    {
+        active = 1;
+        /* server_wait() yields on timeout; use the lower-level loop to avoid recursion. */
+        server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, NULL, &apc );
+        active = 0;
+    }
+    errno = saved_errno;
+}
+/* overlapped-system-apc:end */
+#endif
+
 /******************************************************************
  *		NtYieldExecution (NTDLL.@)
  */
 NTSTATUS WINAPI NtYieldExecution(void)
 {
+#ifdef WINE_IOS
+    ios_yield_system_apcs();
+#endif
     IOS_ECO_POLL();   /* ml1133 */
 #ifdef WINE_IOS
     /* iOS-Madeira ml1063: ADAPTIVE YIELD. A game thread that spins
@@ -3658,6 +3689,20 @@ NTSTATUS WINAPI NtYieldExecution(void)
 /******************************************************************
  *		NtDelayExecution (NTDLL.@)
  */
+/* wine-sleep-kernel-apc: ported from BCD 0.1.1023 tools/patch-wine-sleep-kernel-apc.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
+#ifdef WINE_IOS
+/* madeira-bcd sleep-kernel-apc (tools/patch-wine-sleep-kernel-apc.py): with env.MADEIRA_SLEEP_KERNEL_APC = 1 a
+ * non-alertable sleep waits in the server with SELECT_INTERRUPTIBLE, so a system APC (an I/O completion) queued for
+ * the sleeping thread runs during the sleep, as on Windows; on iOS nothing can interrupt the host select(). Read at
+ * each sleep, so the value is the session's own. */
+static int madeira_sleep_kernel_apc(void)
+{
+    const char *e = getenv( "MADEIRA_SLEEP_KERNEL_APC" );
+
+    return e && e[0] == '1' && !e[1];
+}
+#endif
+
 NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeout )
 {
     unsigned int status = STATUS_SUCCESS;
@@ -3683,6 +3728,10 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
 
     if (!timeout || timeout->QuadPart == TIMEOUT_INFINITE)  /* sleep forever */
     {
+#ifdef WINE_IOS
+        if (madeira_sleep_kernel_apc())   /* madeira-bcd sleep-kernel-apc */
+            for (;;) server_wait( NULL, 0, SELECT_INTERRUPTIBLE, NULL );
+#endif
         for (;;) select( 0, NULL, NULL, NULL, NULL );
     }
     else
@@ -3700,6 +3749,13 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
            we only care about the result of the yield for zero timeouts */
         status = NtYieldExecution();
         if (!when) return status;
+#ifdef WINE_IOS
+        if (madeira_sleep_kernel_apc())   /* madeira-bcd sleep-kernel-apc: system APCs run during the sleep */
+        {
+            server_wait( NULL, 0, SELECT_INTERRUPTIBLE, timeout );
+            return STATUS_SUCCESS;
+        }
+#endif
 
         for (;;)
         {

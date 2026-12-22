@@ -1405,6 +1405,45 @@ static BOOL arm64ec_iat_is_exported_x64( HMODULE module, const IMAGE_THUNK_DATA 
 }
 #endif
 
+/* wine-import-appdir: ported from BCD 0.1.1023 tools/patch-wine-loader-import-appdir.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
+/* madeira-bcd: [import-miss] and [import-appdir] (tools/patch-wine-loader-import-appdir.py, round 669 agent B S7; Doki Doki Literature Club
+ * N8E7GN). An import load_dll did not find: what was searched (log only, 8 lines a process) and, with MADEIRA_IMPORT_APPDIR=1, one more search
+ * with the program's own folder first. */
+static NTSTATUS ios_import_miss( WINE_MODREF *wm, const WCHAR *libname, const char *name, LPCWSTR load_path, WINE_MODREF **pwm, BOOL system )
+{
+    static LONG said;
+    static int on = -1;
+    const UNICODE_STRING *image = &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName;
+    const WCHAR *rest = load_path ? load_path : L"";
+    unsigned int dir_len = 0, i;
+    NTSTATUS status = STATUS_DLL_NOT_FOUND;
+    WCHAR *alt;
+
+    if (on < 0)
+    {
+        UNICODE_STRING nm, val;
+        WCHAR buf[8];
+        RtlInitUnicodeString( &nm, L"MADEIRA_IMPORT_APPDIR" );
+        val.Buffer = buf; val.Length = 0; val.MaximumLength = sizeof(buf);
+        on = (!RtlQueryEnvironmentVariable_U( NULL, &nm, &val ) && val.Length == sizeof(WCHAR) && buf[0] == '1');
+    }
+    for (i = 0; i < image->Length / sizeof(WCHAR); i++) if (image->Buffer[i] == '\\') dir_len = i;   /* up to the last backslash */
+    if (InterlockedIncrement( &said ) <= 8)
+        ERR( "[import-miss] %s needed by %s: load path %s; application dir %s; MADEIRA_IMPORT_APPDIR=%d\n", debugstr_a( name ),
+             debugstr_w( wm->ldr.FullDllName.Buffer ), debugstr_w( rest ), debugstr_wn( image->Buffer, dir_len ), on );
+    if (!on || !dir_len) return status;
+    if (!(alt = RtlAllocateHeap( GetProcessHeap(), 0, (dir_len + 1 + wcslen( rest ) + 1) * sizeof(WCHAR) ))) return status;
+    memcpy( alt, image->Buffer, dir_len * sizeof(WCHAR) );
+    alt[dir_len] = ';';
+    wcscpy( alt + dir_len + 1, rest );
+    status = load_dll( alt, libname, 0, pwm, system );
+    if (!status)
+        ERR( "[import-appdir] %s (needed by %s) found through the application directory %s\n", debugstr_a( name ),
+             debugstr_w( wm->ldr.FullDllName.Buffer ), debugstr_wn( image->Buffer, dir_len ) );
+    RtlFreeHeap( GetProcessHeap(), 0, alt );
+    return status;
+}
+
 static BOOL import_dll( WINE_MODREF *wm, const IMAGE_IMPORT_DESCRIPTOR *descr, LPCWSTR load_path, WINE_MODREF **pwm )
 {
     HMODULE module = wm->ldr.DllBase;
@@ -1436,6 +1475,8 @@ static BOOL import_dll( WINE_MODREF *wm, const IMAGE_IMPORT_DESCRIPTOR *descr, L
 
     status = build_import_name( wm, buffer, name, len );
     if (!status) status = load_dll( load_path, buffer, 0, &wmImp, system );
+    if (status == STATUS_DLL_NOT_FOUND)   /* madeira-bcd: [import-miss] (tools/patch-wine-loader-import-appdir.py) */
+        status = ios_import_miss( wm, buffer, name, load_path, &wmImp, system );
 
     if (status)
     {

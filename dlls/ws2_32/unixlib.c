@@ -764,6 +764,24 @@ static long madeira_dns_ms_since( const struct timespec *t0 )
     return (long)(t1.tv_sec - t0->tv_sec) * 1000 + (t1.tv_nsec - t0->tv_nsec) / 1000000;
 }
 
+/* wine-dns-refuse-crash: ported from BCD 0.1.1023 tools/patch-wine-dns-refuse-crash.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
+/* madeira-bcd: dns refuse crash (tools/patch-wine-dns-refuse-crash.py, night round 2026-11-11, Garry's Mod GYG6SG): Valve's crash upload blocked the Dock host's
+ * start for 150 s on a network that drops crash.steampowered.com. env.MADEIRA_DNS_REFUSE_CRASH = 1 answers that exact name with EAI_NONAME at once;
+ * unset, the default below. */
+#include <strings.h>
+static int madeira_dns_refuse_crash( const char *node )
+{
+    static int refuse = -1;
+
+    if (!node || strcasecmp( node, "crash.steampowered.com" )) return 0;
+    if (refuse < 0)
+    {
+        const char *e = getenv( "MADEIRA_DNS_REFUSE_CRASH" );
+        refuse = e && e[0] ? e[0] == '1' : 1;
+    }
+    return refuse;
+}
+
 static int madeira_dns_getaddrinfo( const char *node, const char *service, const struct addrinfo *hints,
                                     struct addrinfo **res )
 {
@@ -784,6 +802,12 @@ static int madeira_dns_getaddrinfo( const char *node, const char *service, const
                  node ? node : "(null)", service ? service : "(null)", hints ? hints->ai_family : -1,
                  hints ? hints->ai_flags : 0, hints ? hints->ai_socktype : 0,
                  timeout_ms ? " (bounded)" : "" );
+    if (madeira_dns_refuse_crash( node ))   /* madeira-bcd: dns refuse crash */
+    {
+        *res = NULL;
+        fprintf( stderr, "[dns] refused #%d \"%s\" = EAI_NONAME at once (MADEIRA_DNS_REFUSE_CRASH)\n", n, node );
+        return EAI_NONAME;
+    }
     clock_gettime( CLOCK_MONOTONIC, &t0 );
 
     *res = NULL;
