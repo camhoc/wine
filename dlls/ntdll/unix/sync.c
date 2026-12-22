@@ -5189,10 +5189,14 @@ void ios_orphan_check( const unsigned long long *live_stamps, int nstamps )
     static int stamped_count, stamped_next;
     static int guest_lock_logs;
     unsigned long long checked[64];
-    int i, j, k, nchecked = 0;
+    int i, j, k, nchecked = 0, safe_read;
     /* The existing rollback switch still disables all orphan releases. */
     const char *mode = getenv( "MADEIRA_LOCK_ORPHAN" );
     if (mode && !strcmp( mode, "0" )) return;
+    {
+        const char *safe = getenv( "MADEIRA_ORPHAN_SAFE_READ" );
+        safe_read = !(safe && !strcmp( safe, "0" ));
+    }
     for (k = 0; k < nstamps; k++)
     {
         if (!live_stamps[k]) continue;
@@ -5217,6 +5221,25 @@ void ios_orphan_check( const unsigned long long *live_stamps, int nstamps )
         for (j = 0; j < IOS_ALERT_WAITER_MAX; j++)
             if (ios_alert_waiters[j].addr == a) nsame++;
         if (nsame < 3) continue;
+        /* (orphan-safe-read) msync succeeds on a page that is mapped but not
+         * readable, and the plain read then stopped the whole app (player
+         * report, build 225: SIGBUS in ios_orphan_check on the pool warmer
+         * thread). Read the word through Mach, which fails without a fault.
+         * env.MADEIRA_ORPHAN_SAFE_READ = 0 reads it the old way. */
+        if (safe_read)
+        {
+            if (!ios_alert_waiter_read( &word, (const void *)(ULONG_PTR)lock, sizeof(word) ))
+            {
+                static int unreadable_logs;
+                if (unreadable_logs < 4)
+                {
+                    unreadable_logs++;
+                    dprintf( 2, "[orphan-check] rev=orphan-safe-read-1 lock %#llx is not readable, skipped\n", lock );
+                }
+                continue;
+            }
+        }
+        else
         {
             char *page = (char *)((ULONG_PTR)lock & ~0x3fffULL);
             if (msync( page, 0x4000, MS_ASYNC )) continue;

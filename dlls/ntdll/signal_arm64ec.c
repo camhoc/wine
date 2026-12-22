@@ -4927,6 +4927,7 @@ static void ios_cmd_scan_root( const char *what, const WCHAR *dos_dir, USHORT di
 static LONG ios_xp_mode;   /* 0 not read, 1 off, 2 on; set with ios_cmd_mode */
 static TEB *ios_xp_main_teb;
 static LONG ios_xp_exit_done, ios_xp_busy, ios_xp_raise_n, ios_xp_nc_done, ios_xp_brand_done;
+static LONG ios_xp_hint_trace;   /* madeira [ow2-quit-trace] rev=ow2-quit-trace-1: env MADEIRA_EC_EXIT_HINT_TRACE = 1 */
 /* the snapshot buffer: allocated only when the probe is on (no .bss when it is off) */
 #define IOS_XP_SNAP_N 65536
 static ULONG64 *ios_xp_snap;
@@ -5038,6 +5039,14 @@ static void ios_xp_read_switch( WCHAR *env )
             return;
         }
         ios_xp_snap = mem;
+    }
+    RtlInitUnicodeString( &var, L"MADEIRA_EC_EXIT_HINT_TRACE" );
+    value.Length = 0;
+    value.MaximumLength = 2 * sizeof(WCHAR);
+    if (!RtlQueryEnvironmentVariable_U( env, &var, &value ) && value.Length == sizeof(WCHAR) && buffer[0] == '1')
+    {
+        ios_xp_hint_trace = 1;
+        ERR( "[ow2-quit-trace] rev=ow2-quit-trace-1 on (MADEIRA_EC_EXIT_HINT_TRACE=0 turns it off)\n" );
     }
     RtlInitUnicodeString( &var, L"MADEIRA_EC_EXIT_PROBE_AV" );
     value.Length = 0;
@@ -5165,12 +5174,44 @@ static void ios_xp_leave(void)
     InterlockedExchange( &ios_xp_busy, 0 );
 }
 
+/* madeira [ow2-quit-trace] rev=ow2-quit-trace-1 (LOG ONLY, off by default; env MADEIRA_EC_EXIT_HINT_TRACE = 1).
+ * Overwatch 2 quits by itself through CrashMailer_64.exe. In its 0.2.201 and 0.2.205 logs the main thread makes no
+ * information query for 11 s, then its only SystemProcessorPerformanceInformation query of the run, 665 and 642 ms
+ * before CrashMailer starts: the crash report's first step. The snapshot taken at the exit holds only blocks run after
+ * the decision; this one, taken at that query, holds the blocks before it, and the return addresses on the stack. */
+static void ios_xp_quit_trace( const char *why )
+{
+    char w[96];
+    ULONG_PTR sp = (ULONG_PTR)&w & ~(ULONG_PTR)7;
+    ULONG i, shown = 0;
+
+    if (!ios_xp_enter()) return;
+    ERR( "[ow2-quit-trace] %s on thread %04lx: code addresses on its stack, innermost first\n", why, ios_cmd_tid() );
+    for (i = 0; i < 4096 && shown < 64; i++)
+    {
+        ULONG64 v = 0;
+        ULONG_PTR rip;
+        struct ios_cmd_mod *m;
+
+        if (sp + i * 8 >= (ULONG_PTR)NtCurrentTeb()->Tib.StackBase) break;
+        if (ios_cmd_read( sp + i * 8, &v, 8 ) != 8) break;
+        rip = (ULONG_PTR)xlate_ios_jit_rev( (void *)(ULONG_PTR)v );
+        if (!(m = ios_cmd_module( rip )) || !ios_cmd_in_exec( m, rip )) continue;
+        ERR( "[ow2-quit-trace] [sp+%#lx]=%I64x %s\n", i * 8, v, ios_cmd_where( (ULONG_PTR)v, w, sizeof(w) ) );
+        ios_cmd_hexline( "quit-trace code ret-64", rip - 64, 64 );
+        shown++;
+    }
+    ios_xp_blocks( "quit trace", NtCurrentTeb() );
+    ios_xp_leave();
+}
+
 /* An exit-path hint (an SystemProcessorPerformanceInformation query, the winbrand.dll load): one line each, the
  * first time only, and no snapshot. Overlays, CPU monitors and branding code cause these long before an exit. */
 static void ios_xp_exit_hint( LONG *latch, const char *why )
 {
     if (ios_xp_mode != 2 || *latch || InterlockedExchange( latch, 1 )) return;
     ERR( "[crashmailer-exit-probe] exit-path hint (log only): %s, on thread %04lx\n", why, ios_cmd_tid() );
+    if (ios_xp_hint_trace && latch == &ios_xp_sppi_done) ios_xp_quit_trace( why );
 }
 
 /* The real exit (NtTerminateProcess): the main thread's block snapshot, once. A busy printer does not use up
@@ -6377,6 +6418,52 @@ static void ios_seh_xlate_note( PEXCEPTION_ROUTINE orig, PEXCEPTION_ROUTINE fina
 }
 
 
+/* exc-text-full (LOG ONLY): the one-line dump below keeps the first 223 (wide: 110)
+ * characters, and Unreal's fatal text has its error code and source file after
+ * that ("...[Line: 1030] .hr failed . at ..WindowsD3D12Vi"). When the first
+ * part reads like an error, print the rest, up to 2000 characters. Addresses
+ * are read in small pieces so an unreadable page only ends the text. */
+static void ios_exc_dump_rest( const char *what, ULONG_PTR addr, SIZE_T pos, SIZE_T len, int wide, const char *first )
+{
+    static const char * const words[] = { "rror", "ailed", "atal", "ssert", "rash", "xception" };
+    unsigned int k, part;
+
+    for (k = 0; k < ARRAY_SIZE(words); k++) if (strstr( first, words[k] )) break;
+    if (k == ARRAY_SIZE(words)) return;
+    if (len > 2000) len = 2000;
+
+    for (part = 2; pos < len; part++)
+    {
+        WCHAR wbuf[64];
+        char buf[128], out[129];
+        SIZE_T got = 0, n = len - pos, i;
+        NTSTATUS status;
+
+        if (wide)
+        {
+            if (n > ARRAY_SIZE(wbuf)) n = ARRAY_SIZE(wbuf);
+            status = NtReadVirtualMemory( GetCurrentProcess(), (char *)addr + pos * sizeof(WCHAR), wbuf, n * sizeof(WCHAR), &got );
+            got /= sizeof(WCHAR);
+        }
+        else
+        {
+            if (n > sizeof(buf)) n = sizeof(buf);
+            status = NtReadVirtualMemory( GetCurrentProcess(), (char *)addr + pos, buf, n, &got );
+        }
+        if (status || !got) return;
+        for (i = 0; i < got; i++)
+        {
+            unsigned int c = wide ? wbuf[i] : (unsigned char)buf[i];
+            if (!c) break;
+            out[i] = (c >= 32 && c < 127) ? (char)c : '.';
+        }
+        out[i] = 0;
+        if (i) ERR( "[exc] ml812   %s (part %u): \"%s\"\n", what, part, out );
+        if (i < got) return;
+        pos += got;
+    }
+}
+
 /**********************************************************************
  *           call_seh_handlers
  *
@@ -6434,6 +6521,8 @@ static int ios_exc_dump_str( const char *what, ULONG_PTR addr, SIZE_T len, int w
         out[i] = 0;
     }
     ERR( "[exc] ml812   %s: \"%s\"\n", what, out );
+    if (i && i == (wide ? min( len, 110 ) : min( len, sizeof(out) - 1 )) && i < len)
+        ios_exc_dump_rest( what, addr, i, len, wide, out );
     return strstr( out, "LowLevelFatalError" ) != NULL;
 }
 

@@ -408,6 +408,77 @@ static inline ULONGLONG qpc_to_ticks( ULONGLONG c )
     return (c / qpc_freq) * TICKSPERSEC + (c % qpc_freq) * TICKSPERSEC / qpc_freq;
 }
 
+/* madeira qpc-spin-relief (rev=qpc-spin-relief-1), opt-in per game:
+ * env.MADEIRA_QPC_SPIN_RELIEF = N (20..2000, microseconds; unset or 0 = off, nothing changes).
+ *
+ * Some games wait for the next frame, or for the GPU, by reading the clock in a
+ * closed loop. [xp-api-qpc] shows it as millions of reads a second on one thread
+ * with every gap under 1 us: State of Decay 2 ~10.8 M/s (build 187 log, that
+ * thread 0.98 core of the process's 2.46), DARK SOULS III ~19 M/s (216, 0.95 of
+ * 1.42), ASTLIBRA Revision ~7.8 M/s (225, 0.27 of 0.54), Slay the Spire 2
+ * ~2.7 M/s (89, 0.33 of 1.45). On Windows that costs a spare desktop core; on
+ * a phone it is one of the two fast cores and part of the heat budget.
+ *
+ * With the switch on, a thread that has read the clock with every gap under
+ * 1 us for QPC_RELIEF_RUN_US without a break sleeps N us inside the read and
+ * then returns the time after the sleep, so the game sees a correct clock and
+ * polls every N us instead of every ~0.1 us. The first read after real work
+ * (a gap of 1 us or more) ends the run and reads are immediate again.
+ * A deadline the game spins up to is overshot by at most N us plus the wake
+ * latency. Reads on other threads are not touched. 64-bit ARM64EC/ARM64 ntdll
+ * only (a 32-bit game's clock reads do not come through here).
+ *
+ * The switch is read the first time any thread reaches the run length, so a
+ * process that never spins never reads it. One line when it first acts:
+ *   [qpc-relief] rev=qpc-spin-relief-1 on: N us naps ... */
+#define QPC_RELIEF_RUN_US 300
+struct qpc_relief { DWORD tid, pad; ULONGLONG run_start; };
+static struct qpc_relief qpc_relief_tab[256];   /* same tid hash as ios_xp_nt.qpc; a collision only restarts a run */
+static LONG qpc_relief_us = -1;                 /* -1 not read yet, 0 off, else the nap in us */
+static LONG qpc_relief_said;
+
+static LONG qpc_relief_read_switch(void)
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING( L"MADEIRA_QPC_SPIN_RELIEF" );
+    WCHAR buf[8];
+    UNICODE_STRING value = { 0, sizeof(buf) - sizeof(WCHAR), buf };
+    LONG us = 0;
+    unsigned int i, n;
+
+    if (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ))
+    {
+        n = value.Length / sizeof(WCHAR);
+        for (i = 0; i < n && buf[i] >= '0' && buf[i] <= '9'; i++) us = us * 10 + (buf[i] - '0');
+        if (i != n || !n) us = 0;               /* not a plain number: off */
+        else if (us && us < 20) us = 20;
+        else if (us > 2000) us = 2000;
+    }
+    InterlockedCompareExchange( &qpc_relief_us, us, -1 );
+    return ReadNoFence( &qpc_relief_us );
+}
+
+/* Called with the gap d (ticks) since this thread's previous read; returns the
+ * counter to report: c itself, or a later reading taken after a nap. */
+static ULONGLONG qpc_relief_step( DWORD tid, ULONGLONG c, ULONGLONG d, ULONGLONG tick_us )
+{
+    struct qpc_relief *r = &qpc_relief_tab[(tid >> 2) & 255];
+    LARGE_INTEGER nap;
+    LONG us;
+
+    if (r->tid != tid || d >= tick_us) { r->tid = tid; r->run_start = c; return c; }
+    if (c - r->run_start < tick_us * QPC_RELIEF_RUN_US) return c;
+    us = ReadNoFence( &qpc_relief_us );
+    if (us < 0) us = qpc_relief_read_switch();
+    if (us <= 0) { r->run_start = c; return c; }   /* off: look again a run later, costs one compare per read */
+    if (!InterlockedExchange( &qpc_relief_said, 1 ))
+        ERR( "[qpc-relief] rev=qpc-spin-relief-1 on: %d us naps for a thread that reads the clock in a closed loop "
+             "(first: thread %04x after %u us of reads under 1 us apart; MADEIRA_QPC_SPIN_RELIEF)\n",
+             (int)us, (unsigned int)tid, QPC_RELIEF_RUN_US );
+    nap.QuadPart = -(LONGLONG)us * 10;
+    NtDelayExecution( FALSE, &nap );
+    return qpc_read_cntvct();
+}
+
 BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter )
 {
     ULONGLONG c;
@@ -444,8 +515,15 @@ BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter
         if (q->tid != tid) { q->tid = tid; q->last = c; q->calls = 0; memset( q->hist, 0, sizeof(q->hist) ); }
         else
         {
-            ULONGLONG d = c - q->last;
+            ULONGLONG d = c - q->last, c2;
             q->hist[d < t1 ? 0 : d < t10 ? 1 : d < t100 ? 2 : d < t1000 ? 3 : 4]++;
+            /* qpc-spin-relief: after a nap the reported time is the time after it, and the
+             * next gap is measured from there, so the run goes on while the loop does */
+            if (ReadNoFence( &qpc_relief_us ) && (c2 = qpc_relief_step( tid, c, d, t1 )) != c)
+            {
+                c = c2;
+                counter->QuadPart = (LONGLONG)qpc_to_ticks( c ) + qpc_offset;
+            }
             q->last = c;
         }
         q->calls++;

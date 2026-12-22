@@ -1738,6 +1738,31 @@ static BOOL is_dll_native_subsystem( LDR_DATA_TABLE_ENTRY *mod, const IMAGE_NT_H
     return TRUE;
 }
 
+#if defined(__aarch64__) && !defined(__arm64ec__)
+/***********************************************************************
+ *           madeira_arm64_tls_sync
+ *
+ * arm64-tls-index-sync: env.MADEIRA_ARM64_TLS_SYNC = 1 gives a native ARM64
+ * program the TLS index sync ARM64EC has below. Its images run from a JIT-pool
+ * copy too, made before alloc_tls_slot, so without it the compiler's TLS reads
+ * use slot 0 for every DLL. Off by default.
+ */
+static BOOL madeira_arm64_tls_sync(void)
+{
+    static int on = -1;
+
+    if (on == -1)
+    {
+        UNICODE_STRING nm, val;
+        WCHAR buf[8];
+        RtlInitUnicodeString( &nm, L"MADEIRA_ARM64_TLS_SYNC" );
+        val.Buffer = buf; val.Length = 0; val.MaximumLength = sizeof(buf);
+        on = !RtlQueryEnvironmentVariable_U( NULL, &nm, &val ) && val.Length == sizeof(WCHAR) && buf[0] == '1';
+    }
+    return on;
+}
+#endif
+
 /*************************************************************************
  *		alloc_tls_slot
  *
@@ -1844,6 +1869,18 @@ static BOOL alloc_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
         }
         if (i < 24) ERR( "[tls-jit-sync] module=%s slot=%lu copied=%lu\n",
                          debugstr_w(mod->BaseDllName.Buffer), i, params.synced );
+    }
+#elif defined(__aarch64__)
+    if (madeira_arm64_tls_sync())
+    {
+        /* BeamNG.drive.arm64.exe: draco.dll (slot 5) read index 0 from its pool
+         * copy, took the program's TLS block for its own, believed a function
+         * static was initialised and dereferenced NULL in its DllMain. */
+        struct ios_sync_pe_write_params params = { (void *)dir->AddressOfIndex, sizeof(DWORD), 0 };
+        NTSTATUS sync = WINE_UNIX_CALL( unix_ios_sync_pe_write, &params );
+        if (sync || i < 24)
+            ERR( "[tls-jit-sync] arm64 module=%s slot=%lu copied=%lu status=%lx (env.MADEIRA_ARM64_TLS_SYNC=0 turns it off)\n",
+                 debugstr_w(mod->BaseDllName.Buffer), i, params.synced, sync );
     }
 #endif
     tls_dirs[i] = *dir;
