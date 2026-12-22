@@ -3347,35 +3347,6 @@ DWORD WINAPI DECLSPEC_HOTPATCH GetFileType( HANDLE file )
 }
 
 
-/* wine-overlapped-system-apc: ported from BCD 0.1.1023 tools/patch-wine-overlapped-system-apc.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
-/* overlapped-system-apc:begin -- a nonblocking poll still needs kernel I/O completion delivery. */
-static NTSTATUS madeira_overlapped_poll( OVERLAPPED *overlapped, NTSTATUS status )
-{
-    static LONG enabled = -1;
-    DWORD error;
-
-    if (status != STATUS_PENDING) return status;
-    error = GetLastError();
-    if (ReadAcquire( &enabled ) == -1)
-    {
-        WCHAR value[2];
-        DWORD len = GetEnvironmentVariableW( L"MADEIRA_OVERLAPPED_SYSTEM_APC", value, ARRAY_SIZE(value) );
-        InterlockedCompareExchange( &enabled, len == 1 && value[0] == '1', -1 );
-    }
-    if (ReadAcquire( &enabled ))
-    {
-        static LONG witnessed;
-        LONG first = !InterlockedCompareExchange( &witnessed, 1, 0 );
-        NtYieldExecution();
-        status = ReadAcquire( (LONG *)&overlapped->Internal );
-        if (first) ERR( "[overlapped-system-apc] pid=%04lx tid=%04lx first nonblocking pending poll; after=%08lx\n",
-                        GetCurrentProcessId(), GetCurrentThreadId(), status );
-    }
-    SetLastError( error );
-    return status;
-}
-/* overlapped-system-apc:end */
-
 /***********************************************************************
  *	GetOverlappedResult   (kernelbase.@)
  */
@@ -3390,7 +3361,6 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetOverlappedResult( HANDLE file, LPOVERLAPPED ove
     /* Paired with the write-release in set_async_iosb() in ntdll; see the
      * latter for details. */
     status = ReadAcquire( (LONG *)&overlapped->Internal );
-    if (!wait) status = madeira_overlapped_poll( overlapped, status );
     if (status == STATUS_PENDING)
     {
         if (!wait)
@@ -3435,7 +3405,6 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetOverlappedResultEx( HANDLE file, OVERLAPPED *ov
         /* Paired with the write-release in set_async_iosb() in ntdll; see the
          * latter for details. */
         status = ReadAcquire( (LONG *)&overlapped->Internal );
-        if (!timeout) status = madeira_overlapped_poll( overlapped, status );
     }
 
     if (timeout && status == STATUS_PENDING)

@@ -3563,42 +3563,11 @@ NTSTATUS WINAPI NtSignalAndWaitForSingleObject( HANDLE signal, HANDLE wait,
 }
 
 
-/* wine-overlapped-system-apc: ported from BCD 0.1.1023 tools/patch-wine-overlapped-system-apc.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
-#ifdef WINE_IOS
-/* overlapped-system-apc:begin -- dispatch system completions without an alertable wait or consuming an event. */
-static void ios_yield_system_apcs(void)
-{
-    static int enabled = -1;
-    static __thread int active;
-    int saved_errno = errno;
-    struct user_apc apc;
-    extern int ios_alert_exit_safe(void);
-
-    if (__atomic_load_n( &enabled, __ATOMIC_ACQUIRE ) == -1)
-    {
-        const char *value = getenv( "MADEIRA_OVERLAPPED_SYSTEM_APC" );
-        __atomic_store_n( &enabled, value && value[0] == '1' && !value[1], __ATOMIC_RELEASE );
-    }
-    if (__atomic_load_n( &enabled, __ATOMIC_ACQUIRE ) && !active && ios_alert_exit_safe())
-    {
-        active = 1;
-        /* server_wait() yields on timeout; use the lower-level loop to avoid recursion. */
-        server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, NULL, &apc );
-        active = 0;
-    }
-    errno = saved_errno;
-}
-/* overlapped-system-apc:end */
-#endif
-
 /******************************************************************
  *		NtYieldExecution (NTDLL.@)
  */
 NTSTATUS WINAPI NtYieldExecution(void)
 {
-#ifdef WINE_IOS
-    ios_yield_system_apcs();
-#endif
     IOS_ECO_POLL();   /* ml1133 */
 #ifdef WINE_IOS
     /* iOS-Madeira ml1063: ADAPTIVE YIELD. A game thread that spins
