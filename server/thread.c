@@ -2488,7 +2488,24 @@ DECL_HANDLER(suspend_thread)
     if ((thread = get_thread_from_handle( req->handle, THREAD_SUSPEND_RESUME )))
     {
         if (thread->state == TERMINATED) set_error( STATUS_ACCESS_DENIED );
+#ifdef WINE_IOS
+        else
+        {
+            /* suspend-lock-safe (mach_ios.c): never pause a thread that holds a lock the caller may need */
+            extern int ios_suspend_probe( struct thread * );
+            extern void ios_suspend_probe_end( struct thread * );
+            int probe = ios_suspend_probe( thread );
+
+            if (probe > 0) set_error( STATUS_RETRY );
+            else
+            {
+                reply->count = suspend_thread( thread );
+                if (probe < 0) ios_suspend_probe_end( thread );
+            }
+        }
+#else
         else reply->count = suspend_thread( thread );
+#endif
         release_object( thread );
     }
 }
