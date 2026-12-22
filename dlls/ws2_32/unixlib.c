@@ -767,7 +767,7 @@ static long madeira_dns_ms_since( const struct timespec *t0 )
 /* wine-dns-refuse-crash: ported from BCD 0.1.1023 tools/patch-wine-dns-refuse-crash.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
 /* madeira-bcd: dns refuse crash (tools/patch-wine-dns-refuse-crash.py, night round 2026-11-11, Garry's Mod GYG6SG): Valve's crash upload blocked the Dock host's
  * start for 150 s on a network that drops crash.steampowered.com. env.MADEIRA_DNS_REFUSE_CRASH = 1 answers that exact name with EAI_NONAME at once;
- * unset, the default below. */
+ * unset or 0: the lookup goes through as before (Madeira: off by default). */
 #include <strings.h>
 static int madeira_dns_refuse_crash( const char *node )
 {
@@ -777,7 +777,7 @@ static int madeira_dns_refuse_crash( const char *node )
     if (refuse < 0)
     {
         const char *e = getenv( "MADEIRA_DNS_REFUSE_CRASH" );
-        refuse = e && e[0] ? e[0] == '1' : 1;
+        refuse = e && e[0] ? e[0] == '1' : 0;
     }
     return refuse;
 }
