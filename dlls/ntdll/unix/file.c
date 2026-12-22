@@ -5369,6 +5369,29 @@ static BOOL ios_x64_ntdll_redirect( const UNICODE_STRING *name, WCHAR *buf, UNIC
     return TRUE;
 }
 
+/* ec-session-wow-ntdll: a 32-bit program in an ARM64EC session that runs on a private aarch64 ntdll
+ * (loader_ios.c, env.MADEIRA_EC_WOW_NTDLL) needs aarch64 DLLs on its 64-bit side, but that session's
+ * system32 holds the ARM64EC win32u, ucrtbase, kernel32, ... An open of system32\<file>.dll/.drv/.ocx
+ * is answered from C:\windows\sysaa64, the aarch64 farm. The program's own
+ * 32-bit opens of system32 were turned into syswow64 by wow64.dll before they get here. */
+extern int ios_wow_native_farm_cur(void);
+
+static BOOL ios_aa64_farm_redirect( const UNICODE_STRING *name, WCHAR *buf, UNICODE_STRING *out )
+{
+    static const char aa64[] = "\\??\\C:\\windows\\sysaa64\\";
+    static const unsigned int old_len = sizeof("\\??\\C:\\windows\\sysx64\\") - 1;
+    unsigned int k, len;
+
+    if (!ios_wow_native_farm_cur() || !ios_x64_ntdll_redirect( name, buf, out )) return FALSE;
+    len = out->Length / sizeof(WCHAR) - old_len;
+    if (sizeof(aa64) + len > IOS_X64_BUF_CHARS) return FALSE;
+    memmove( buf + sizeof(aa64) - 1, buf + old_len, (len + 1) * sizeof(WCHAR) );
+    for (k = 0; k < sizeof(aa64) - 1; k++) buf[k] = aa64[k];
+    out->Length = (sizeof(aa64) - 1 + len) * sizeof(WCHAR);
+    out->MaximumLength = out->Length + sizeof(WCHAR);
+    return TRUE;
+}
+
 /* One log line per distinct redirected file (hash of the lower-cased target and the kind), at most 128. */
 static void ios_x64_ntdll_log( int attr_query, const UNICODE_STRING *from, const UNICODE_STRING *to )
 {
@@ -5529,8 +5552,9 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
     {
 #ifdef WINE_IOS
         if (!attr->RootDirectory && disposition == FILE_OPEN && !(access & IOS_X64_WRITE_ACCESS) &&
-            ios_x64_ntdll_file_enabled() &&
-            ios_x64_ntdll_redirect( attr->ObjectName, x64_buf, &x64_name ) && ios_is_arm64ec_cur())
+            ((ios_x64_ntdll_file_enabled() &&
+              ios_x64_ntdll_redirect( attr->ObjectName, x64_buf, &x64_name ) && ios_is_arm64ec_cur()) ||
+             ios_aa64_farm_redirect( attr->ObjectName, x64_buf, &x64_name )))   /* ec-session-wow-ntdll */
         {
             new_attr.ObjectName = &x64_name;
             status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, disposition,
@@ -8039,7 +8063,7 @@ static int ios_guest_log_keep( const char *line, size_t len )
  * command line). Returns the length written to dst (at most capacity - 1). */
 static unsigned int ios_guest_log_redact( const char *src, unsigned int len, char *dst, unsigned int capacity )
 {
-    static const char *const keys[] = { "password=", "token=", "secret=" };
+    static const char *const keys[] = { "password=", "token=", "secret=", "?code=", "&code=" };
     unsigned int i = 0, o = 0, k;
 
     while (i < len && o + 1 < capacity)

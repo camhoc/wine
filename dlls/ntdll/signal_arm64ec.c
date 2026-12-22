@@ -4032,6 +4032,7 @@ static LONG ios_cmd_dumping;   /* the dump runs: the rings stop recording */
 static LONG ios_cmd_done;
 static void ios_xp_read_switch( WCHAR *env );   /* [crashmailer-exit-probe] */
 static void ios_xp_exit_event( const char *why );
+static void ios_xp_quit_step( const char *why, const EXCEPTION_RECORD *rec, const CONTEXT *c );   /* [ow2-quit-trace] */
 static void ios_xp_exit_hint( LONG *latch, const char *why );
 static LONG ios_xp_sppi_done;
 static void ios_xp_av_check( const EXCEPTION_RECORD *rec, const CONTEXT *c );
@@ -4198,6 +4199,7 @@ static void ios_cmd_exc_ctx( LONG xr, const EXCEPTION_RECORD *rec, const CONTEXT
     memcpy( x->xmm, &c->Xmm0, sizeof(x->xmm) );
     x->xr = xr + 1;
     ios_xp_av_check( rec, c );   /* [crashmailer-exit-probe] */
+    ios_xp_quit_step( "exception", rec, c );   /* [ow2-quit-trace] */
 }
 
 /* ---- 6. information queries ---- */
@@ -4927,7 +4929,7 @@ static void ios_cmd_scan_root( const char *what, const WCHAR *dos_dir, USHORT di
 static LONG ios_xp_mode;   /* 0 not read, 1 off, 2 on; set with ios_cmd_mode */
 static TEB *ios_xp_main_teb;
 static LONG ios_xp_exit_done, ios_xp_busy, ios_xp_raise_n, ios_xp_nc_done, ios_xp_brand_done;
-static LONG ios_xp_hint_trace;   /* madeira [ow2-quit-trace] rev=ow2-quit-trace-1: env MADEIRA_EC_EXIT_HINT_TRACE = 1 */
+static LONG ios_xp_hint_trace;   /* madeira [ow2-quit-trace] rev=ow2-quit-trace-2: env MADEIRA_EC_EXIT_HINT_TRACE = 1 */
 /* the snapshot buffer: allocated only when the probe is on (no .bss when it is off) */
 #define IOS_XP_SNAP_N 65536
 static ULONG64 *ios_xp_snap;
@@ -5046,7 +5048,7 @@ static void ios_xp_read_switch( WCHAR *env )
     if (!RtlQueryEnvironmentVariable_U( env, &var, &value ) && value.Length == sizeof(WCHAR) && buffer[0] == '1')
     {
         ios_xp_hint_trace = 1;
-        ERR( "[ow2-quit-trace] rev=ow2-quit-trace-1 on (MADEIRA_EC_EXIT_HINT_TRACE=0 turns it off)\n" );
+        ERR( "[ow2-quit-trace] rev=ow2-quit-trace-2 on (MADEIRA_EC_EXIT_HINT_TRACE=0 turns it off)\n" );
     }
     RtlInitUnicodeString( &var, L"MADEIRA_EC_EXIT_PROBE_AV" );
     value.Length = 0;
@@ -5081,8 +5083,38 @@ static BOOL ios_xp_ring_last( ULONG_PTR ring, ULONG64 idx, ULONG64 *out, ULONG w
     return TRUE;
 }
 
-/* the block snapshot of the thread whose TEB is teb */
-static void ios_xp_blocks( const char *why, TEB *teb )
+/* madeira [ow2-quit-trace]: keep only the newest `limit` entries of the snapshot, without the blocks of the module
+ * whose name contains `skip` (the game's page decryption runs there), moved to the end of the buffer in order.
+ * Returns how many were left out. */
+static ULONG ios_xp_trim( ULONG n, ULONG64 limit, const char *skip )
+{
+    ULONG_PTR base = 0, size = 0;
+    ULONG i, j = n, first = limit < n ? n - (ULONG)limit : 0, dropped = 0;
+    BOOL drop = FALSE;
+
+    for (i = n; i > first; i--)
+    {
+        ULONG64 ent = ios_xp_snap[i - 1];
+        ULONG_PTR rip;
+
+        if (!ent) break;
+        rip = (ULONG_PTR)xlate_ios_jit_rev( (void *)(ULONG_PTR)(ent & 0xffffffffffffULL) );
+        if (!size || rip - base >= size)
+        {
+            struct ios_cmd_mod *m = ios_cmd_module( rip );
+            base = m ? m->base : 0;
+            size = m ? m->size : 0;
+            drop = m && strstr( m->name, skip );
+        }
+        if (drop) dropped++;
+        else ios_xp_snap[--j] = ent;
+    }
+    memset( ios_xp_snap, 0, j * sizeof(*ios_xp_snap) );
+    return dropped;
+}
+
+/* the block snapshot of the thread whose TEB is teb; limit: only that many of the newest entries (0 = all) */
+static void ios_xp_blocks_since( const char *why, TEB *teb, ULONG64 limit )
 {
     static struct { ULONG_PTR base, size; char name[48]; } mods[32];
     unsigned int nmods = 0, cur = ~0u;
@@ -5098,6 +5130,12 @@ static void ios_xp_blocks( const char *why, TEB *teb )
         ERR( "[crashmailer-exit-probe] blocks (%s): no block ring on thread %04lx\n", why,
              teb ? HandleToULong( teb->ClientId.UniqueThread ) : 0 );
         return;
+    }
+    if (limit)
+    {
+        ULONG dropped = ios_xp_trim( n, limit, "verwatch_loader" );
+        ERR( "[ow2-quit-trace] blocks (%s): %I64u run since the last mark%s, %lu of them in Overwatch_loader (left out)\n",
+             why, limit, limit > n ? " (more than the history holds: the oldest are gone)" : "", dropped );
     }
     for (cnt = 0; cnt < n && !ios_xp_snap[cnt]; cnt++) ;   /* cnt = the first used slot */
     ERR( "[crashmailer-exit-probe] blocks (%s): thread %04lx, last %lu of %lu block entries, oldest first; m<i>+rva "
@@ -5160,6 +5198,11 @@ static void ios_xp_blocks( const char *why, TEB *teb )
                  ios_cmd_where( (ULONG_PTR)(ios_xp_snap[i] & 0xffffffffffffULL), w, sizeof(w) ) );
 }
 
+static void ios_xp_blocks( const char *why, TEB *teb )
+{
+    ios_xp_blocks_since( why, teb, 0 );
+}
+
 static BOOL ios_xp_enter(void)
 {
     if (ios_xp_mode != 2 || ios_cmd_dumping) return FALSE;
@@ -5174,20 +5217,68 @@ static void ios_xp_leave(void)
     InterlockedExchange( &ios_xp_busy, 0 );
 }
 
-/* madeira [ow2-quit-trace] rev=ow2-quit-trace-1 (LOG ONLY, off by default; env MADEIRA_EC_EXIT_HINT_TRACE = 1).
- * Overwatch 2 quits by itself through CrashMailer_64.exe. In its 0.2.201 and 0.2.205 logs the main thread makes no
- * information query for 11 s, then its only SystemProcessorPerformanceInformation query of the run, 665 and 642 ms
- * before CrashMailer starts: the crash report's first step. The snapshot taken at the exit holds only blocks run after
- * the decision; this one, taken at that query, holds the blocks before it, and the return addresses on the stack. */
-static void ios_xp_quit_trace( const char *why )
-{
-    char w[96];
-    ULONG_PTR sp = (ULONG_PTR)&w & ~(ULONG_PTR)7;
-    ULONG i, shown = 0;
+/* madeira [ow2-quit-trace] rev=ow2-quit-trace-2 (LOG ONLY, off by default; env MADEIRA_EC_EXIT_HINT_TRACE = 1).
+ * Overwatch 2 starts CrashMailer_64.exe (its normal crash watcher) and ends by itself, exit code 0, about 0.3 s later.
+ * In the 0.2.201, 0.2.203 and 0.2.205 logs its main thread does three things in between: the launch returns, one
+ * breakpoint is raised in WinMain, and the static destructors start (the first RtlDeleteCriticalSection). What makes it
+ * leave is tested in that window. This logs the window only: the registers at each exception, and the blocks, queries
+ * and file opens since the launch at each exception and at the first destructors. rev 1 took its snapshot at the
+ * SystemProcessorPerformanceInformation query, which is one of the game's static constructors, long before. */
+#define IOS_XP_Q2_MAX 12   /* snapshots */
+static LONG ios_xp_q2_tid;        /* the thread that started CrashMailer, 0 = not armed */
+static LONG ios_xp_q2_left = IOS_XP_Q2_MAX;
+static ULONG64 ios_xp_q2_mark;    /* its block ring index at the last snapshot */
+static ULONG ios_xp_q2_tick, ios_xp_q2_q, ios_xp_q2_f;
 
+static ULONG64 ios_xp_ring_index(void)
+{
+    ULONG_PTR ring = 0;
+    ULONG64 idx = 0;
+
+    if (ios_cmd_read( (ULONG_PTR)NtCurrentTeb() + 0x1710, &ring, sizeof(ring) ) != sizeof(ring) || !ring ||
+        ios_cmd_read( ring, &idx, sizeof(idx) ) != sizeof(idx)) return 0;
+    return idx;
+}
+
+/* from NtCreateUserProcess, once CrashMailer has been started */
+static void ios_xp_quit_arm( NTSTATUS status )
+{
+    if (ios_xp_mode != 2 || !ios_xp_hint_trace) return;
+    ios_xp_q2_tick = NtGetTickCount();
+    ios_xp_q2_q = (ULONG)ios_cmd_q_next;
+    ios_xp_q2_f = (ULONG)ios_cmd_f_next;
+    ios_xp_q2_mark = ios_xp_ring_index();
+    ERR( "[ow2-quit-trace] armed on thread %04lx: CrashMailer launch returned %08lx, block index %I64u\n",
+         ios_cmd_tid(), status, ios_xp_q2_mark );
+    InterlockedExchange( &ios_xp_q2_tid, ios_cmd_tid() );
+}
+
+static void ios_xp_quit_step( const char *why, const EXCEPTION_RECORD *rec, const CONTEXT *c )
+{
+    char w[96], hex[32 * 3 + 1];
+    ULONG_PTR sp;
+    ULONG64 idx, delta;
+    ULONG i, n, shown = 0, now;
+
+    if (!ios_xp_q2_tid || ios_xp_q2_tid != ios_cmd_tid() || ios_xp_q2_left <= 0) return;
     if (!ios_xp_enter()) return;
-    ERR( "[ow2-quit-trace] %s on thread %04lx: code addresses on its stack, innermost first\n", why, ios_cmd_tid() );
-    for (i = 0; i < 4096 && shown < 64; i++)
+    ios_xp_q2_left--;
+    idx = ios_xp_ring_index();
+    delta = idx - ios_xp_q2_mark;
+    now = NtGetTickCount();
+    ERR( "[ow2-quit-trace] %s, %lu ms after the CrashMailer launch\n", why, now - ios_xp_q2_tick );
+    if (rec) ERR( "[ow2-quit-trace] exception %08lx at %s\n", rec->ExceptionCode,
+                  ios_cmd_where( (ULONG_PTR)rec->ExceptionAddress, w, sizeof(w) ) );
+    if (c)
+    {
+        ULONG64 g[16];
+        memcpy( g, &c->Rax, sizeof(g) );   /* Rax..R15 are contiguous in CONTEXT */
+        ios_cmd_regs( "quit-trace", g );
+        ERR( "[ow2-quit-trace] rip=%I64x eflags=%08lx\n", (ULONG64)c->Rip, c->EFlags );
+        sp = c->Rsp & ~(ULONG_PTR)7;
+    }
+    else sp = (ULONG_PTR)&w & ~(ULONG_PTR)7;
+    for (i = 0; i < 2048 && shown < 24; i++)
     {
         ULONG64 v = 0;
         ULONG_PTR rip;
@@ -5198,11 +5289,42 @@ static void ios_xp_quit_trace( const char *why )
         rip = (ULONG_PTR)xlate_ios_jit_rev( (void *)(ULONG_PTR)v );
         if (!(m = ios_cmd_module( rip )) || !ios_cmd_in_exec( m, rip )) continue;
         ERR( "[ow2-quit-trace] [sp+%#lx]=%I64x %s\n", i * 8, v, ios_cmd_where( (ULONG_PTR)v, w, sizeof(w) ) );
-        ios_cmd_hexline( "quit-trace code ret-64", rip - 64, 64 );
         shown++;
     }
-    ios_xp_blocks( "quit trace", NtCurrentTeb() );
+    n = (ULONG)ios_cmd_q_next;
+    for (i = max( ios_xp_q2_q, n > IOS_CMD_Q_N ? n - IOS_CMD_Q_N : 0 ); i < n; i++)
+    {
+        const struct ios_cmd_q *q = &ios_cmd_q[i % IOS_CMD_Q_N];
+        if (q->seq != i + 1) continue;
+        ios_cmd_hex( hex, q->data, sizeof(q->data), sizeof(q->data) );
+        ERR( "[ow2-quit-trace] q #%lu -%lums tid=%04lx %s h=%p class=%lx status=%08lx len=%lu data=%s\n", i,
+             now - q->tick, q->tid, ios_cmd_qname[q->fn < ARRAY_SIZE(ios_cmd_qname) ? q->fn : 0], (void *)q->handle,
+             q->cls, q->status, q->len, hex );
+    }
+    ios_xp_q2_q = n;
+    n = (ULONG)ios_cmd_f_next;
+    for (i = max( ios_xp_q2_f, n > IOS_CMD_F_N ? n - IOS_CMD_F_N : 0 ); i < n; i++)
+    {
+        const struct ios_cmd_file *f = &ios_cmd_f[i % IOS_CMD_F_N];
+        if (f->seq != i + 1) continue;
+        ERR( "[ow2-quit-trace] file #%lu -%lums tid=%04lx status=%08lx %s\n", i, now - f->tick, f->tid, f->status,
+             debugstr_wn( f->name, f->len ) );
+    }
+    ios_xp_q2_f = n;
+    if (delta) ios_xp_blocks_since( why, NtCurrentTeb(), delta );
+    ios_xp_q2_mark = ios_xp_ring_index();
     ios_xp_leave();
+}
+
+/* RtlDeleteCriticalSection (sync.c): on the watched thread the first ones after the launch are the game's static
+ * destructors, so the decision to leave has just been made */
+void ios_xp_cs_delete(void)
+{
+    static LONG count;
+
+    if (!ios_xp_q2_tid || ios_xp_q2_tid != ios_cmd_tid() || count >= 3) return;
+    count++;
+    ios_xp_quit_step( "RtlDeleteCriticalSection", NULL, NULL );
 }
 
 /* An exit-path hint (an SystemProcessorPerformanceInformation query, the winbrand.dll load): one line each, the
@@ -5211,7 +5333,6 @@ static void ios_xp_exit_hint( LONG *latch, const char *why )
 {
     if (ios_xp_mode != 2 || *latch || InterlockedExchange( latch, 1 )) return;
     ERR( "[crashmailer-exit-probe] exit-path hint (log only): %s, on thread %04lx\n", why, ios_cmd_tid() );
-    if (ios_xp_hint_trace && latch == &ios_xp_sppi_done) ios_xp_quit_trace( why );
 }
 
 /* The real exit (NtTerminateProcess): the main thread's block snapshot, once. A busy printer does not use up
@@ -5219,6 +5340,7 @@ static void ios_xp_exit_hint( LONG *latch, const char *why )
 static void ios_xp_exit_event( const char *why )
 {
     if (ios_xp_mode != 2 || ios_xp_exit_done) return;
+    ios_xp_quit_step( why, NULL, NULL );   /* [ow2-quit-trace] */
     if (!ios_xp_enter()) return;
     if (!InterlockedExchange( &ios_xp_exit_done, 1 ))
     {
@@ -5924,7 +6046,10 @@ NTSTATUS SYSCALL_API NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *th
     status = syscall_NtCreateUserProcess( process_handle_ptr, thread_handle_ptr, process_access, thread_access,
                                           process_attr, thread_attr, process_flags, thread_flags, params, info, ps_attr );
     if (!dumped && ios_cmd_done)
+    {
         ERR( IOS_CMD "NtCreateUserProcess for CrashMailer returned %08lx\n", status );
+        ios_xp_quit_arm( status );   /* [ow2-quit-trace] */
+    }
     return status;
 }
 
@@ -6519,6 +6644,16 @@ static int ios_exc_dump_str( const char *what, ULONG_PTR addr, SIZE_T len, int w
             if (out[i] < 32 || (unsigned char)out[i] >= 127) out[i] = '.';
         }
         out[i] = 0;
+    }
+    {
+        /* roblox-browser-signin: Studio prints its own command line; a sign-in answer stays out of the log */
+        char *link = strstr( out, "roblox-studio-auth:" );
+        if (link)
+        {
+            link[sizeof("roblox-studio-auth:") - 1] = 0;
+            ERR( "[exc] ml812   %s: \"%s<redacted>\"\n", what, out );
+            return 0;
+        }
     }
     ERR( "[exc] ml812   %s: \"%s\"\n", what, out );
     if (i && i == (wide ? min( len, 110 ) : min( len, sizeof(out) - 1 )) && i < len)

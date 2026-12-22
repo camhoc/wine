@@ -3818,6 +3818,81 @@ static NTSTATUS get_dll_load_path_search_flags( LPCWSTR module, DWORD flags, WCH
 }
 
 
+#ifdef __arm64ec__
+/* [x64-hook-mirror] env.MADEIRA_X64_HOOK_MIRROR = 1 (per game, off by default): see ios_x64_hook_mirror() in
+ * build/ntdll-unix/virtual_ios.c. Read once. */
+static BOOL madeira_x64_hook_mirror(void)
+{
+    static LONG mode;   /* 0 not read yet, 1 off, 2 on */
+
+    if (!mode)
+    {
+        UNICODE_STRING name, value;
+        WCHAR buffer[2];
+
+        RtlInitUnicodeString( &name, L"MADEIRA_X64_HOOK_MIRROR" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        mode = (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) &&
+                value.Length == sizeof(WCHAR) && buffer[0] == '1') ? 2 : 1;
+    }
+    return mode == 2;
+}
+
+/***********************************************************************
+ *	get_mapped_image_info
+ *
+ * NtQuerySection failed on the section NtCreateSection just returned for an opened file: the program serves a
+ * DLL that is not on disk and gave a handle of its own, which only the calls it hooks take. Windows' loader only
+ * maps such a section, so map it the same way and take the image information from its headers.
+ *
+ * From MetalSharp-Wine 5cfbeb6 (https://github.com/metalsharp/MetalSharp-Wine/pull/91), Copyright 2026 Avery
+ * Felts, LGPL-2.1-or-later; cut down for Madeira 2026-12-22 to 64-bit x64 images.
+ */
+static NTSTATUS get_mapped_image_info( HANDLE mapping, SECTION_IMAGE_INFORMATION *info )
+{
+    void *module = NULL;
+    SIZE_T len = 0;
+    const IMAGE_NT_HEADERS *nt;
+    const IMAGE_SECTION_HEADER *sec;
+    ULONG i;
+    NTSTATUS status = NtMapViewOfSection( mapping, NtCurrentProcess(), &module, 0, 0, NULL, &len,
+                                          ViewShare, 0, PAGE_READONLY );
+
+    if (!NT_SUCCESS(status)) return status;
+    memset( info, 0, sizeof(*info) );
+    status = STATUS_INVALID_IMAGE_FORMAT;
+    if ((nt = RtlImageNtHeader( module )) && nt->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64 &&
+        nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+    {
+        const IMAGE_OPTIONAL_HEADER64 *opt = &nt->OptionalHeader;
+
+        info->MaximumStackSize = opt->SizeOfStackReserve;
+        info->CommittedStackSize = opt->SizeOfStackCommit;
+        info->SubSystemType = opt->Subsystem;
+        info->MinorSubsystemVersion = opt->MinorSubsystemVersion;
+        info->MajorSubsystemVersion = opt->MajorSubsystemVersion;
+        info->MinorOperatingSystemVersion = opt->MinorOperatingSystemVersion;
+        info->MajorOperatingSystemVersion = opt->MajorOperatingSystemVersion;
+        info->DllCharacteristics = opt->DllCharacteristics;
+        info->CheckSum = opt->CheckSum;
+        if (opt->AddressOfEntryPoint)
+            info->TransferAddress = (void *)(ULONG_PTR)(opt->ImageBase + opt->AddressOfEntryPoint);
+        info->ImageCharacteristics = nt->FileHeader.Characteristics;
+        info->Machine = nt->FileHeader.Machine;
+        info->ImageContainsCode = opt->SizeOfCode || opt->AddressOfEntryPoint || (opt->SectionAlignment & (page_size - 1));
+        sec = IMAGE_FIRST_SECTION( nt );
+        for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
+            if (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) info->ImageContainsCode = TRUE;
+        if (opt->SectionAlignment & (page_size - 1)) info->ImageMappedFlat = 1;
+        status = STATUS_SUCCESS;
+    }
+    NtUnmapViewOfSection( NtCurrentProcess(), module );
+    return status;
+}
+#endif  /* __arm64ec__ */
+
 /***********************************************************************
  *	open_dll_file
  *
@@ -3872,7 +3947,22 @@ static NTSTATUS open_dll_file( UNICODE_STRING *nt_name, WINE_MODREF **pwm, HANDL
                               NULL, &size, PAGE_EXECUTE_READ, SEC_IMAGE, handle );
     if (!status)
     {
-        NtQuerySection( *mapping, SectionImageInformation, image_info, sizeof(*image_info), NULL );
+        NTSTATUS query = NtQuerySection( *mapping, SectionImageInformation, image_info, sizeof(*image_info), NULL );
+#ifdef __arm64ec__
+        if (query && madeira_x64_hook_mirror())
+        {
+            status = get_mapped_image_info( *mapping, image_info );
+            ERR( "[x64-hook-mirror] %s is served by the program itself (NtQuerySection %#lx), image headers read from its own mapping: %#lx\n",
+                 debugstr_us(nt_name), (long)query, (long)status );
+            if (status)
+            {
+                NtClose( *mapping );
+                *mapping = NULL;
+                NtClose( handle );
+                return STATUS_INVALID_IMAGE_FORMAT;
+            }
+        }
+#endif
         if (!is_valid_binary( handle, image_info ))
         {
             TRACE( "%s is for arch %x, continuing search\n", debugstr_us(nt_name), image_info->Machine );

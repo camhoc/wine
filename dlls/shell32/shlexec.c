@@ -309,6 +309,110 @@ static HANDLE get_admin_token(void)
     return linked.LinkedToken;
 }
 
+/* roblox-browser-signin (Madeira): the way back from a sign-in page in the browser.
+ *
+ * Roblox Studio's "Log In via Browser" asks ShellExecute for a roblox.com page. When the user has signed in, the page
+ * goes to roblox-studio-auth:/?code=..., and Windows starts RobloxStudioBeta.exe with that address as its only
+ * argument; it hands the answer to the Studio that waits and exits. On iOS no browser runs inside the session: the
+ * app shows the page (WineProcessBridge.m, signin_open_page) and writes the address to C:\madeira-signin-link.txt.
+ * A thread here waits for that file, deletes it and starts the program that asked with the address.
+ * Off by default: MADEIRA_SIGNIN_LINK=1 turns it on. */
+#define SIGNIN_FILE    L"C:\\madeira-signin-link.txt"
+#define SIGNIN_SCHEME  "roblox-studio-auth:"
+#define SIGNIN_MINUTES 15
+
+static LONG signin_waiting;
+static LONG signin_deadline;   /* GetTickCount */
+
+/* cmd starts winebrowser.exe with a roblox.com page that ends at the scheme above */
+static BOOL signin_is_page( const WCHAR *cmd )
+{
+    WCHAR off[4];
+
+    if (!(GetEnvironmentVariableW( L"MADEIRA_SIGNIN_LINK", off, ARRAY_SIZE(off) ) == 1 && off[0] == '1')) return FALSE;   /* off unless 1 */
+    return StrStrIW( cmd, L"winebrowser.exe" ) && StrStrIW( cmd, L"https://" ) &&
+           StrStrIW( cmd, L"roblox.com" ) && StrStrIW( cmd, L"roblox-studio-auth" );
+}
+
+/* the file's text as it may stand on a command line: the scheme, then only what a URL can hold */
+static BOOL signin_link_valid( const char *link, DWORD len )
+{
+    DWORD i;
+
+    if (len <= sizeof(SIGNIN_SCHEME) - 1 || _strnicmp( link, SIGNIN_SCHEME, sizeof(SIGNIN_SCHEME) - 1 )) return FALSE;
+    for (i = 0; i < len; i++) if (link[i] <= ' ' || link[i] > '~' || link[i] == '"') return FALSE;
+    return TRUE;
+}
+
+static void signin_start_program( const char *link, DWORD len )
+{
+    WCHAR exe[MAX_PATH], *cmd;
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    DWORD i, n = GetModuleFileNameW( NULL, exe, ARRAY_SIZE(exe) );
+
+    if (!n || n >= ARRAY_SIZE(exe) || !(cmd = malloc( (n + len + 6) * sizeof(WCHAR) ))) return;
+    swprintf( cmd, n + 5, L"\"%s\" \"", exe );
+    for (i = 0, n = lstrlenW( cmd ); i < len; i++) cmd[n + i] = (unsigned char)link[i];
+    cmd[n + len] = '"';
+    cmd[n + len + 1] = 0;
+    if (CreateProcessW( exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi ))
+    {
+        ERR( "[signin-link] started %s with the sign-in answer\n", debugstr_w(exe) );
+        CloseHandle( pi.hThread );
+        CloseHandle( pi.hProcess );
+    }
+    else ERR( "[signin-link] could not start %s: error %lu\n", debugstr_w(exe), GetLastError() );
+    memset( cmd, 0, (n + len) * sizeof(WCHAR) );
+    free( cmd );
+}
+
+static DWORD WINAPI signin_link_thread( void *arg )
+{
+    char link[8192];
+    DWORD len;
+    HANDLE file;
+
+    while ((LONG)(signin_deadline - GetTickCount()) > 0)
+    {
+        Sleep( 500 );
+        file = CreateFileW( SIGNIN_FILE, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL );
+        if (file == INVALID_HANDLE_VALUE) continue;
+        if (!ReadFile( file, link, sizeof(link), &len, NULL )) len = 0;
+        CloseHandle( file );
+        DeleteFileW( SIGNIN_FILE );
+        if (len < sizeof(link) && signin_link_valid( link, len )) signin_start_program( link, len );
+        else ERR( "[signin-link] the answer (%lu bytes) is not a sign-in link: dropped\n", len );
+        memset( link, 0, sizeof(link) );
+        break;
+    }
+    InterlockedExchange( &signin_waiting, 0 );
+    return 0;
+}
+
+/* A sign-in page is about to be opened: wait for its answer, one thread per process. */
+static BOOL signin_link_wait( const WCHAR *cmd )
+{
+    HMODULE self;
+    HANDLE thread;
+
+    if (!signin_is_page( cmd )) return FALSE;
+    InterlockedExchange( &signin_deadline, GetTickCount() + SIGNIN_MINUTES * 60 * 1000 );
+    if (InterlockedExchange( &signin_waiting, 1 )) return TRUE;
+    DeleteFileW( SIGNIN_FILE );   /* one left by an earlier session */
+    GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                        (const WCHAR *)signin_link_thread, &self );
+    if (!(thread = CreateThread( NULL, 0, signin_link_thread, NULL, 0, NULL )))
+    {
+        InterlockedExchange( &signin_waiting, 0 );
+        return FALSE;
+    }
+    CloseHandle( thread );
+    ERR( "[signin-link] a sign-in page opens; waiting %u min for its answer (MADEIRA_SIGNIN_LINK=0 turns this off)\n",
+         SIGNIN_MINUTES );
+    return TRUE;
+}
+
 /*************************************************************************
  *	SHELL_ExecuteW [Internal]
  *
@@ -323,6 +427,7 @@ static UINT_PTR SHELL_ExecuteW(const WCHAR *lpCmd, WCHAR *env, BOOL shWait,
     WCHAR curdir[MAX_PATH];
     DWORD dwCreationFlags;
     HANDLE token = NULL;
+    BOOL signin = signin_link_wait( lpCmd );
 
     TRACE("Execute %s from directory %s\n", debugstr_w(lpCmd), debugstr_w(psei->lpDirectory));
 
@@ -362,6 +467,12 @@ static UINT_PTR SHELL_ExecuteW(const WCHAR *lpCmd, WCHAR *env, BOOL shWait,
         else
             CloseHandle( info.hProcess );
         CloseHandle( info.hThread );
+    }
+    else if (signin)
+    {
+        /* the app has the page already (ntdll hands it over before it starts winebrowser.exe); a session that
+         * cannot run winebrowser.exe itself must not tell the program that the page did not open */
+        retval = 33;
     }
     else if ((retval = GetLastError()) >= 32)
     {

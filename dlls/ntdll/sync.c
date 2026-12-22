@@ -432,6 +432,12 @@ NTSTATUS WINAPI RtlDeleteCriticalSection( RTL_CRITICAL_SECTION *crit )
         struct ios_cs_slot *sl = ios_cs_slot_for( crit, 0 );
         if (sl) { sl->deleted = 1; sl->reported = 0; }
     }
+#ifdef __arm64ec__
+    {   /* madeira [ow2-quit-trace]: Overwatch's static destructors start here (log only, off by default) */
+        extern void ios_xp_cs_delete(void);
+        ios_xp_cs_delete();
+    }
+#endif
     HANDLE sem;
 
     crit->LockCount      = -1;
@@ -1601,6 +1607,80 @@ static void ios_woa_split_note( LONG n, struct futex_queue *queue, struct futex_
     }
 }
 
+#ifdef _WIN64
+/* iOS-Madeira wow-keep-alert: in a 32-bit (WoW64) process one thread has two
+ * users of the single "alerted" flag behind NtWaitForAlertByThreadId: the
+ * 32-bit ntdll (SRW locks, condition variables, RtlWaitOnAddress in the game)
+ * and this 64-bit ntdll (FEX's own locks, wow64).  The 32-bit code puts itself
+ * in its wait queue first and makes the wait system call afterwards.  When FEX
+ * has to wait for one of its own locks in between, the flag set by the 32-bit
+ * waker ended THAT wait and was used up, so the 32-bit wait that followed never
+ * returned: a thread asleep forever on a free lock.
+ *
+ * With env.MADEIRA_WOW_KEEP_ALERT = 1 a 64-bit wait on such a thread only ends
+ * when a waker really took its entry out of the queue.  Any other alert belongs
+ * to the 32-bit code: keep waiting, and set the flag again on the way out.  The
+ * flag is also set again after a normal wake-up, because two alerts that arrive
+ * together leave only one flag.  The cost is at most one early return of the
+ * next 32-bit wait, which every caller of that wait has to allow for.
+ *
+ * Same cause as found by Jonathan Goyvaerts (aurora-silicon/fex PR 20) and
+ * maxjivi05 (DroidDeck-Proton PR 5); written for Madeira, no code from either. */
+static int wow_keep_alert_state = -1;
+static LONG wow_keep_alert_n;
+/* 64-bit TEB slot (0x16c8; FEX and rpmalloc use 3 to 10): the pending flag is one we set again ourselves */
+#define WOW_ALERT_GIVEN Instrumentation[2]
+
+static BOOL wow_keep_alert(void)
+{
+    static const WCHAR name[] = L"MADEIRA_WOW_KEEP_ALERT=1";
+    const RTL_USER_PROCESS_PARAMETERS *pp;
+    const WCHAR *env;
+    int on = 0;
+
+    if (!NtCurrentTeb()->WowTebOffset) return FALSE;
+    if (__atomic_load_n( &wow_keep_alert_state, __ATOMIC_RELAXED ) >= 0) return wow_keep_alert_state;
+    pp = NtCurrentTeb()->Peb->ProcessParameters;
+    if (!pp || !(env = pp->Environment)) return FALSE;  /* too early: read it at a later wait */
+    while (*env)
+    {
+        const WCHAR *p = env, *q = name;
+        while (*q && *p == *q) { p++; q++; }
+        if (!*q && !*p) { on = 1; break; }
+        while (*env) env++;
+        env++;
+    }
+    /* first caller prints; the exchange keeps it to one line */
+    if (InterlockedExchange( (LONG *)&wow_keep_alert_state, on ) < 0 && on)
+        ERR( "[wow-alert] on: 64-bit waits leave wakes for the 32-bit code alone rev=wow-keep-alert-1\n" );
+    return on;
+}
+#endif
+
+/* Sleep until alerted; see wow-keep-alert above. *give_back: set the flag again when done. */
+static NTSTATUS futex_entry_wait( const struct futex_entry *entry, const void *addr,
+                                  const LARGE_INTEGER *timeout, BOOL *give_back )
+{
+    NTSTATUS ret = NtWaitForAlertByThreadId( addr, timeout );
+#ifdef _WIN64
+    while (ret == STATUS_ALERTED && wow_keep_alert())
+    {
+        BOOL ours = NtCurrentTeb()->WOW_ALERT_GIVEN != NULL;
+        LONG n;
+
+        NtCurrentTeb()->WOW_ALERT_GIVEN = NULL;
+        *give_back = TRUE;
+        if (!ReadPointerAcquire( (void * volatile *)&entry->addr )) break;  /* a waker dequeued us */
+        /* only count alerts that cannot be our own flag from an earlier wait */
+        if (!ours && ((n = InterlockedIncrement( &wow_keep_alert_n )) <= 32 || !(n & 1023)))
+            ERR( "[wow-alert] #%ld tid=%04lx kept a wake meant for the 32-bit code while waiting on %p rev=wow-keep-alert-1\n",
+                 n, GetCurrentThreadId(), addr );
+        ret = NtWaitForAlertByThreadId( addr, timeout );
+    }
+#endif
+    return ret;
+}
+
 /***********************************************************************
  *           RtlWaitOnAddress   (NTDLL.@)
  */
@@ -1609,6 +1689,7 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
 {
     struct futex_queue *queue = get_futex_queue( addr );
     struct futex_entry entry;
+    BOOL give_back = FALSE;
     NTSTATUS ret;
 
     TRACE("addr %p cmp %p size %#Ix timeout %s\n", addr, cmp, size, debugstr_timeout( timeout ));
@@ -1669,7 +1750,7 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
         slice.QuadPart = -(LONGLONG)ios_woa_recheck_ms() * 10000;
         for (;;)
         {
-            ret = NtWaitForAlertByThreadId( addr, &slice );
+            ret = futex_entry_wait( &entry, addr, &slice, &give_back );
             if (ret != STATUS_TIMEOUT) break;
             slices++;
             if (!compare_addr( addr, cmp, size ))
@@ -1687,7 +1768,7 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
         }
     }
     else
-        ret = NtWaitForAlertByThreadId( addr, timeout );
+        ret = futex_entry_wait( &entry, addr, timeout, &give_back );
 
     if (NtCurrentTeb()->Instrumentation[10] == (void *)(ULONG_PTR)0x504d5550)
     {
@@ -1709,6 +1790,14 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
         }
         spin_unlock( &queue->lock );
     }
+
+#ifdef _WIN64
+    if (give_back)  /* wow-keep-alert */
+    {
+        NtCurrentTeb()->WOW_ALERT_GIVEN = (void *)1;
+        NtAlertThreadByThreadId( ULongToHandle( entry.tid ) );
+    }
+#endif
 
     TRACE("returning %#lx\n", ret);
 
