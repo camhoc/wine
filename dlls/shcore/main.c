@@ -2427,6 +2427,7 @@ BOOL WINAPI IsOS(DWORD feature)
 {
     DWORD platform, majorv, minorv;
     OSVERSIONINFOA osvi;
+    char domain[4];
 
     osvi.dwOSVersionInfoSize = sizeof(OSVERSIONINFOA);
     if (!GetVersionExA(&osvi))
@@ -2503,8 +2504,10 @@ BOOL WINAPI IsOS(DWORD feature)
         FIXME("(OS_WELCOMELOGONUI) What should we return here?\n");
         return FALSE;
     case OS_DOMAINMEMBER:
-        FIXME("(OS_DOMAINMEMBER) What should we return here?\n");
-        return TRUE;
+        /* Windows answers TRUE only for a computer that joined a domain. TRUE made every Chromium,
+         * NW.js and CEF program believe that it runs on a computer managed by a company.
+         * env.MADEIRA_ISOS_DOMAIN_MEMBER = 1 brings the old answer back. */
+        ISOS_RETURN(GetEnvironmentVariableA("MADEIRA_ISOS_DOMAIN_MEMBER", domain, sizeof(domain)) == 1 && domain[0] == '1');
     case OS_ANYSERVER:
         ISOS_RETURN(platform == VER_PLATFORM_WIN32_NT);
     case OS_WOW6432:

@@ -4174,6 +4174,14 @@ static BOOL param_on_lost_device(void *data, struct d3dx_parameter *param)
     return FALSE;
 }
 
+/* d3d9-reset-effects: 0: the saved state blocks stay, as before; unset or 1: they are released */
+static BOOL effect_lost_state_enabled(void)
+{
+    char v[8];
+
+    return !(GetEnvironmentVariableA("MADEIRA_D3DX9_LOST_STATE", v, sizeof(v)) == 1 && v[0] == '0');
+}
+
 static HRESULT WINAPI d3dx_effect_OnLostDevice(ID3DXEffect *iface)
 {
     struct d3dx_effect *effect = impl_from_ID3DXEffect(iface);
@@ -4183,6 +4191,16 @@ static HRESULT WINAPI d3dx_effect_OnLostDevice(ID3DXEffect *iface)
 
     for (i = 0; i < effect->params.count; ++i)
         walk_parameter_tree(&effect->params.parameters[i].param, param_on_lost_device, NULL);
+
+    /* Native lets go of its saved state here too. Direct3D 9 refuses Reset()
+     * while a state block is alive (wined3d does not check, DXMT and DXVK do). */
+    for (i = 0; i < effect->technique_count && effect_lost_state_enabled(); ++i)
+    {
+        if (!effect->techniques[i].saved_state)
+            continue;
+        IDirect3DStateBlock9_Release(effect->techniques[i].saved_state);
+        effect->techniques[i].saved_state = NULL;
+    }
 
     return D3D_OK;
 }

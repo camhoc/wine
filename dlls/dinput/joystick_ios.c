@@ -740,25 +740,45 @@ static void ios_joystick_trace( struct ios_joystick *impl, const XINPUT_GAMEPAD 
  * and GetDeviceData. A game that only ever calls GetDeviceState therefore
  * needs no Poll of its own, and a game that uses a buffered device gets its
  * events generated at the moment it asks for them. */
-static void ios_joystick_sample( struct ios_joystick *impl, BOOL queue )
+/* env.MADEIRA_DINPUT_UNPLUG = 0: an unplugged pad stays in the list of acquired devices, as before */
+static int ios_dinput_unplug_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_DINPUT_UNPLUG" );
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
+static BOOL ios_joystick_sample( struct ios_joystick *impl, BOOL queue )
 {
     IDirectInputDevice8W *iface = &impl->base.IDirectInputDevice8W_iface;
     LONG values[IOS_VALUE_COUNT], scaled[IOS_VALUE_COUNT], value, old_value;
     XINPUT_STATE state;
     BYTE buttons[10];
     DWORD time, seq;
+    BOOL acquired;
     UINT i;
 
     if (!host_pad_state( impl->user_index, &state ))
     {
+        /* Acquire: the device is not in dinput_main.c's acquired list yet,
+         * the caller fails the Acquire. */
+        if (!queue && ios_dinput_unplug_on()) return FALSE;
         /* Unplugged. Everything the core does about it keys off status, and
          * GetDeviceState/GetDeviceData/Poll all turn STATUS_UNPLUGGED into
          * DIERR_INPUTLOST — which is the error a game is written to handle by
          * re-Acquiring, so a controller that comes back is picked up again. */
         EnterCriticalSection( &impl->base.crit );
-        impl->base.status = STATUS_UNPLUGGED;
+        if ((acquired = impl->base.status == STATUS_ACQUIRED) || !ios_dinput_unplug_on()) impl->base.status = STATUS_UNPLUGGED;
         LeaveCriticalSection( &impl->base.crit );
-        return;
+        /* Out of the acquired list as well, as for a HID joystick: Unacquire
+         * and Release skip that for a device that is not acquired, and the
+         * next Acquire would add the same entry a second time. */
+        if (acquired && ios_dinput_unplug_on()) dinput_hooks_unacquire_device( iface );
+        return FALSE;
     }
 
     ios_logical_state( &state.Gamepad, values, buttons );
@@ -796,6 +816,7 @@ static void ios_joystick_sample( struct ios_joystick *impl, BOOL queue )
      * for no benefit. See ios_joystick_trace for why "while acquired" needs no
      * extra check here. */
     ios_joystick_trace( impl, &state.Gamepad, scaled, buttons );
+    return TRUE;
 }
 
 static HRESULT ios_joystick_poll( IDirectInputDevice8W *iface )
@@ -808,12 +829,13 @@ static HRESULT ios_joystick_poll( IDirectInputDevice8W *iface )
 static HRESULT ios_joystick_acquire( IDirectInputDevice8W *iface )
 {
     struct ios_joystick *impl = impl_from_IDirectInputDevice8W( iface );
-    XINPUT_STATE state;
 
-    if (!host_pad_state( impl->user_index, &state )) return DIERR_INPUTLOST;
-    /* Prime device_state without queueing: the buttons a player happens to be
+    /* DIERR_UNPLUGGED, not DIERR_INPUTLOST: games call Acquire again for as
+     * long as it answers DIERR_INPUTLOST. joystick_hid.c answers the same.
+     *
+     * Prime device_state without queueing: the buttons a player happens to be
      * holding at Acquire time are state, not events. */
-    ios_joystick_sample( impl, FALSE );
+    if (!ios_joystick_sample( impl, FALSE )) return ios_dinput_unplug_on() ? DIERR_UNPLUGGED : DIERR_INPUTLOST;
     return DI_OK;
 }
 

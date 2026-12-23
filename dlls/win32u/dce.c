@@ -787,6 +787,29 @@ done:
     pthread_mutex_unlock( &surfaces_lock );
 }
 
+#ifdef WINE_IOS
+/***********************************************************************
+ *           ios_surfaces_window_teardown
+ *
+ * Same moment as ios_gdi_window_teardown: a surface whose pixels are in the window of the
+ * ended process must not be flushed any more (the list is shared by every process).
+ */
+void ios_surfaces_window_teardown( ULONG_PTR base, ULONG_PTR size )
+{
+    extern BOOL ios_bitmap_in_window( HBITMAP bitmap, ULONG_PTR base, ULONG_PTR size );   /* gdiobj.c */
+    struct window_surface *surface, *next;
+
+    pthread_mutex_lock( &surfaces_lock );
+    LIST_FOR_EACH_ENTRY_SAFE( surface, next, &window_surfaces, struct window_surface, entry )
+    {
+        if (!ios_bitmap_in_window( surface->color_bitmap, base, size )) continue;
+        list_remove( &surface->entry );
+        list_init( &surface->entry );
+    }
+    pthread_mutex_unlock( &surfaces_lock );
+}
+#endif
+
 /***********************************************************************
  *           dump_rdw_flags
  */

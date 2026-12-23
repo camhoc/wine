@@ -2742,6 +2742,28 @@ static unsigned int ios_dir_info_hash( const struct dir_data *data, const char *
     return h;
 }
 
+/* A file changed in place (size, times, attributes) leaves its directory's mtime alone, so a cached
+ * regular file is compared with one stat(); entries of C:\windows are trusted for the whole time.
+ * env.MADEIRA_DIR_INFO_VERIFY = 0: every entry is trusted for the whole time, as before. */
+static BOOL ios_dir_info_current( const struct ios_dir_info *e, const char *path )
+{
+    static int on = -1;
+    struct stat st;
+
+    if (on < 0)
+    {
+        const char *v = getenv( "MADEIRA_DIR_INFO_VERIFY" );
+        on = !(v && v[0] == '0');
+    }
+    if (!on || e->ret == -1 || !S_ISREG( e->st.st_mode ) || strstr( path, "/drive_c/windows/" )) return TRUE;
+    return !stat( path, &st ) && st.st_dev == e->st.st_dev && st.st_ino == e->st.st_ino &&
+           st.st_size == e->st.st_size &&
+           st.st_mtimespec.tv_sec == e->st.st_mtimespec.tv_sec &&
+           st.st_mtimespec.tv_nsec == e->st.st_mtimespec.tv_nsec &&
+           st.st_ctimespec.tv_sec == e->st.st_ctimespec.tv_sec &&
+           st.st_ctimespec.tv_nsec == e->st.st_ctimespec.tv_nsec;
+}
+
 static int ios_get_dir_entry_info( const struct dir_data *data, const char *name, const char *path,
                                    struct stat *st, ULONG *attributes, ULONG *reparse_tag )
 {
@@ -2759,7 +2781,7 @@ static int ios_get_dir_entry_info( const struct dir_data *data, const char *name
     now = ios_dir_info_now();
     if (e->name && e->hash == hash && e->dev == data->id.dev && e->dir == data->id.ino &&
         e->dir_mtime.tv_sec == data->ios_mtime.tv_sec && e->dir_mtime.tv_nsec == data->ios_mtime.tv_nsec &&
-        now - e->stamp < (ULONGLONG)ms && !strcmp( e->name, name ))
+        now - e->stamp < (ULONGLONG)ms && !strcmp( e->name, name ) && ios_dir_info_current( e, path ))
     {
         if (e->ret == -1)
         {
@@ -3340,6 +3362,10 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
     io->Information = 0;
     if (mask && mask->Length == 0) mask = NULL;
 
+#ifdef WINE_IOS
+    /* get_cached_dir_data() calls the server; a killed thread must release the mutex before it exits */
+    if (ios_shared_lock_abort_on()) ios_server_section_enter();
+#endif
     mutex_lock( &dir_mutex );
 
 #ifdef WINE_IOS
@@ -3376,6 +3402,9 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
 
     if (needs_close) close( fd );
     if (cwd != -1) close( cwd );
+#ifdef WINE_IOS
+    if (ios_shared_lock_abort_on()) ios_server_section_leave();   /* may exit the thread */
+#endif
     TRACE( "=> %x (%ld)\n", status, io->Information );
     return status;
 }
@@ -5158,6 +5187,62 @@ NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MASK acce
 
 
 #ifdef WINE_IOS
+/* madeira [report-trace] (log only, per game): env.MADEIRA_REPORT_TRACE = 1; unset or 0: off */
+static int ios_report_trace_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv( "MADEIRA_REPORT_TRACE" ); on = e && e[0] == '1'; }
+    return on;
+}
+
+/* madeira [last-files] (log only): the last files a program asked for, kept in memory and written only when a program ends itself
+ * with a code other than 0. A program that quits or crashes over a file it did not get says so nowhere else: the
+ * [file-fail] budget is used up by DLL searches at the start. */
+struct ios_last_file { unsigned int pid, tid, status, seq; char name[136]; };
+static struct ios_last_file ios_last_files[2][256];   /* 0: opened, 1: refused or not there */
+static unsigned int ios_last_file_n[2];
+
+static void ios_last_file_note( const char *what, unsigned int status, const WCHAR *w, unsigned int wl )
+{
+    static unsigned int seq;
+    unsigned int k, start, bad = status != 0;
+    struct ios_last_file *f;
+
+    if (!ios_report_trace_on() || !w || !wl || (!bad && what[0] != 'o')) return;
+    if (wl > 4 && w[wl - 4] == '.' && (w[wl - 3] | 0x20) == 'd' && (w[wl - 2] | 0x20) == 'l' && (w[wl - 1] | 0x20) == 'l') return;
+    f = &ios_last_files[bad][__atomic_fetch_add( &ios_last_file_n[bad], 1, __ATOMIC_RELAXED ) % 256];
+    start = wl > sizeof(f->name) - 1 ? wl - (sizeof(f->name) - 1) : 0;   /* the end of a long path says more than its start */
+    for (k = 0; start + k < wl; k++) f->name[k] = (w[start + k] < 32 || w[start + k] > 126) ? '?' : (char)w[start + k];
+    f->name[k] = 0;
+    f->pid = HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess );
+    f->tid = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
+    f->status = status;
+    f->seq = __atomic_add_fetch( &seq, 1, __ATOMIC_RELAXED );
+}
+
+/* from NtTerminateProcess: the last 10 names this program did not get and the last 4 it did, newest first ("failed" is a word
+ * that Get Help keeps) */
+void ios_last_files_dump( unsigned int exit_code )
+{
+    static int dumps;
+    unsigned int pid = HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess );
+    int bad;
+
+    if (!ios_report_trace_on() || __atomic_add_fetch( &dumps, 1, __ATOMIC_RELAXED ) > 8) return;
+    for (bad = 1; bad >= 0; bad--)
+    {
+        unsigned int n = __atomic_load_n( &ios_last_file_n[bad], __ATOMIC_RELAXED ), i, shown = 0;
+        for (i = 1; i <= 256 && i <= n && shown < (bad ? 10u : 4u); i++)
+        {
+            const struct ios_last_file *f = &ios_last_files[bad][(n - i) % 256];
+            if (f->pid != pid) continue;
+            shown++;
+            dprintf( 2, "[last-files] exit 0x%x: %s #%u status=0x%08x tid=%04x %s\n", exit_code,
+                     bad ? "failed" : "opened, not failed", f->seq, f->status, f->tid, f->name );
+        }
+    }
+}
+
 /* madeira-bcd: [file-trace] (tools/patch-wine-file-trace.py). */
 static void madeira_file_trace( const char *what, unsigned int status, const UNICODE_STRING *nt,
                                 const OBJECT_ATTRIBUTES *attr, unsigned int disp, unsigned int access )
@@ -5177,10 +5262,11 @@ static void madeira_file_trace( const char *what, unsigned int status, const UNI
         on = e && e[0] == '1';
         if (on) dprintf( 2, "[file-trace] madeira-cmp on: every guest open / attribute query, %d lines (MADEIRA_FILE_TRACE)\n", limit );
     }
-    if (!on || n >= limit) return;
     if (nt && nt->Buffer) { w = nt->Buffer; wl = nt->Length / sizeof(WCHAR); }
     else if (attr && attr->ObjectName && attr->ObjectName->Buffer)
     { w = attr->ObjectName->Buffer; wl = attr->ObjectName->Length / sizeof(WCHAR); }
+    ios_last_file_note( what, status, w, wl );   /* [last-files] */
+    if (!on || n >= limit) return;
     if (w) while (k < wl && k < sizeof(nb) - 1) { nb[k] = (w[k] < 32 || w[k] > 126) ? '?' : (char)w[k]; k++; }
     nb[k] = 0;
     /* Madeira's own shader cache (madeira_d3d12's .msc files) is not the game's I/O and
@@ -8193,6 +8279,9 @@ static int ios_guest_log_keep( const char *line, size_t len )
     {
         "error", "fail", "exception", "unsupported", "not supported", "gpu", "driver",
         "adapter", "graphics", "monitor", "display", "nvapi", "nvidia",
+        /* Unity names the graphics system it got only in "GfxDevice: ..." and "    Version:  Direct3D 11.0 [level 11.1]",
+         * and one that it could not start in "Vulkan ..." or "d3d12: ..." lines (Universe Sandbox) */
+        "gfxdevice", "direct3d", "d3d11:", "d3d12:", "vulkan",
     };
     char lower[320], *tag;
     size_t i;
@@ -8389,8 +8478,11 @@ static void ios_guest_log_mirror( int fd, const void *buffer, unsigned int lengt
             name = strrchr( path, '/' );
             name = name ? name + 1 : path;
             ext = strrchr( name, '.' );
-            /* only *.log and output_log.txt; never arbitrary text files */
-            if ((!ext || strcasecmp( ext, ".log" )) && strcasecmp( name, "output_log.txt" )) goto out;
+            /* only *.log and output_log.txt; with [report-trace] also the plain text logs of games in open reports (Project
+             * Zomboid, GIANTS Engine, Ren'Py); never arbitrary text files */
+            if ((!ext || strcasecmp( ext, ".log" )) && strcasecmp( name, "output_log.txt" ) &&
+                !(ios_report_trace_on() && (!strcasecmp( name, "console.txt" ) || !strcasecmp( name, "log.txt" ) ||
+                                            !strcasecmp( name, "traceback.txt" ) || !strcasecmp( name, "errors.txt" )))) goto out;
             have_path = 1;
             {
                 unsigned long long ph = 14695981039346656037ULL;

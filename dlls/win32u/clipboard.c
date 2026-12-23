@@ -37,6 +37,10 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(clipboard);
 
+/* clipboard_mutex is held over server requests */
+#define pthread_mutex_lock( mutex )   shared_lock( mutex )
+#define pthread_mutex_unlock( mutex ) shared_unlock( mutex )
+
 #define GET_X_LPARAM(lp) ((int)(short)LOWORD(lp))
 #define GET_Y_LPARAM(lp) ((int)(short)HIWORD(lp))
 
@@ -48,10 +52,24 @@ struct cached_format
     UINT        format;      /* format id */
     UINT        seqno;       /* sequence number when the data was set */
     HANDLE      handle;      /* original data handle */
+    DWORD       pid;         /* Madeira: program the handle belongs to; all programs share this list on iOS */
 };
 
 static struct list cached_formats = LIST_INIT( cached_formats );
 static struct list formats_to_free = LIST_INIT( formats_to_free );
+
+/* clipboard-own-process: is this entry the calling program's?
+ * env.MADEIRA_CLIPBOARD_OWN = 0: every entry is everyone's, as before. */
+static BOOL own_format( const struct cached_format *cache )
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_CLIPBOARD_OWN" );
+        on = !(e && e[0] == '0');
+    }
+    return !on || cache->pid == GetCurrentProcessId();
+}
 
 
 /* get a debug string for a format id */
@@ -101,8 +119,21 @@ static struct cached_format *get_cached_format( UINT format )
     struct cached_format *cache;
 
     LIST_FOR_EACH_ENTRY( cache, &cached_formats, struct cached_format, entry )
-        if (cache->format == format) return cache;
+        if (cache->format == format && own_format( cache )) return cache;
     return NULL;
+}
+
+/* move the current program's entries to another list */
+static void move_own_formats( struct list *dst, struct list *src )
+{
+    struct cached_format *cache, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( cache, next, src, struct cached_format, entry )
+    {
+        if (!own_format( cache )) continue;
+        list_remove( &cache->entry );
+        list_add_tail( dst, &cache->entry );
+    }
 }
 
 /* free a single cached format */
@@ -150,6 +181,7 @@ static void invalidate_memory_formats( struct list *free_list )
 
     LIST_FOR_EACH_ENTRY_SAFE( cache, next, &cached_formats, struct cached_format, entry )
     {
+        if (!own_format( cache )) continue;
         switch (cache->format)
         {
         case CF_BITMAP:
@@ -247,8 +279,8 @@ BOOL WINAPI NtUserEmptyClipboard(void)
 
     if (ret)
     {
-        list_move_tail( &free_list, &formats_to_free );
-        list_move_tail( &free_list, &cached_formats );
+        move_own_formats( &free_list, &formats_to_free );
+        move_own_formats( &free_list, &cached_formats );
     }
 
     pthread_mutex_unlock( &clipboard_mutex );
@@ -585,6 +617,7 @@ NTSTATUS WINAPI NtUserSetClipboardData( UINT format, HANDLE data, struct set_cli
             if (!(cache = malloc( sizeof(*cache) ))) goto done;
             cache->format = format;
             cache->handle = data;
+            cache->pid = GetCurrentProcessId();
         }
 
         if (format == CF_BITMAP || format == CF_PALETTE)
@@ -694,6 +727,7 @@ HANDLE WINAPI NtUserGetClipboardData( UINT format, struct get_clipboard_params *
             cache->format = format;
             cache->seqno  = data_seqno;
             cache->handle = NULL;
+            cache->pid    = GetCurrentProcessId();
             params->seqno = cache->seqno;
             list_add_tail( &cached_formats, &cache->entry );
             pthread_mutex_unlock( &clipboard_mutex );

@@ -1115,6 +1115,56 @@ void set_gdi_client_ptr( HGDIOBJ obj, void *ptr )
     if (entry) entry->UserPointer = (UINT_PTR)ptr;
 }
 
+#ifdef WINE_IOS
+/***********************************************************************
+ *           ios_gdi_window_teardown
+ *
+ * The guest window [base, base + size) of an ended 32-bit process is about to be
+ * replaced. DCs that process created can outlive it (the session's display DC, the
+ * cache DCs in dce_list, DCs it never deleted) and keep their DC_ATTR in the window:
+ * move those to host memory. The new blocks belong to no bucket and are never reused.
+ * Runs on the boot thread of the next 32-bit process, which may have no TEB yet.
+ */
+void ios_gdi_window_teardown( ULONG_PTR base, ULONG_PTR size )
+{
+    GDI_HANDLE_ENTRY *entry;
+
+    if (!gdi_shared) return;
+    pthread_mutex_lock( &gdi_lock );
+    for (entry = gdi_shared->Handles + FIRST_GDI_HANDLE; entry < next_unused; entry++)
+    {
+        DWORD type = entry->ExtType << NTGDI_HANDLE_TYPE_SHIFT;
+        DC *dc;
+
+        if (!entry->Type || (type != NTGDI_OBJ_DC && type != NTGDI_OBJ_MEMDC && type != NTGDI_OBJ_ENHMETADC)) continue;
+        for (dc = (DC *)entry_obj( entry ); dc; dc = dc->saved_dc)
+        {
+            DC_ATTR *attr;
+
+            if ((ULONG_PTR)dc->attr - base >= size || !(attr = malloc( sizeof(*attr) ))) continue;
+            *attr = *dc->attr;
+            if (entry->UserPointer == (UINT_PTR)dc->attr) entry->UserPointer = (UINT_PTR)attr;
+            dc->attr = attr;
+        }
+    }
+    pthread_mutex_unlock( &gdi_lock );
+}
+
+/* are the pixels of this bitmap in [base, base + size)? No TEB needed, as above. */
+BOOL ios_bitmap_in_window( HBITMAP bitmap, ULONG_PTR base, ULONG_PTR size )
+{
+    GDI_HANDLE_ENTRY *entry;
+    BOOL ret = FALSE;
+
+    if (!gdi_shared) return FALSE;
+    pthread_mutex_lock( &gdi_lock );
+    if ((entry = handle_entry( bitmap )) && entry->ExtType << NTGDI_HANDLE_TYPE_SHIFT == NTGDI_OBJ_BITMAP)
+        ret = (ULONG_PTR)((BITMAPOBJ *)entry_obj( entry ))->dib.dsBm.bmBits - base < size;
+    pthread_mutex_unlock( &gdi_lock );
+    return ret;
+}
+#endif
+
 /***********************************************************************
  *           get_any_obj_ptr
  *

@@ -436,11 +436,42 @@ static void console_host_ioctl_terminate( struct console_host_ioctl *call, unsig
     free( call );
 }
 
+#ifdef WINE_IOS
+/* madeira [report-trace] (log only, per game): env.MADEIRA_REPORT_TRACE = 1; unset or 0: off */
+static int console_report_trace_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv( "MADEIRA_REPORT_TRACE" ); on = e && e[0] == '1'; }
+    return on;
+}
+
+#endif
+
 static int queue_host_ioctl( struct console_server *server, unsigned int code, unsigned int output,
                              struct async *async, struct async_queue *queue )
 {
     struct console_host_ioctl *ioctl;
 
+#ifdef WINE_IOS
+    /* madeira [console-busy] (log only): a program that asks its console in a tight loop costs the server, conhost and
+     * itself a core each (Resident Evil 5's Launcher.exe, 10,000 calls a second). [srv-req] names the thread; this names
+     * the call: its number in wine/condrv.h (14 PEEK, 15 GET_INPUT_INFO, 25 GET_INPUT_COUNT, 30/31 WRITE, 34 GET_OUTPUT_INFO). */
+    if (console_report_trace_on())
+    {
+        static unsigned int counts[128], total;
+        unsigned int nr = (code >> 2) & 127, i, top = 0;
+
+        counts[nr]++;
+        if (!(++total % 20000) && total <= 400000)
+        {
+            for (i = 0; i < 128; i++) if (counts[i] > counts[top]) top = i;
+            fprintf( stderr, "[console-busy] %u console calls so far; most common call %u, %u of the last 20000; this one: "
+                     "call %u from pid=%04x tid=%04x\n", total, top, counts[top], nr,
+                     current && current->process ? current->process->id : 0, current ? current->id : 0 );
+            memset( counts, 0, sizeof(counts) );
+        }
+    }
+#endif
     if (!(ioctl = mem_alloc( sizeof(*ioctl) ))) return 0;
     ioctl->code   = code;
     ioctl->output = output;

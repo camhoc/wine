@@ -337,6 +337,24 @@ C_ASSERT( HEAP_MIN_LARGE_BLOCK_SIZE <= HEAP_INITIAL_GROW_SIZE );
 
 static struct heap *process_heap;  /* main process heap */
 
+/* madeira [report-trace] (log only, per game: env.MADEIRA_REPORT_TRACE = 1; unset or 0: off): the extra lines written for
+ * reports whose cause is still open. Read once at start, before there is a second thread, so no reader has to take the
+ * environment's lock. */
+BOOL madeira_report_trace;
+
+static void init_report_trace(void)
+{
+    UNICODE_STRING name, value;
+    WCHAR buffer[2];
+
+    RtlInitUnicodeString( &name, L"MADEIRA_REPORT_TRACE" );
+    value.Buffer = buffer;
+    value.Length = 0;
+    value.MaximumLength = sizeof(buffer);
+    madeira_report_trace = !RtlQueryEnvironmentVariable_U( NULL, &name, &value ) &&
+                           value.Length == sizeof(WCHAR) && buffer[0] == '1';
+}
+
 #ifdef __i386__
 /* Madeira: opt-in heap policies for 32-bit (WoW64 guest) heaps only.  Every
  * change in this file is compiled for i386 only; the 64-bit heaps keep Wine's
@@ -382,6 +400,7 @@ void heap_init_madeira_policy(void)
     WCHAR buffer[2];
     unsigned int i;
 
+    init_report_trace();
     for (i = 0; i < ARRAY_SIZE(names); i++)
     {
         RtlInitUnicodeString( &name, names[i] );
@@ -422,6 +441,23 @@ static SIZE_T madeira_heap_retry_size( SIZE_T grow, SIZE_T required )
 #else
 #define MADEIRA_CALLER_PARAM
 #define MADEIRA_CALLER_ARG(x)
+
+static BOOL madeira_heap_tail_keep;   /* [heap-tail-keep] MADEIRA_HEAP_TAIL_KEEP=1; unset or 0: off */
+
+void heap_init_madeira_policy(void)
+{
+    UNICODE_STRING name, value;
+    WCHAR buffer[2];
+
+    init_report_trace();
+    RtlInitUnicodeString( &name, L"MADEIRA_HEAP_TAIL_KEEP" );
+    value.Buffer = buffer;
+    value.Length = 0;
+    value.MaximumLength = sizeof(buffer);
+    madeira_heap_tail_keep = !RtlQueryEnvironmentVariable_U( NULL, &name, &value ) &&
+                             value.Length == sizeof(WCHAR) && buffer[0] == '1';
+    if (madeira_heap_tail_keep) ERR( "[heap-tail-keep] on: up to 512 KB of free tail stays committed\n" );
+}
 #endif  /* __i386__ */
 
 static NTSTATUS heap_free_block_lfh( struct heap *heap, ULONG flags, struct block *block );
@@ -1040,7 +1076,19 @@ static NTSTATUS heap_free_block( struct heap *heap, ULONG flags, struct block *b
     insert_free_block( heap, flags, subheap, block );
 
     /* keep room for a full committed block as hysteresis */
-    if (!next) subheap_decommit( heap, subheap, (char *)((struct entry *)block + 1) + REGION_ALIGN );
+    if (!next)
+    {
+        const char *keep = (char *)((struct entry *)block + 1) + REGION_ALIGN;
+#ifndef __i386__
+        /* Madeira [heap-tail-keep]: a loader that allocates and frees one 256 KB buffer over and
+         * over makes a decommit and a commit each time (Rocket League: 16384 rounds of 0x40000 in
+         * its first seconds). Each round is a new mapping and 16 zero-fill faults, and with the
+         * swap file a hole punched under virtual_mutex. With the switch a tail of up to 512 KB stays
+         * committed. */
+        if (!madeira_heap_tail_keep || (char *)subheap_commit_end( subheap ) - keep > 0x80000)
+#endif
+        subheap_decommit( heap, subheap, keep );
+    }
 
     return STATUS_SUCCESS;
 }

@@ -90,6 +90,7 @@ struct thread_apc
     struct object      *owner;    /* object that queued this apc */
     struct reserve     *reserve;  /* reserve object associated with apc object */
     int                 executed; /* has it been executed by the client? */
+    int                 ios_kept; /* on a thread that is not waiting in the server */
     union apc_call      call;     /* call arguments */
     union apc_result    result;   /* call results once executed */
 };
@@ -745,6 +746,7 @@ static struct thread_apc *create_apc( struct object *owner, const union apc_call
         apc->owner       = owner;
         apc->reserve     = NULL;
         apc->executed    = 0;
+        apc->ios_kept    = 0;
         apc->result.type = APC_NONE;
         if (owner) grab_object( owner );
 
@@ -1653,6 +1655,50 @@ static int signal_object( obj_handle_t handle )
     return ret;
 }
 
+#ifdef WINE_IOS
+/* server-apc-adopt: env.MADEIRA_APC_ADOPT = 1 turns it on; unset or 0: a system APC waits for its own thread, as before */
+static int ios_apc_adopt_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_APC_ADOPT" );
+        on = e && e[0] == '1';
+    }
+    return on;
+}
+
+static unsigned int ios_kept_apcs;   /* system APCs on threads that do not wait in the server */
+
+static void ios_unkeep_apc( struct thread_apc *apc )
+{
+    if (apc->ios_kept) ios_kept_apcs--;
+    apc->ios_kept = 0;
+}
+
+/* No signal can make a busy thread run its system APCs, and one that sleeps on a futex may never
+ * come back to the server. The first thread of the process that waits here runs them instead. */
+static void ios_adopt_kept_apc( struct thread *thread )
+{
+    struct thread *other;
+    struct thread_apc *apc;
+
+    if (!ios_kept_apcs || !(thread->wait->flags & SELECT_INTERRUPTIBLE) ||
+        !list_empty( &thread->system_apc ) || is_thread_suspended( thread )) return;
+    LIST_FOR_EACH_ENTRY( other, &thread->process->thread_list, struct thread, proc_entry )
+    {
+        LIST_FOR_EACH_ENTRY( apc, &other->system_apc, struct thread_apc, entry )
+        {
+            if (!apc->ios_kept) continue;
+            ios_unkeep_apc( apc );
+            list_remove( &apc->entry );
+            list_add_tail( &thread->system_apc, &apc->entry );
+            return;
+        }
+    }
+}
+#endif
+
 /* select on a list of handles */
 static int select_on( const union select_op *select_op, data_size_t op_size, client_ptr_t cookie,
                       int flags, abstime_t when )
@@ -1710,6 +1756,9 @@ static int select_on( const union select_op *select_op, data_size_t op_size, cli
         return 1;
     }
 
+#ifdef WINE_IOS
+    ios_adopt_kept_apc( current );
+#endif
     if ((ret = check_wait( current )) != -1)
     {
         /* condition is already satisfied */
@@ -2031,6 +2080,13 @@ static int queue_apc( struct process *process, struct thread *thread, struct thr
     }
 
     grab_object( apc );
+#ifdef WINE_IOS
+    if (ios_apc_adopt_on() && queue == &thread->system_apc && !(thread->wait && (thread->wait->flags & SELECT_INTERRUPTIBLE)))
+    {
+        apc->ios_kept = 1;
+        ios_kept_apcs++;
+    }
+#endif
     list_add_tail( queue, &apc->entry );
     if (!list_prev( queue, &apc->entry ))  /* first one */
     {
@@ -2065,6 +2121,9 @@ void thread_cancel_apc( struct thread *thread, struct object *owner, enum apc_ty
     LIST_FOR_EACH_ENTRY( apc, queue, struct thread_apc, entry )
     {
         if (apc->owner != owner) continue;
+#ifdef WINE_IOS
+        ios_unkeep_apc( apc );
+#endif
         list_remove( &apc->entry );
         apc->executed = 1;
         signal_sync( apc->sync );
@@ -2084,6 +2143,9 @@ static struct thread_apc *thread_dequeue_apc( struct thread *thread, int system 
     if (ptr)
     {
         apc = LIST_ENTRY( ptr, struct thread_apc, entry );
+#ifdef WINE_IOS
+        ios_unkeep_apc( apc );
+#endif
         list_remove( ptr );
         if (list_empty( &thread->user_apc ) && thread->alert_sync)
             reset_inproc_sync( thread->alert_sync );
@@ -2099,6 +2161,9 @@ static void clear_apc_queue( struct list *queue )
     while ((ptr = list_head( queue )))
     {
         struct thread_apc *apc = LIST_ENTRY( ptr, struct thread_apc, entry );
+#ifdef WINE_IOS
+        ios_unkeep_apc( apc );
+#endif
         list_remove( &apc->entry );
         apc->executed = 1;
         signal_sync( apc->sync );
@@ -2870,6 +2935,14 @@ DECL_HANDLER(get_thread_context)
         {
             reply->self = (thread == current);
             if (thread != current) stop_thread( thread );
+#ifdef WINE_IOS
+            if (thread != current && thread->context && !thread->context->status &&   /* madeira [ctx-sp] log only */
+                !ios_process_is_wow64( thread->process ))
+            {
+                extern void ios_ctx_sp_trace( struct thread *, const struct context_data * );
+                ios_ctx_sp_trace( thread, &thread->context->regs[CTX_NATIVE] );
+            }
+#endif
             if (thread->context)
             {
                 /* make sure that system regs are valid in thread context */

@@ -78,6 +78,20 @@ static inline void *copy_wow64_ptr32s( UINT_PTR address, ULONG count )
     return tmp;
 }
 
+/* An array of GLintptr / GLsizeiptr is 32-bit numbers on the guest side, not pointers.
+ * env.MADEIRA_GL_OFFSETS = 0: treated as pointers, as before. */
+static inline void *copy_wow64_sizes( UINT_PTR address, ULONG count )
+{
+    const char *e = getenv( "MADEIRA_GL_OFFSETS" );
+    ULONG *values = ios_wow_host_ptr( address );
+    UINT_PTR *tmp;
+
+    if (e && e[0] == '0') return copy_wow64_ptr32s( address, count );
+    if (!values || !(tmp = calloc( count, sizeof(*tmp) ))) return NULL;
+    while (count--) tmp[count] = values[count];
+    return tmp;
+}
+
 /* A pointer parameter that is an offset into the buffer bound at `binding` when
  * there is one, and a pointer to guest memory otherwise. Guest memory never lies
  * in the first 64 KB, so smaller values are offsets (or NULL) without asking. */

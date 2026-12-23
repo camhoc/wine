@@ -1066,6 +1066,39 @@ void WINAPI glGetNamedFramebufferAttachmentParameterivEXT( GLuint framebuffer, G
     map_named_framebuffer_attachment_param( framebuffer, attachment, pname, params );
 }
 
+/* madeira [report-trace] (log only, per game): env.MADEIRA_REPORT_TRACE = 1; unset or 0: off */
+static BOOL report_trace_on(void)
+{
+    static LONG on = -1;
+    char value[4];
+
+    if (on < 0)
+    {
+        DWORD err = GetLastError();
+        on = GetEnvironmentVariableA( "MADEIRA_REPORT_TRACE", value, sizeof(value) ) == 1 && value[0] == '1';
+        SetLastError( err );
+    }
+    return on;
+}
+
+/* madeira [wgl-fail] (log only, at most 16 lines a program): an OpenGL request that the program is refused, with what it asked for.
+ * Programs often do not check the answer and crash on a null pointer a moment later. */
+INT WINAPI wglGetPixelFormat( HDC hdc );
+static void log_wgl_failure( const char *what, HDC hdc, const int *attribs )
+{
+    static LONG count;
+    DWORD err = GetLastError();
+    char list[200];
+    unsigned int i, len = 0;
+
+    if (!report_trace_on() || count >= 16 || InterlockedIncrement( &count ) > 16) return;
+    list[0] = 0;
+    for (i = 0; attribs && attribs[i] && i < 40 && len < sizeof(list) - 20; i += 2)
+        len += sprintf( list + len, " %x=%x", attribs[i], attribs[i + 1] );   /* at most 18 characters and the end */
+    ERR( "[wgl-fail] %s failed, dc format %d, last error %lu, asked for%s\n", what, hdc ? wglGetPixelFormat( hdc ) : 0, err, list );
+    SetLastError( err );
+}
+
 HGLRC WINAPI wglCreateContext( HDC hdc )
 {
     static const int attribs[] = { WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB, 0, 0 };
@@ -1096,6 +1129,7 @@ HGLRC WINAPI wglCreateContextAttribsARB( HDC hdc, HGLRC share, const int *attrib
     assert( args.ret == &ptr->context->obj || !args.ret );
 
     if (!status && args.ret) return UlongToHandle( ptr->handle );
+    log_wgl_failure( "wglCreateContext", hdc, attribs );
     free_client_context( ptr );
     return NULL;
 }
@@ -1159,7 +1193,11 @@ BOOL WINAPI wglMakeContextCurrentARB( HDC draw_hdc, HDC read_hdc, HGLRC handle )
     }
 
     if ((status = UNIX_CALL( wglMakeContextCurrentARB, &args ))) WARN( "wglMakeContextCurrentARB returned %#lx\n", status );
-    if (status || !args.ret) return FALSE;
+    if (status || !args.ret)
+    {
+        log_wgl_failure( "wglMakeCurrent", draw_hdc, NULL );
+        return FALSE;
+    }
 
     if (context) context->current_tid = GetCurrentThreadId();
     if (previous) previous->current_tid = 0;
@@ -2149,6 +2187,7 @@ BOOL WINAPI wglChoosePixelFormatARB( HDC hdc, const int *attribs_int, const FLOA
         formats[i] = format_array[i] - wgl_formats + 1;
     }
 
+    if (!*num_formats && max_formats) log_wgl_failure( "wglChoosePixelFormatARB", hdc, attribs_int );
     free( format_array );
     return TRUE;
 }
@@ -3346,6 +3385,32 @@ static NTSTATUS WINAPI call_gl_debug_message_callback( void *args, ULONG size )
     return STATUS_SUCCESS;
 }
 
+/* Madeira: all Windows programs run in one iOS process and share one root context, so
+ * what an ending program leaves behind (textures, buffers, contexts) is freed by nobody
+ * else. Not while another thread still has a context: it may be inside the driver. */
+static void delete_process_contexts(void)
+{
+    char env[4];
+    UINT i;
+
+    /* env.MADEIRA_GL_EXIT_CONTEXTS = 1 turns it on; unset or 0: they stay, as before */
+    if (GetEnvironmentVariableA( "MADEIRA_GL_EXIT_CONTEXTS", env, sizeof(env) ) != 1 || env[0] != '1') return;
+    if (!TryAcquireSRWLockExclusive( &contexts.lock )) return;  /* held by a killed thread */
+    ReleaseSRWLockExclusive( &contexts.lock );
+
+    for (i = 0; i < contexts.count; i++)
+    {
+        struct handle_entry *ptr = contexts.handles + i;
+        if (LOWORD( ptr->handle ) == 0xffff) continue;
+        if (ptr->context->current_tid && ptr->context->current_tid != GetCurrentThreadId()) return;
+    }
+    for (i = 0; i < contexts.count; i++)
+    {
+        struct handle_entry *ptr = contexts.handles + i;
+        if (LOWORD( ptr->handle ) != 0xffff) wglDeleteContext( UlongToHandle( ptr->handle ) );
+    }
+}
+
 /***********************************************************************
  *           OpenGL initialisation routine
  */
@@ -3379,7 +3444,11 @@ BOOL WINAPI DllMain( HINSTANCE hinst, DWORD reason, LPVOID reserved )
         break;
 
     case DLL_PROCESS_DETACH:
-        if (reserved) break;
+        if (reserved)
+        {
+            delete_process_contexts();
+            break;
+        }
         UNIX_CALL( process_detach, NULL );
         /* fallthrough */
     case DLL_THREAD_DETACH:

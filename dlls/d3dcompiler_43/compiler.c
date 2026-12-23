@@ -303,6 +303,48 @@ HRESULT WINAPI vkd3d_D3DCompile2VKD3D(const void *data, SIZE_T data_size, const 
         const void *secondary_data, SIZE_T secondary_data_size, ID3DBlob **shader,
         ID3DBlob **error_messages, unsigned int compiler_version);
 
+/* madeira [report-trace] (log only, per game): env.MADEIRA_REPORT_TRACE = 1; unset or 0: off */
+static BOOL report_trace_on(void)
+{
+    static LONG on = -1;
+    char value[4];
+
+    if (on < 0)
+    {
+        DWORD err = GetLastError();
+        on = GetEnvironmentVariableA( "MADEIRA_REPORT_TRACE", value, sizeof(value) ) == 1 && value[0] == '1';
+        SetLastError( err );
+    }
+    return on;
+}
+
+/* madeira [hlsl-fail]: a shader that does not compile is otherwise silent, and many games use the empty result at once.
+ * The compiler's words and the shader's text, for the first 4 failures of a run. The text comes from the game's files. */
+static void madeira_hlsl_fail_lines(const char *what, const char *data, SIZE_T size, unsigned int max_lines)
+{
+    const char *ptr = data, *end = data + size, *line;
+    unsigned int n, len;
+
+    for (n = 1; data && n <= max_lines && (line = get_line(&ptr, end)); ++n)
+    {
+        for (len = 0; line + len < ptr && len < 180 && line[len] && line[len] != '\r' && line[len] != '\n'; ++len) ;
+        ERR("[hlsl-fail] failed %s %u: %.*s\n", what, n, len, line);
+    }
+}
+
+static void madeira_hlsl_fail(HRESULT hr, const char *data, SIZE_T data_size, const char *entry_point,
+        const char *profile, ID3DBlob *messages)
+{
+    static LONG count;
+
+    if (!report_trace_on() || InterlockedIncrement(&count) > 4)
+        return;
+    ERR("[hlsl-fail] failed %#lx profile %s entry %s size %Iu\n", hr, debugstr_a(profile), debugstr_a(entry_point), data_size);
+    if (messages)
+        madeira_hlsl_fail_lines("says", ID3D10Blob_GetBufferPointer(messages), ID3D10Blob_GetBufferSize(messages), 8);
+    madeira_hlsl_fail_lines("text", data, data_size, 60);
+}
+
 HRESULT WINAPI D3DCompile2(const void *data, SIZE_T data_size, const char *filename,
         const D3D_SHADER_MACRO *macros, ID3DInclude *include, const char *entry_point,
         const char *profile, UINT flags, UINT effect_flags, UINT secondary_flags,
@@ -334,6 +376,8 @@ HRESULT WINAPI D3DCompile2(const void *data, SIZE_T data_size, const char *filen
 
     hr = vkd3d_D3DCompile2VKD3D(data, data_size, filename, macros, include, entry_point, profile, flags, effect_flags,
             secondary_flags, secondary_data, secondary_data_size, shader_blob, messages_blob, D3D_COMPILER_VERSION);
+    if (FAILED(hr))
+        madeira_hlsl_fail(hr, data, data_size, entry_point, profile, messages_blob ? *messages_blob : NULL);
     if (SUCCEEDED(hr) && shader_blob == &dummy_blob)
         ID3D10Blob_Release(dummy_blob);
     return hr;

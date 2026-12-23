@@ -637,6 +637,21 @@ static void dump_wintrust_data(WINTRUST_DATA *data)
     }
 }
 
+/* madeira [report-trace] (log only, per game): env.MADEIRA_REPORT_TRACE = 1; unset or 0: off */
+static BOOL report_trace_on(void)
+{
+    static LONG on = -1;
+    char value[4];
+
+    if (on < 0)
+    {
+        DWORD err = GetLastError();
+        on = GetEnvironmentVariableA( "MADEIRA_REPORT_TRACE", value, sizeof(value) ) == 1 && value[0] == '1';
+        SetLastError( err );
+    }
+    return on;
+}
+
 /***********************************************************************
  *		WinVerifyTrust (WINTRUST.@)
  *
@@ -706,6 +721,15 @@ LONG WINAPI WinVerifyTrust( HWND hwnd, GUID *ActionID, LPVOID ActionData )
             break;
         default:
             FIXME("unimplemented for %ld\n", actionData->dwStateAction);
+        }
+        if (stateAction != WTD_STATEACTION_CLOSE)
+        {
+            /* madeira [wintrust-answer] (log only): what the program was told about which file, first 16 calls. */
+            static LONG told;
+            if (report_trace_on() && InterlockedIncrement(&told) <= 16)
+                ERR("[wintrust] WinVerifyTrust action %s file %s -> %08lx\n", debugstr_guid(ActionID),
+                    actionData->dwUnionChoice == WTD_CHOICE_FILE && actionData->pFile
+                        ? debugstr_w(actionData->pFile->pcwszFilePath) : "(not a file)", err);
         }
     }
 

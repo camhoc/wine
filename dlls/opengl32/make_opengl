@@ -583,6 +583,10 @@ sub generate_unix_thunk($$$$)
                     $wow64_buffer_seen{"$name:$pname"} = 1;
                     $input_conv .= "    $pname = copy_wow64_buffer_ptr32s( teb, $binding, params->$pname, params->$pointer_array_count{$_} );\n";
                 }
+                elsif ($arg_type =~ /(sizei|int)ptr/)
+                {
+                    $input_conv .= "    $pname = copy_wow64_sizes( params->$pname, params->$pointer_array_count{$_} );\n";
+                }
                 else
                 {
                     $input_conv .= "    $pname = copy_wow64_ptr32s( params->$pname, params->$pointer_array_count{$_} );\n";

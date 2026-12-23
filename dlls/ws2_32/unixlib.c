@@ -1303,6 +1303,19 @@ static NTSTATUS unix_gethostbyname( void *args )
     char own_buf[256];          /* madeira [bsd-sockets] 0149 */
     const char *own;
     int ret;
+#ifdef WINE_IOS
+    /* madeira [dns-host] (log only): the old lookup call had no line at all. It blocks the thread that calls it, often the game's main
+     * thread, for as long as iOS waits for an answer, and host_mutex makes every other program's call wait with it. */
+    static int calls;
+    struct timespec t0;
+    long ms;
+    int n = __sync_add_and_fetch( &calls, 1 );
+    char asked[100];
+
+    snprintf( asked, sizeof(asked), "%s", params->name ? params->name : "(null)" );
+    if (n <= 100) fprintf( stderr, "[dns] gethostbyname begin #%d \"%s\"\n", n, asked );
+    clock_gettime( CLOCK_MONOTONIC, &t0 );
+#endif
 
     pthread_mutex_lock( &host_mutex );
 
@@ -1310,6 +1323,16 @@ static NTSTATUS unix_gethostbyname( void *args )
     if (!(unix_host = gethostbyname( params->name )) &&
         (own = own_host_name_for( params->name, own_buf, sizeof(own_buf) )))
         unix_host = gethostbyname( own );
+#ifdef WINE_IOS
+    ms = madeira_dns_ms_since( &t0 );
+    if (n <= 100 || ms >= 1000)
+    {
+        int saved = errno;
+        fprintf( stderr, "[dns] gethostbyname end #%d \"%s\": %s after %ld ms%s\n", n, asked, unix_host ? "found" : "failed", ms,
+                 ms >= 1000 ? " -- the program stood still that long (failed to answer within a second)" : "" );
+        errno = saved;
+    }
+#endif
     if (!unix_host)
     {
         ret = (h_errno < 0 ? errno_from_unix( errno ) : host_errno_from_unix( h_errno ));

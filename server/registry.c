@@ -2012,13 +2012,25 @@ static void save_registry( struct key *key, obj_handle_t handle )
     }
 }
 
-/* save a registry branch to a file */
+/* save a registry branch to a file of the config dir
+ * Madeira: the server shares its cwd with every program of the app, and each program start changes it
+ * (process_ios.c), so the names are resolved from config_dir_fd.
+ * env.MADEIRA_REG_SAVE_DIR = 0: from the cwd, as before. */
 static int save_branch( struct key *key, const char *filename )
 {
+    static int in_config_dir = -1;
+    int save_dir;
     struct stat st;
     char tmp[32];
     int fd, count = 0, ret = 0;
     FILE *f;
+
+    if (in_config_dir < 0)
+    {
+        const char *e = getenv( "MADEIRA_REG_SAVE_DIR" );
+        in_config_dir = !(e && e[0] == '0');
+    }
+    save_dir = in_config_dir ? config_dir_fd : AT_FDCWD;
 
     if (!(key->flags & KEY_DIRTY))
     {
@@ -2029,11 +2041,11 @@ static int save_branch( struct key *key, const char *filename )
 
     /* test the file type */
 
-    if ((fd = open( filename, O_WRONLY )) != -1)
+    if ((fd = openat( save_dir, filename, O_WRONLY )) != -1)
     {
         /* if file is not a regular file or has multiple links or is accessed
          * via symbolic links, write directly into it; otherwise use a temp file */
-        if (!lstat( filename, &st ) && (!S_ISREG(st.st_mode) || st.st_nlink > 1))
+        if (!fstatat( save_dir, filename, &st, AT_SYMLINK_NOFOLLOW ) && (!S_ISREG(st.st_mode) || st.st_nlink > 1))
         {
             ftruncate( fd, 0 );
             goto save;
@@ -2046,7 +2058,7 @@ static int save_branch( struct key *key, const char *filename )
     for (;;)
     {
         snprintf( tmp, sizeof(tmp), "reg%lx%04x.tmp", (long) getpid(), count++ );
-        if ((fd = open( tmp, O_CREAT | O_EXCL | O_WRONLY, 0666 )) != -1) break;
+        if ((fd = openat( save_dir, tmp, O_CREAT | O_EXCL | O_WRONLY, 0666 )) != -1) break;
         if (errno != EEXIST) goto done;
         close( fd );
     }
@@ -2056,7 +2068,7 @@ static int save_branch( struct key *key, const char *filename )
  save:
     if (!(f = fdopen( fd, "w" )))
     {
-        if (tmp[0]) unlink( tmp );
+        if (tmp[0]) unlinkat( save_dir, tmp, 0 );
         close( fd );
         goto done;
     }
@@ -2073,8 +2085,8 @@ static int save_branch( struct key *key, const char *filename )
     if (tmp[0])
     {
         /* if successfully written, rename to final name */
-        if (ret) ret = !rename( tmp, filename );
-        if (!ret) unlink( tmp );
+        if (ret) ret = !renameat( save_dir, tmp, save_dir, filename );
+        if (!ret) unlinkat( save_dir, tmp, 0 );
     }
 
 done:

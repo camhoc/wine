@@ -5141,6 +5141,29 @@ static int ios_alert_waiter_slot( void *tid )
     }
 }
 
+/* A thread ends: give its slot back. Thread ids are never used again (ml400), so a slot
+ * that stays with a dead thread is lost for the rest of the app run.
+ * env.MADEIRA_ALERT_SLOT_FREE = 0: it stays, as before. */
+void ios_alert_waiter_thread_exit( void *tid )
+{
+    static int on = -1;
+    int i;
+
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_ALERT_SLOT_FREE" );
+        on = !(e && e[0] == '0');
+    }
+    if (!tid || !on) return;
+    for (i = 0; i < IOS_ALERT_WAITER_MAX; i++)
+    {
+        if (ios_alert_waiters[i].tid != tid) continue;
+        ios_alert_waiters[i].addr = NULL;
+        InterlockedExchangePointer( &ios_alert_waiters[i].tid, NULL );
+        return;
+    }
+}
+
 /* ml443: x-ref for [census-hold] — return a thread's CURRENT alert-wait
  * registration even when younger than the 60s dump bar (ml442 showed the
  * stuck CodeInvalidationMutex holder cycling wake→recheck→re-park, so its

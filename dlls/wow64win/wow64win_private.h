@@ -135,6 +135,8 @@ static inline void *guest_ptr_or_intres32( ULONG value )
     return (void *)(ULONG_PTR)value;
 }
 
+extern BOOL wow64win_pointers_on(void);   /* user.c */
+
 static inline ULONG host_ptr_or_intres32( const void *value )
 {
     if ((ULONG_PTR)value >> 16) return host_ptr32( value );

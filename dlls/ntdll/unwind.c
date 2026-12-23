@@ -2202,6 +2202,7 @@ static RUNTIME_FUNCTION *find_function_info( ULONG_PTR pc, ULONG_PTR base,
 #ifdef __arm64ec__
 /* madeira [crashmailer-dump] (signal_arm64ec.c): unwinds the game makes from, or right after, an exception
  * handler, with a check of the nonvolatile registers they restore. Log only. */
+extern void *xlate_ios_jit_rev( void *ptr );   /* signal_arm64ec.c: JIT-pool alias -> PE address */
 extern int ios_cmd_unwind_pre( ULONG kind, ULONG_PTR base, ULONG_PTR pc, const CONTEXT *context );
 extern void ios_cmd_unwind_post( int tok, const CONTEXT *context, NTSTATUS status, const KNONVOLATILE_CONTEXT_POINTERS *ptrs,
                                  ULONG_PTR target, ULONG_PTR frame );
@@ -2288,6 +2289,8 @@ NTSTATUS WINAPI RtlVirtualUnwind2( ULONG type, ULONG_PTR base, ULONG_PTR pc,
         ARM64_NT_CONTEXT arm_context;
         NTSTATUS status;
 
+        /* a pc taken from running code is a JIT-pool address, the unwind data is for the PE image */
+        if (function && ios_ec_stack_walk) pc = (ULONG_PTR)xlate_ios_jit_rev( (void *)pc );
         if ((status = context_x64_to_arm( &arm_context, (ARM64EC_NT_CONTEXT *)context ))) return status;
         status = RtlVirtualUnwind2_arm64( type, base, pc, (ARM64_RUNTIME_FUNCTION *)function,
                                           &arm_context, NULL, data, frame_ret, NULL,
@@ -2621,7 +2624,8 @@ PRUNTIME_FUNCTION WINAPI RtlLookupFunctionEntry( ULONG_PTR pc, ULONG_PTR *base,
 
 #ifdef __arm64ec__
     if (RtlIsEcCode( pc ))
-        return (RUNTIME_FUNCTION *)RtlLookupFunctionEntry_arm64( pc, base, table );
+        return (RUNTIME_FUNCTION *)RtlLookupFunctionEntry_arm64( ios_ec_stack_walk ? (ULONG_PTR)xlate_ios_jit_rev( (void *)pc ) : pc,
+                                                                 base, table );
 #endif
 
     if ((func = RtlLookupFunctionTable( pc, base, &size )))

@@ -96,6 +96,23 @@ SYSTEM_DLL_INIT_BLOCK *pLdrSystemDllInitBlock = NULL;
  * helpers are exactly the ULongToPtr/PtrToUlong they replaced. */
 ULONG_PTR wow_guest_base = 0;
 
+/* A repair with an off line: FALSE only when the variable is exactly 0. The answer is kept in *cache (-1 before). */
+BOOL madeira_env_not_0( UNICODE_STRING *name, int *cache )
+{
+    if (*cache < 0)
+    {
+        WCHAR buffer[4];
+        UNICODE_STRING value;
+
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        *cache = !(!RtlQueryEnvironmentVariable_U( NULL, name, &value ) &&
+                   value.Length == sizeof(WCHAR) && buffer[0] == '0');
+    }
+    return *cache;
+}
+
 /* Same, for another process.  Cross-process VM calls must use the TARGET's
  * window (target-window rule, wow64_private.h), never ours.  Cached per handle value because the
  * query is a syscall and these calls come in bursts; a handle is closed and
@@ -104,6 +121,8 @@ ULONG_PTR wow_guest_base = 0;
  * revalidated by comparing the process's unique id below. */
 ULONG_PTR wow_guest_base_for_process( HANDLE process )
 {
+    static UNICODE_STRING pid_name = RTL_CONSTANT_STRING( L"MADEIRA_WOW64_BASE_CHECK" );
+    static int check_pid = -1;
     static struct { HANDLE volatile handle; ULONG_PTR pid; ULONG_PTR base; } cache[8];
     static LONG cache_pos;
     PROCESS_BASIC_INFORMATION pbi;
@@ -116,22 +135,19 @@ ULONG_PTR wow_guest_base_for_process( HANDLE process )
     if (!wow_guest_base) return 0;
     if (process == GetCurrentProcess() || !process) return wow_guest_base;
 
-    /* Cache lookup FIRST: the ProcessBasicInformation query below is itself a
-     * syscall, so doing it before the lookup made the cache pointless. */
-    for (i = 0; i < ARRAY_SIZE(cache); i++)
+    if (!madeira_env_not_0( &pid_name, &check_pid ))   /* env.MADEIRA_WOW64_BASE_CHECK = 0: as before */
     {
-        HANDLE h = ReadPointerAcquire( &cache[i].handle );   /* pairs with the release below */
-
-        if (h == process) return cache[i].base;
+        for (i = 0; i < ARRAY_SIZE(cache); i++)
+            if (ReadPointerAcquire( &cache[i].handle ) == process) return cache[i].base;
     }
 
-    /* Not cached.  Resolve the unique id so a recycled handle value cannot
-     * alias a dead process's entry, then query B. */
+    /* Handle values are reused as soon as they are closed, so an entry only counts
+     * when the handle still names the same process: resolve the unique id first. */
     if (NtQueryInformationProcess( process, ProcessBasicInformation, &pbi, sizeof(pbi), NULL ))
         return 0;
     pid = pbi.UniqueProcessId;
     for (i = 0; i < ARRAY_SIZE(cache); i++)
-        if (cache[i].handle == process && cache[i].pid == pid) return cache[i].base;
+        if (ReadPointerAcquire( &cache[i].handle ) == process && cache[i].pid == pid) return cache[i].base;
     if (NtQueryInformationProcess( process, ProcessWineIosWowGuestBase, &base, sizeof(base), NULL ))
         base = 0;
 

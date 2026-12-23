@@ -556,7 +556,27 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR 
     }
     else
     {
-        if (!(tidy_cmdline = get_file_name( cmd_line, name, ARRAY_SIZE(name) ))) return FALSE;
+        if (!(tidy_cmdline = get_file_name( cmd_line, name, ARRAY_SIZE(name) )))
+        {
+            static LONG misses;
+            DWORD err = GetLastError();
+            WCHAR trace[4];
+
+            /* [report-trace] the game asked for a program that is not there: nothing else in the log says so */
+            if (GetEnvironmentVariableW( L"MADEIRA_REPORT_TRACE", trace, ARRAY_SIZE(trace) ) == 1 && trace[0] == '1' &&
+                InterlockedIncrement( &misses ) <= 16)
+            {
+                BOOL quoted = cmd_line[0] == '"';
+                const WCHAR *file = cmd_line + quoted;
+                DWORD i, len = wcscspn( file, quoted ? L"\"" : L" \t" );
+
+                for (i = len; i; i--) if (file[i - 1] == '\\' || file[i - 1] == '/') break;
+                ERR( "[spawn-miss] failed to start %s, error %lu, asked for %s\n",
+                     debugstr_wn( file + i, len - i ), err, debugstr_w(cmd_line) );
+            }
+            SetLastError( err );
+            return FALSE;
+        }
         app_name = name;
     }
 

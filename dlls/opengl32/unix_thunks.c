@@ -37138,8 +37138,8 @@ static NTSTATUS wow64_ext_glBindBuffersRange( void *args )
     GLsizeiptr *sizes;
     const struct opengl_funcs *funcs = teb->glTable;
     if (!funcs->p_glBindBuffersRange) return STATUS_NOT_IMPLEMENTED;
-    offsets = copy_wow64_ptr32s( params->offsets, params->count );
-    sizes = copy_wow64_ptr32s( params->sizes, params->count );
+    offsets = copy_wow64_sizes( params->offsets, params->count );
+    sizes = copy_wow64_sizes( params->sizes, params->count );
     funcs->p_glBindBuffersRange( params->target, params->first, params->count, ios_wow_host_ptr(params->buffers), offsets, sizes );
     free( offsets );
     free( sizes );
@@ -37652,7 +37652,7 @@ static NTSTATUS wow64_ext_glBindVertexBuffers( void *args )
     GLintptr *offsets;
     const struct opengl_funcs *funcs = teb->glTable;
     if (!funcs->p_glBindVertexBuffers) return STATUS_NOT_IMPLEMENTED;
-    offsets = copy_wow64_ptr32s( params->offsets, params->count );
+    offsets = copy_wow64_sizes( params->offsets, params->count );
     funcs->p_glBindVertexBuffers( params->first, params->count, ios_wow_host_ptr(params->buffers), offsets, ios_wow_host_ptr(params->strides) );
     free( offsets );
     return STATUS_SUCCESS;
@@ -75697,7 +75697,7 @@ static NTSTATUS wow64_ext_glVertexArrayVertexBuffers( void *args )
     GLintptr *offsets;
     const struct opengl_funcs *funcs = teb->glTable;
     if (!funcs->p_glVertexArrayVertexBuffers) return STATUS_NOT_IMPLEMENTED;
-    offsets = copy_wow64_ptr32s( params->offsets, params->count );
+    offsets = copy_wow64_sizes( params->offsets, params->count );
     funcs->p_glVertexArrayVertexBuffers( params->vaobj, params->first, params->count, ios_wow_host_ptr(params->buffers), offsets, ios_wow_host_ptr(params->strides) );
     free( offsets );
     return STATUS_SUCCESS;

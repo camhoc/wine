@@ -1424,6 +1424,28 @@ static void ios_cmd_q_hook( ULONG fn, HANDLE handle, ULONG cls, NTSTATUS status,
 static void ios_cmd_getctx( HANDLE handle, const CONTEXT *context, ULONG want, NTSTATUS status );
 void ios_cmd_continue(void);
 
+/* madeira [page-history] (log only): the last 1024 protection changes and commits of this program. Printed only for the page
+ * a program jumped to when that page was not executable, so the log says who left it that way (Samorost 3, Adobe AIR's
+ * compiled code). A few stores per call. */
+#define PAGE_HISTORY 1024
+static struct { ULONG_PTR addr; SIZE_T size; ULONG prot, tid; NTSTATUS status; char kind; } page_history[PAGE_HISTORY];
+static LONG page_history_n;
+
+static void ios_page_history_note( char kind, void *addr, SIZE_T size, ULONG prot, NTSTATUS status )
+{
+    unsigned int i;
+
+    if (!madeira_report_trace) return;
+    i = (unsigned int)InterlockedIncrement( &page_history_n ) & (PAGE_HISTORY - 1);
+
+    page_history[i].addr = (ULONG_PTR)addr;
+    page_history[i].size = size;
+    page_history[i].prot = prot;
+    page_history[i].tid = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
+    page_history[i].status = status;
+    page_history[i].kind = kind;
+}
+
 NTSTATUS SYSCALL_API NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR zero_bits,
                                               SIZE_T *size_ptr, ULONG type, ULONG protect )
 {
@@ -1440,6 +1462,7 @@ NTSTATUS SYSCALL_API NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_
     else if (pNotifyMemoryAlloc) pNotifyMemoryAlloc( *ret, *size_ptr, type, protect, FALSE, 0 );
 
     status = syscall_NtAllocateVirtualMemory( process, ret, zero_bits, size_ptr, type, protect );
+    if (is_current && (type & MEM_COMMIT)) ios_page_history_note( 'c', *ret, *size_ptr, protect, status );
 
     if (!is_current) send_cross_process_notification( process, CrossProcessPostVirtualAlloc,
                                                       *ret, *size_ptr, 3, type, protect, status );
@@ -2640,6 +2663,30 @@ static BOOL ios_getctx_guest_on(void)
     return ios_gcg_mode == 2 && pBTCpu64IosGuestContext;
 }
 
+/* madeira [getctx-x18] rev=getctx-x18-1 (opt-in: env MADEIRA_GETCTX_X18 = 1; unset or 0: off). The rebuild above starts from
+ * the snapshot's x18, but the server never fills x18 in and nothing asked for it, so on iOS it always refused and a collector
+ * (Mono, IL2CPP) got the emulator stack's address as Rsp. On: the server sends the target's TEB as x18, and it is asked for. */
+static BOOL ios_getctx_x18_on(void)
+{
+    static LONG mode;   /* 0 not read, 1 off, 2 on */
+
+    if (!mode)
+    {
+        UNICODE_STRING var, value;
+        WCHAR buffer[2];
+        PEB *peb = NtCurrentTeb()->Peb;
+        WCHAR *env = peb->FastPebLock ? NULL : peb->ProcessParameters->Environment;
+        RtlInitUnicodeString( &var, L"MADEIRA_GETCTX_X18" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        mode = (!RtlQueryEnvironmentVariable_U( env, &var, &value ) &&
+                value.Length == sizeof(WCHAR) && buffer[0] == '1') ? 2 : 1;
+        if (mode == 2) ERR( "[getctx-x18] rev=getctx-x18-1 on (env.MADEIRA_GETCTX_X18 = 1)\n" );
+    }
+    return mode == 2;
+}
+
 /* returns TRUE when arm_ctx now holds the guest view. No server call: the target's TEB is the snapshot's x18
  * (ARM64EC keeps the TEB there, also in FEX's JIT); xtajit64 checks it and reads the target only through
  * checked reads, and never writes it. The rebuild works on a copy, so a refusal leaves arm_ctx untouched. */
@@ -2648,7 +2695,10 @@ static BOOL ios_getctx_guest( ARM64_NT_CONTEXT *arm_ctx )
     static LONG log_n;
     ARM64_NT_CONTEXT copy;
 
-    if (RtlIsEcCode( arm_ctx->Pc ) || !arm_ctx->X18 || arm_ctx->X18 == (ULONG_PTR)NtCurrentTeb()) return FALSE;
+    /* [getctx-x18] with the switch, for EC code too: FEX's own functions are EC code too, but run on the emulator stack. xtajit64
+     * leaves a context alone whose pc is in no block and whose Sp is not on that stack. */
+    if ((!ios_getctx_x18_on() && RtlIsEcCode( arm_ctx->Pc )) || !arm_ctx->X18 ||
+        arm_ctx->X18 == (ULONG_PTR)NtCurrentTeb()) return FALSE;
     copy = *arm_ctx;
     if (!pBTCpu64IosGuestContext( (void *)(ULONG_PTR)arm_ctx->X18, &copy, 1 )) return FALSE;
     if (InterlockedIncrement( &log_n ) <= 32)
@@ -2730,6 +2780,7 @@ static NTSTATUS ios_get_context_thread( HANDLE handle, CONTEXT *context )
     /* the rebuild needs CONTROL (pc, NZCV) and INTEGER (the GPRs, x9/x24, x18); not FLOATING_POINT: xmm0-15
      * are already at v0-v15, so a caller that asks for them gets them, and MADEIRA_CTX_FP=0 does not matter */
     if (gcg) arm_ctx.ContextFlags |= CONTEXT_ARM64_CONTROL | CONTEXT_ARM64_INTEGER;
+    if (gcg && ios_getctx_x18_on()) arm_ctx.ContextFlags |= CONTEXT_ARM64_X18;   /* [getctx-x18] */
     status = syscall_NtGetContextThread( handle, &arm_ctx );
     native_pc = arm_ctx.Pc;   /* for the ml715 line below */
     if (!status)
@@ -3393,15 +3444,41 @@ BOOL mcd_enabled( const WCHAR *option )
     return TRUE;
 }
 
-/* The Madeira self-read validates its destination and performs the actual copy
- * under Wine's syscall fault guard. Keep the original server operation and
- * never hand an untrusted output address to its unguarded initial store. */
-static NTSTATUS mcd_copy_handle( HANDLE *out, HANDLE value )
+/* [syscall-out-guard] rev=1, for any x64 program, opt-in: env.MADEIRA_SYSCALL_OUT_GUARD = 1 (unset or 0: off). FEX keeps a
+ * writable page that holds translated code read-only and lets a store through when it faults. That works for a
+ * store of the program or of PE code. A store of the unix side faults on the kernel stack, where FEX cannot
+ * help. So a result that the program wants in such a page is written here, from PE code. */
+static BOOL ios_out_guard(void)
 {
-    SIZE_T copied = 0;
-    NTSTATUS status = NtReadVirtualMemory( NtCurrentProcess(), &value, out, sizeof(value), &copied );
-    if (!status && copied == sizeof(value)) return STATUS_SUCCESS;
-    return STATUS_ACCESS_VIOLATION;
+    static int cached = -1;
+
+    if (cached < 0)
+    {
+        WCHAR buf[4];
+        UNICODE_STRING name = RTL_CONSTANT_STRING( L"MADEIRA_SYSCALL_OUT_GUARD" );
+        UNICODE_STRING value = { 0, sizeof(buf), buf };
+
+        if (NtCurrentTeb()->Peb->FastPebLock == NULL) return FALSE;   /* too early to read the environment */
+        cached = !RtlQueryEnvironmentVariable_U( NULL, &name, &value ) &&
+                 value.Length == sizeof(WCHAR) && buf[0] == '1';
+        if (cached) ERR( "[syscall-out-guard] on (env.MADEIRA_SYSCALL_OUT_GUARD = 1)\n" );
+    }
+    return cached;
+}
+
+static NTSTATUS DECLSPEC_NOINLINE mcd_copy_handle( HANDLE *out, HANDLE value )
+{
+    __TRY
+    {
+        typedef HANDLE unaligned_handle __attribute__((aligned(1),may_alias));
+        *(volatile unaligned_handle *)out = value;
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    __ENDTRY
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS mcd_open_token( HANDLE thread, DWORD access, BOOLEAN self, DWORD attrs,
@@ -3410,7 +3487,7 @@ static NTSTATUS mcd_open_token( HANDLE thread, DWORD access, BOOLEAN self, DWORD
     HANDLE opened = NULL;
     NTSTATUS status;
 
-    if (!mcd_enabled( L"MADEIRA_MCD_TOKEN_GUARD" ))
+    if (!ios_out_guard() && !mcd_enabled( L"MADEIRA_MCD_TOKEN_GUARD" ))
         return extended ? syscall_NtOpenThreadTokenEx( thread, access, self, attrs, out )
                         : syscall_NtOpenThreadToken( thread, access, self, out );
     status = mcd_copy_handle( out, NULL );
@@ -3429,7 +3506,7 @@ static NTSTATUS mcd_open_process_token( HANDLE process, DWORD access, DWORD attr
     HANDLE opened = NULL;
     NTSTATUS status;
 
-    if (!mcd_enabled( L"MADEIRA_MCD_TOKEN_GUARD" ))
+    if (!ios_out_guard() && !mcd_enabled( L"MADEIRA_MCD_TOKEN_GUARD" ))
         return extended ? syscall_NtOpenProcessTokenEx( process, access, attrs, out )
                         : syscall_NtOpenProcessToken( process, access, out );
     status = mcd_copy_handle( out, NULL );
@@ -3570,6 +3647,7 @@ static NTSTATUS mcd_protect_impl( HANDLE process, PVOID *addr_ptr, SIZE_T *size_
             NTSTATUS st = syscall_NtProtectVirtualMemory( process, addr_ptr, size_ptr, new_prot, old_prot );
 
             execreq_n++;
+            if (is_current) ios_page_history_note( 'p', *addr_ptr, *size_ptr, new_prot, st );
             ERR( "[exec-req] #%d addr=%p size=%p new_prot=%lx -> status=%08x%s%s\n",
                  execreq_n, req_addr, (void *)req_size, new_prot, (unsigned)st,
                  st ? "  <== FAILED" : "",
@@ -3591,6 +3669,7 @@ static NTSTATUS mcd_protect_impl( HANDLE process, PVOID *addr_ptr, SIZE_T *size_
     }
 
     status = syscall_NtProtectVirtualMemory( process, addr_ptr, size_ptr, new_prot, old_prot );
+    if (is_current) ios_page_history_note( 'p', *addr_ptr, *size_ptr, new_prot, status );
     if (is_current && !status && old_prot)   /* madeira-bcd [subpage-sweep] */
         ios_sp_note_protect( (ULONG_PTR)*addr_ptr, *size_ptr, new_prot, *old_prot );
 
@@ -3607,8 +3686,7 @@ static NTSTATUS mcd_protect_impl( HANDLE process, PVOID *addr_ptr, SIZE_T *size_
 /* [mcd-guards] Minecraft Dungeons, opt-in (see mcd_enabled). The original protect sequence and its
  * FEX notifications run unchanged; only the write of the previous protection to the caller's
  * old_prot goes through the guarded self-copy. An error after the protection has changed never
- * retries the syscall. Slot-specific store: limited to the observed output RVA 0x4f020c5 of the tested
- * game version (may move with game updates), requires a matching readback. */
+ * retries the syscall. Since [syscall-out-guard] the store is made for every output address. */
 static BOOL DECLSPEC_NOINLINE mcd_guest_result( void *out, ULONG value )
 {
     ULONG observed = ~value;
@@ -3631,23 +3709,21 @@ NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SI
                                              ULONG new_prot, ULONG *old_prot )
 {
     ULONG previous = ~0u;
-    NTSTATUS status, copy;
-    SIZE_T done = 0;
+    NTSTATUS status;
 
-    if (!mcd_enabled( L"MADEIRA_MCD_PROTECT_GUARD" ) || !RtlIsCurrentProcess( process ))
+    if (!old_prot || !RtlIsCurrentProcess( process ) ||
+        (!ios_out_guard() && !mcd_enabled( L"MADEIRA_MCD_PROTECT_GUARD" )))
         return mcd_protect_impl( process, addr_ptr, size_ptr, new_prot, old_prot );
 
-    if (!old_prot) return STATUS_ACCESS_VIOLATION;
     status = mcd_protect_impl( process, addr_ptr, size_ptr, new_prot, &previous );
     /* Some early errors leave the output untouched. */
     if (status && previous == ~0u) return status;
-    copy = NtReadVirtualMemory( NtCurrentProcess(), &previous, old_prot, sizeof(previous), &done );
-    if (copy || done != sizeof(previous))
+    if (!mcd_guest_result( old_prot, previous ))
     {
-        if (!status && copy == STATUS_ACCESS_VIOLATION && !done &&
-            (ULONG_PTR)old_prot - (ULONG_PTR)NtCurrentTeb()->Peb->ImageBaseAddress == 0x4f020c5 &&
-            mcd_enabled( L"MADEIRA_MCD_GUEST_RESULT" ) && mcd_guest_result( old_prot, previous ))
-            return status;
+        static LONG n;
+        if (InterlockedIncrement( &n ) <= 8)
+            ERR( "[syscall-out-guard] old protection not stored at %p (new=%lx old=%lx status=%08lx)\n",
+                 old_prot, new_prot, previous, status );
         return status ? status : STATUS_ACCESS_VIOLATION;
     }
     return status;
@@ -3777,11 +3853,14 @@ NTSTATUS SYSCALL_API NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class, v
     return status;
 }
 
+static void ios_last_chance_probe( const EXCEPTION_RECORD *rec, const CONTEXT *ctx );
+
 NTSTATUS SYSCALL_API NtRaiseException( EXCEPTION_RECORD *rec, CONTEXT *context, BOOL first_chance )
 {
     ARM64_NT_CONTEXT arm_ctx;
     NTSTATUS status;
 
+    if (!first_chance && madeira_report_trace) ios_last_chance_probe( rec, context );   /* madeira [last-chance], log only */
     if ((status = ios_x64_to_arm( &arm_ctx, context ))) return status;   /* madeira [xstate-revert] */
     /* madeira [pfaf-keep]: carry PF/AF to the handler of a raise from x64 context (e.g. [subpage-sweep]'s
      * read AVs); bit 26 survives the unix frame's cpsr_user_mask, bit 27 (AF) does not. */
@@ -6705,6 +6784,35 @@ static const char *ios_probe_module( ULONG_PTR addr, ULONG_PTR *base, char *buf,
     return NULL;
 }
 
+/* madeira [last-chance] (log only, once per process): no handler took this exception and NtRaiseException is about to
+ * end the program. "Unhandled exception code c0000005 ... addr X" names neither the DLL nor the bad address, and a
+ * program with its own crash filter never reaches kernelbase's [crash-report]. */
+static void ios_last_chance_probe( const EXCEPTION_RECORD *rec, const CONTEXT *ctx )
+{
+    static LONG once;
+    ULONG_PTR stk[128], base = 0;
+    SIZE_T got = 0, i;
+    unsigned printed = 0;
+    char name[40];
+
+    if (!rec || !ctx || rec->ExceptionCode == 0x40010006 || rec->ExceptionCode == 0x4001000a ||
+        rec->ExceptionCode == 0x406d1388 || InterlockedExchange( &once, 1 )) return;
+    if (!ios_probe_module( (ULONG_PTR)rec->ExceptionAddress, &base, name, sizeof(name) )) strcpy( name, "no module" );
+    ERR( "[last-chance] code=%08x at %s+0x%Ix info0=%Ix info1=%Ix rip=%p rsp=%p\n", (unsigned)rec->ExceptionCode, name,
+         (ULONG_PTR)rec->ExceptionAddress - base, rec->NumberParameters ? rec->ExceptionInformation[0] : 0,
+         rec->NumberParameters > 1 ? rec->ExceptionInformation[1] : 0, (void *)ctx->Rip, (void *)ctx->Rsp );
+    ERR( "[last-chance] rax=%p rcx=%p rdx=%p rbx=%p rbp=%p rsi=%p rdi=%p r8=%p r9=%p\n", (void *)ctx->Rax,
+         (void *)ctx->Rcx, (void *)ctx->Rdx, (void *)ctx->Rbx, (void *)ctx->Rbp, (void *)ctx->Rsi, (void *)ctx->Rdi,
+         (void *)ctx->R8, (void *)ctx->R9 );
+    if (NtReadVirtualMemory( GetCurrentProcess(), (void *)ctx->Rsp, stk, sizeof(stk), &got )) return;
+    for (i = 0; i < got / sizeof(stk[0]) && printed < 16; i++)
+    {
+        if (stk[i] < 0x10000 || !ios_probe_module( stk[i], &base, name, sizeof(name) )) continue;
+        ERR( "[last-chance] rsp+%03x %s+0x%Ix\n", (unsigned)(i * 8), name, stk[i] - base );
+        printed++;
+    }
+}
+
 static void ios_fatal_probe( const CONTEXT *ctx )
 {
     static LONG fired;
@@ -6753,7 +6861,13 @@ static void ios_fatal_probe( const CONTEXT *ctx )
     /* Guest stack: the argument to the failing free was spilled somewhere
      * between FMallocBinned2::Free and the fatal, and the return addresses
      * name the callers. */
-    if (!sp || NtReadVirtualMemory( GetCurrentProcess(), (void *)sp, stk, sizeof(stk), &got ) || got < 8)
+    i = sizeof(stk);
+    {
+        /* near the top of the stack the full read runs past its end and fails as a whole */
+        ULONG_PTR end = (ULONG_PTR)NtCurrentTeb()->Tib.StackBase;
+        if (sp < end && end - sp < i) i = end - sp;
+    }
+    if (!sp || NtReadVirtualMemory( GetCurrentProcess(), (void *)sp, stk, i, &got ) || got < 8)
     {
         ERR( "[fatal-probe]   guest stack at %p unreadable\n", (void *)sp );
         return;
@@ -6911,6 +7025,46 @@ static int ios_wild_exec_sysdll( ULONG_PTR addr, ULONG_PTR base, char sec[64] )
     return 1;
 }
 
+/* madeira [wild-exec] v4 (log only): the call right before the return address went through memory, "call [reg+idx*n+disp]"
+ * (FF /2). Registers are still those of the call, so the slot can be read again. If it now holds an address inside a
+ * module, another thread had not finished writing the slot when it was called. */
+static int ios_wild_exec_slot( const unsigned char *b, const CONTEXT *ctx, ULONG_PTR *slot )
+{
+    /* b = the 8 bytes before the return address; try the longest form first */
+    const ULONG64 regs[16] = { ctx->Rax, ctx->Rcx, ctx->Rdx, ctx->Rbx, ctx->Rsp + 8, ctx->Rbp, ctx->Rsi, ctx->Rdi,
+                               ctx->R8, ctx->R9, ctx->R10, ctx->R11, ctx->R12, ctx->R13, ctx->R14, ctx->R15 };
+    int len;
+
+    for (len = 7; len >= 2; len--)   /* FF modrm [sib] [disp8/disp32]; an optional REX sits in front */
+    {
+        const unsigned char *p = b + 8 - len;
+        unsigned rex = (p[-1] & 0xf0) == 0x40 ? p[-1] : 0;
+        unsigned mod = p[1] >> 6, rm = p[1] & 7, need = 2;
+        ULONG64 ea = 0;
+
+        if (p[0] != 0xff || ((p[1] >> 3) & 7) != 2 || mod == 3 || (!mod && rm == 5)) continue;
+        if (rm == 4)
+        {
+            unsigned base = p[2] & 7, idx = ((p[2] >> 3) & 7) | ((rex & 2) << 2);
+            need++;
+            if (!mod && base == 5) continue;
+            ea = regs[base | ((rex & 1) << 3)];
+            if (idx != 4) ea += regs[idx] << (p[2] >> 6);
+        }
+        else ea = regs[rm | ((rex & 1) << 3)];
+        if (mod == 1) ea += (signed char)p[need++];
+        else if (mod == 2)
+        {
+            ea += (LONG)((ULONG)p[need] | ((ULONG)p[need + 1] << 8) | ((ULONG)p[need + 2] << 16) | ((ULONG)p[need + 3] << 24));
+            need += 4;
+        }
+        if (need != len) continue;
+        *slot = ea;
+        return 1;
+    }
+    return 0;
+}
+
 static void ios_wild_exec_probe( const EXCEPTION_RECORD *rec, const CONTEXT *ctx )
 {
     static LONG mode, reports;
@@ -6936,6 +7090,11 @@ static void ios_wild_exec_probe( const EXCEPTION_RECORD *rec, const CONTEXT *ctx
     if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION && rec->NumberParameters >= 2 &&
         rec->ExceptionInformation[0] == EXCEPTION_EXECUTE_FAULT)
         target = rec->ExceptionInformation[1];
+    /* v4: a jump to an address no process can have (0x61007400610044 is the text "Data") is reported as
+     * a READ, because FEX faults on its own lookup table with it. Only the impossible ones: no extra work
+     * for a normal access violation. */
+    else if (madeira_report_trace && rec->ExceptionCode == STATUS_ACCESS_VIOLATION && (ctx->Rip >> 47))
+        target = ctx->Rip;
     else if (rec->ExceptionCode == STATUS_BREAKPOINT || rec->ExceptionCode == STATUS_ILLEGAL_INSTRUCTION)
         target = (ULONG_PTR)rec->ExceptionAddress;
     else return;
@@ -6966,6 +7125,18 @@ static void ios_wild_exec_probe( const EXCEPTION_RECORD *rec, const CONTEXT *ctx
     ERR( "[wild-exec]   R8=%p R9=%p R10=%p R11=%p R12=%p R13=%p R14=%p R15=%p\n", (void *)ctx->R8,
          (void *)ctx->R9, (void *)ctx->R10, (void *)ctx->R11, (void *)ctx->R12, (void *)ctx->R13,
          (void *)ctx->R14, (void *)ctx->R15 );
+    /* v4: the call itself. ios_fatal_probe and the scan below only name callers inside a module; a
+     * jump to 0 from code a program made at run time (Mono, a JIT) leaves its return address at [Rsp]
+     * and nothing said what was there. The bytes before it show the call instruction and the register
+     * or memory it took the address from. */
+    if (madeira_report_trace && rec->ExceptionCode == STATUS_ACCESS_VIOLATION &&
+        !NtReadVirtualMemory( GetCurrentProcess(), (void *)(ULONG_PTR)ctx->Rsp, stk, sizeof(stk[0]), &got ) && got == 8)
+    {
+        ERR( "[wild-exec]   return address at [rsp] = %p, %s\n", (void *)stk[0],
+             ios_probe_module( stk[0], &base, name, sizeof(name) ) ? name : "in no module (made at run time)" );
+        ios_wild_exec_hex( "[ret-0x50]", stk[0] - 0x50, 0x60 );
+        ios_wild_exec_hex( "[rcx]", (ULONG_PTR)ctx->Rcx, 0x40 );
+    }
     /* from Rsp-0x10: after a ret the popped target sits at rsp-8 (if the dispatch frame left it) */
     from = (ULONG_PTR)ctx->Rsp - 0x10;
     if (NtReadVirtualMemory( GetCurrentProcess(), (void *)from, stk, sizeof(stk), &got ) || got < 8)
@@ -6979,6 +7150,22 @@ static void ios_wild_exec_probe( const EXCEPTION_RECORD *rec, const CONTEXT *ctx
             else
                 ERR( "[wild-exec]   rsp%+04d = %p\n", (int)(i * 8) - 0x10, (void *)stk[i] );
         }
+
+    if (madeira_report_trace && rec->ExceptionCode == STATUS_ACCESS_VIOLATION && got > 2 * sizeof(ULONG_PTR))
+    {
+        unsigned char b[9];
+        ULONG_PTR slot = 0, now[2] = { 0, 0 };
+        SIZE_T g2 = 0;
+        if (!NtReadVirtualMemory( GetCurrentProcess(), (void *)(stk[2] - 9), b, sizeof(b), &g2 ) && g2 == sizeof(b) &&
+            ios_wild_exec_slot( b + 1, ctx, &slot ) &&
+            !NtReadVirtualMemory( GetCurrentProcess(), (void *)slot, now, sizeof(now), &g2 ) && g2 == sizeof(now))
+        {
+            const char *mod = ios_probe_module( now[0], &base, name, sizeof(name) );
+            ERR( "[wild-exec]   called through slot %p: now holds %p (%s), next %p -- %s\n", (void *)slot, (void *)now[0],
+                 mod ? mod : "no module", (void *)now[1],
+                 now[0] == target ? "unchanged" : "CHANGED since the call: another thread wrote it" );
+        }
+    }
 
     /* v2: the data the registers point at (jump tables / decoded pointers), and the code of the
      * function that made the jump: the first CALL-validated return address on the stack names its
@@ -7116,6 +7303,19 @@ static NTSTATUS call_seh_handlers_impl( EXCEPTION_RECORD *rec, CONTEXT *orig_con
             ERR( "[SEH_RATE] n=%d code=%08x addr=%p flags=%x\n",
                  (int)n, (int)rec->ExceptionCode, rec->ExceptionAddress,
                  (int)rec->ExceptionFlags );
+        /* A storm of illegal instructions: the bytes there and the top of the guest stack. "0f ff" is the marker
+         * that Java writes after the calls of a method it has thrown away (HotSpot's NativeDeoptInstruction). */
+        if (madeira_report_trace && rec->ExceptionCode == STATUS_ILLEGAL_INSTRUCTION && !(n & 0x3FF))
+        {
+            unsigned char b[8] = { 0 };
+            ULONG_PTR s[4] = { 0 };
+            SIZE_T got;
+            NtReadVirtualMemory( GetCurrentProcess(), rec->ExceptionAddress, b, sizeof(b), &got );
+            NtReadVirtualMemory( GetCurrentProcess(), (void *)orig_context->Rsp, s, sizeof(s), &got );
+            ERR( "[SEH_RATE] illegal instruction at %p: bytes %02x %02x %02x %02x %02x %02x %02x %02x, rsp %p: %p %p %p %p\n",
+                 rec->ExceptionAddress, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], (void *)orig_context->Rsp,
+                 (void *)s[0], (void *)s[1], (void *)s[2], (void *)s[3] );
+        }
     }
 
     /* iOS-Madeira ml811: name EVERY non-benign exception, and decode C++ throws.
@@ -7345,7 +7545,9 @@ static NTSTATUS call_seh_handlers_impl( EXCEPTION_RECORD *rec, CONTEXT *orig_con
          * So: end the search quietly and let the exception take the ordinary unhandled
          * path. Keep EXCEPTION_STACK_INVALID for what it actually means -- a walk that
          * degenerates (no forward progress) or runs away. */
-        if (!dispatch.ControlPc)
+        /* A pc of 0 on the FIRST step is a call through a NULL pointer: the leaf pop above
+         * has just taken the caller's return address, whose handlers must still be searched. */
+        if (!dispatch.ControlPc && (trace_n > 1 || !ios_seh_null_call))
         {
             WARN( "unwind reached end of stack after %u steps (frame=%I64x) —"
                   " exception is unhandled, dispatching normally\n",
@@ -7917,6 +8119,49 @@ static void ios_i2d_log( const EXCEPTION_RECORD *rec, const CONTEXT *ctx )
          rec->NumberParameters ? (unsigned long long)rec->ExceptionInformation[0] : 0ULL, line );
 }
 
+/* madeira [fault-mod] (log only, at most 4 of each kind a program): names the module of an access violation, the calls that led
+ * there and some registers, also when the program handles the fault itself and no [crash-report] is written.
+ * "system": our own ARM64 code (insn = ARM words, calls from the frame chain). "program": x64 code (insn = the 8 bytes before
+ * and the 4 at the address; x0 = rcx, x1 = rdx, x8 = rax, x19 = r12, x20 = r13; calls = module addresses found on the stack). */
+static void ios_fault_mod( const EXCEPTION_RECORD *rec, const ARM64_NT_CONTEXT *ctx )
+{
+    static LONG n[2];
+    ULONG_PTR addr = (ULONG_PTR)rec->ExceptionAddress, base = 0, fp = ctx->Fp, ret = ctx->Lr, stk[64];
+    const int guest = (ULONG_PTR)ctx->Pc == addr;
+    char name[24], list[160];
+    unsigned int insn[3] = { 0 }, i, k, len = 0;
+    SIZE_T got = 0;
+
+    if (!madeira_report_trace || n[guest] >= 4) return;
+    if (!ios_probe_module( addr, &base, name, sizeof(name) )) return;
+    if (InterlockedIncrement( &n[guest] ) > 4) return;
+    NtReadVirtualMemory( GetCurrentProcess(), (void *)(ULONG_PTR)(ctx->Pc - 8), insn, sizeof(insn), &got );
+    ERR( "[fault-mod] %08x %s %s+0x%I64x insn %08x %08x >%08x x0=%I64x x1=%I64x x8=%I64x x9=%I64x x19=%I64x x20=%I64x\n",
+         (unsigned int)rec->ExceptionCode, guest ? "program" : "system", name, (ULONG64)(addr - base), insn[0], insn[1], insn[2],
+         ctx->X[0], ctx->X[1], ctx->X[8], ctx->X[9], ctx->X[19], ctx->X[20] );
+    list[0] = 0;
+    if (guest)
+    {
+        for (k = sizeof(stk); k >= 8; k /= 2)   /* a read is all or nothing: stop at the stack's end */
+            if (!NtReadVirtualMemory( GetCurrentProcess(), (void *)(ULONG_PTR)ctx->Sp, stk, k, &got ) && got == k) break;
+        for (i = 0; i < k / 8 && len <= sizeof(list) - 38; i++)
+            if (ios_probe_module( stk[i], &base, name, sizeof(name) ))
+                len += sprintf( list + len, " < %s+0x%x", name, (unsigned int)(stk[i] - base) );   /* at most 3+23+3+8 = 37 */
+    }
+    else for (i = 0; i < 5; i++)
+    {
+        ULONG_PTR pe = (ULONG_PTR)xlate_ios_jit_rev( (void *)ret );
+        if (ios_probe_module( pe, &base, name, sizeof(name) ))
+            len += sprintf( list + len, " < %s+0x%x", name, (unsigned int)(pe - base) );
+        else len += sprintf( list + len, " < ?" );
+        if (len > sizeof(list) - 38 || !fp || (fp & 7) ||
+            NtReadVirtualMemory( GetCurrentProcess(), (void *)fp, stk, 16, &got ) || got != 16 || stk[0] <= fp) break;
+        fp = stk[0];
+        ret = stk[1];
+    }
+    ERR( "[fault-mod] exception, called from%s\n", list );
+}
+
 static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD *rec, struct xcontext *context, ARM64_NT_CONTEXT *arm_ctx )
 {
     LONG xr_index;   /* madeira [crashmailer-dump] */
@@ -7951,7 +8196,11 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD 
      * through to the dispatchers. RtCS may not return (NtContinueNative). */
     {
         static LONG rtcs_n;
-        if (rtcs_n < 40 && InterlockedIncrement( &rtcs_n ) <= 40)
+        /* the cap must cover the "[rtcs] pre" line below too: it ran for every exception, and a program
+         * that rewrites its own code takes more than 10000 of them a second. After 40: 1 in 1000. */
+        const LONG rtcs_i = InterlockedIncrement( &rtcs_n );
+        const BOOL rtcs_say = (ULONG)rtcs_i <= 40 || !(rtcs_i % 1000);
+        if ((ULONG)rtcs_i <= 40)
             /* ml266 (#47): WHY did the guest fault? Name the guest RIP's memory.
              *
              * FEX's side is correct -- it reconstructs the context and rethrows onto the
@@ -8014,6 +8263,7 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD 
                                                           ? "<-- COMMITTED but NOT EXECUTABLE"
                                                           : "<-- code address is VALID (fault is in the DATA the "
                                                             "instruction touches, not the RIP)" );
+                    if (!qst && mbi.Type == MEM_IMAGE) ios_fault_mod( rec, arm_ctx );
                     /* ml273: when the guest jumps somewhere non-executable, the useful
                      * question is WHO called it. The recurring target is alloc + 0xe0080
                      * with the same 0xe0080 offset every run (0x7e600e0080, 0x7e200e0080,
@@ -8028,6 +8278,20 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD 
                     {
                         ULONG64 grsp = context->c.AMD64_Context.Rsp;
                         SIZE_T qlen = 0;
+                        unsigned int h, shown = 0, newest = (unsigned int)page_history_n;
+
+                        for (h = 0; madeira_report_trace && h < PAGE_HISTORY && h < newest && shown < 6; h++)   /* newest first */
+                        {
+                            unsigned int s = (newest - h) & (PAGE_HISTORY - 1);
+                            if (grip < page_history[s].addr || grip - page_history[s].addr >= page_history[s].size) continue;
+                            ERR( "[page-history] %u calls ago: %s %p+%#Ix prot=%lx status=%08x tid=%04lx\n", h,
+                                 page_history[s].kind == 'c' ? "commit" : "protect", (void *)page_history[s].addr,
+                                 page_history[s].size, page_history[s].prot, (unsigned int)page_history[s].status,
+                                 page_history[s].tid );
+                            shown++;
+                        }
+                        if (madeira_report_trace && !shown) ERR( "[page-history] no protection change or commit of this page in the last %u calls\n",
+                                         min( newest, PAGE_HISTORY ) );
                         MEMORY_BASIC_INFORMATION smbi;
 
                         if (grsp && !NtQueryVirtualMemory( NtCurrentProcess(), (void *)(ULONG_PTR)grsp,
@@ -8312,7 +8576,7 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD 
                     }
                 }
             }
-            ERR( "[rtcs] pre: code=%08x addr=%p armPc=%p ecRip=%p rtcs=%p insim=%u\n",
+            if (rtcs_say) ERR( "[rtcs] pre: code=%08x addr=%p armPc=%p ecRip=%p rtcs=%p insim=%u\n",
                  (unsigned int)rec->ExceptionCode, rec->ExceptionAddress,
                  (void *)(ULONG_PTR)arm_ctx->Pc, (void *)(ULONG_PTR)context->c.AMD64_Context.Rip,
                  pResetToConsistentState, get_arm64ec_cpu_area()->InSimulation );
@@ -9310,7 +9574,7 @@ ULONG WINAPI RtlWalkFrameChain( void **buffer, ULONG count, ULONG flags )
         if ((context.Rip < 0x10000 || context.Rip > ios_highest_user_address()) && ios_isec_bound()) break;
         if (!frame || !is_valid_frame( frame )) break;
         if (context.Rsp == (ULONG_PTR)NtCurrentTeb()->Tib.StackBase) break;
-        if (i >= skip) buffer[num_entries++] = (void *)context.Rip;
+        if (i >= skip) buffer[num_entries++] = ios_ec_stack_walk ? xlate_ios_jit_rev( (void *)context.Rip ) : (void *)context.Rip;
     }
     ios_cmd_internal_leave( internal );
     return num_entries;

@@ -2160,6 +2160,19 @@ static BOOL CALLBACK pad_arrival_window( HWND hwnd, LPARAM lparam )
     return TRUE;
 }
 
+/* pad-arrival-quiet: which question the watcher asks a slot. env.MADEIRA_PAD_ARRIVAL_CAPS = 0: its state, as before. */
+static UINT_PTR pad_arrival_op( DWORD slot )
+{
+    static int caps = -1;
+
+    if (caps < 0)
+    {
+        WCHAR value[4];
+        caps = !(GetEnvironmentVariableW( L"MADEIRA_PAD_ARRIVAL_CAPS", value, ARRAY_SIZE(value) ) && value[0] == '0');
+    }
+    return slot | ((caps ? NtUserGamepadOp_Caps : NtUserGamepadOp_State) << 8);
+}
+
 static DWORD WINAPI pad_arrival_proc( void *arg )
 {
     HMODULE win32u = GetModuleHandleW( L"win32u.dll" ), user32 = GetModuleHandleW( L"user32.dll" );
@@ -2175,11 +2188,14 @@ static DWORD WINAPI pad_arrival_proc( void *arg )
         pad_arrival_pid = (pad_arrival_pid_fn)GetProcAddress( user32, "GetWindowThreadProcessId" );
         pad_arrival_post = (pad_arrival_post_fn)GetProcAddress( user32, "PostMessageW" );
     }
-    /* The slots as they are now are not news: the program has just looked. */
+    /* The slots as they are now are not news: the program has just looked.
+     * Asked with NtUserGamepadOp_Caps: a State read of slot 0 counts as the
+     * program polling its pad, and win32u then brings the program's window to
+     * the front (ios_foreground_check), a launcher's over its game's too. */
     for (i = 0; i < 4; i++)
     {
-        BYTE state[16];
-        was[i] = !!call2( i | (NtUserGamepadOp_State << 8), (UINT_PTR)state, NtUserCallTwoParam_GetGamepadState );
+        BYTE caps[20];
+        was[i] = !!call2( pad_arrival_op( i ), (UINT_PTR)caps, NtUserCallTwoParam_GetGamepadState );
     }
     ERR( "[pad-arrival] watching controller slots for this process (slot0=%d; MADEIRA_PAD_ARRIVAL=0 turns this off)\n", was[0] );
 
@@ -2193,8 +2209,8 @@ static DWORD WINAPI pad_arrival_proc( void *arg )
                 DEV_BROADCAST_DEVICEINTERFACE_W iface;
                 WCHAR name[MAX_PATH];
             } msg;
-            BYTE state[16];
-            BOOL now = !!call2( i | (NtUserGamepadOp_State << 8), (UINT_PTR)state, NtUserCallTwoParam_GetGamepadState );
+            BYTE caps[20];
+            BOOL now = !!call2( pad_arrival_op( i ), (UINT_PTR)caps, NtUserCallTwoParam_GetGamepadState );
             DWORD code;
 
             if (now == was[i]) continue;

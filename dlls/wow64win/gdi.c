@@ -1723,6 +1723,9 @@ NTSTATUS WINAPI wow64_NtGdiExtCreatePen( UINT *args )
     BOOL old_style = get_ulong( &args );
     HBRUSH brush = get_handle( &args );
 
+    /* iOS-Madeira: with this style the hatch is the address of a packed bitmap */
+    if (brush_style == BS_DIBPATTERNPT && wow64win_pointers_on()) hatch = (ULONG_PTR)guest_ptr32( hatch );
+
     return HandleToUlong( NtGdiExtCreatePen( style, width, brush_style, color, client_hatch,
                                              hatch, style_count, style_bits, dib_size,
                                              old_style, brush ));

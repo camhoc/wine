@@ -3192,10 +3192,19 @@ static const char *debug_d3dx_pixels(struct d3dx_pixels *pixels)
             pixels->size.width, pixels->size.height, pixels->size.depth, wine_dbgstr_rect(&pixels->unaligned_rect));
 }
 
+/* d3dx-bc7-mips. env.MADEIRA_D3DX_BC7_MIPS = 0: a BC7 file without all its small levels fails to load, as before. */
+BOOL d3dx_bc7_mips_enabled(void)
+{
+    char v[8];
+
+    return !(GetEnvironmentVariableA("MADEIRA_D3DX_BC7_MIPS", v, sizeof(v)) == 1 && v[0] == '0');
+}
+
 HRESULT d3dx_load_pixels_from_pixels(struct d3dx_pixels *dst_pixels,
        const struct pixel_format_desc *dst_desc, struct d3dx_pixels *src_pixels,
        const struct pixel_format_desc *src_desc, uint32_t filter_flags, uint32_t color_key)
 {
+    BOOL partial_blocks;
     struct volume src_size, dst_size, dst_size_aligned;
     const struct d3dx_color_key *d3dx_ck = NULL;
     struct d3dx_color_key d3dx_color_key;
@@ -3226,10 +3235,14 @@ HRESULT d3dx_load_pixels_from_pixels(struct d3dx_pixels *dst_pixels,
     else
         dst_size = dst_size_aligned;
 
+    /* BC7 is only used by d3dx10+, which always loads whole mip levels: copy the partly used blocks of
+     * the 2x2 and 1x1 levels too, there is no BC7 encoder to build them again. */
+    partial_blocks = dst_desc->format == D3DX_PIXEL_FORMAT_BC7_UNORM && d3dx_bc7_mips_enabled();
+
     /* Everything matches, simply copy the pixels. */
     if (src_desc->format == dst_desc->format
-            && (dst_size.width == src_size.width && !(dst_size.width % dst_desc->block_width))
-            && (dst_size.height == src_size.height && !(dst_size.height % dst_desc->block_height))
+            && (dst_size.width == src_size.width && (partial_blocks || !(dst_size.width % dst_desc->block_width)))
+            && (dst_size.height == src_size.height && (partial_blocks || !(dst_size.height % dst_desc->block_height)))
             && (dst_size.depth == src_size.depth)
             && color_key == 0
             && !conv_flags

@@ -36,6 +36,10 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(rawinput);
 
+/* rawinput_mutex is held over server requests */
+#define pthread_mutex_lock( mutex )   shared_lock( mutex )
+#define pthread_mutex_unlock( mutex ) shared_unlock( mutex )
+
 #define WINE_MOUSE_HANDLE       ((HANDLE)1)
 #define WINE_KEYBOARD_HANDLE    ((HANDLE)2)
 
@@ -61,10 +65,81 @@ struct device
     struct hid_preparsed_data *data;
 };
 
-static RAWINPUTDEVICE *registered_devices;
-static unsigned int registered_device_count;
-static struct list devices = LIST_INIT( devices );
+/* Madeira rawinput-per-process: on iOS every Windows program runs in one host
+ * process and shares this file's variables. The registrations, the device list
+ * and the two handles belong to one Windows process each, so keep one set per
+ * process id. All of it is used with rawinput_mutex held. */
+struct rawinput_state
+{
+    struct rawinput_state *next;
+    void *peb;
+    DWORD pid;
+    RAWINPUTDEVICE *registered_devices;
+    unsigned int registered_device_count;
+    struct list devices;
+    HKEY device_classes_key;
+    HANDLE device_classes_changed_event;
+};
+
+static struct rawinput_state *rawinput_states;
 static pthread_mutex_t rawinput_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* env.MADEIRA_RAWINPUT_OWN = 0: one set for all programs, as before; unset or 1: one per program */
+static int rawinput_own_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_RAWINPUT_OWN" );
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
+static struct rawinput_state *rawinput_state(void)
+{
+    static struct rawinput_state fallback = { .devices = LIST_INIT( fallback.devices ) };
+    void *peb = NtCurrentTeb()->Peb;
+    DWORD pid = GetCurrentProcessId();
+    struct rawinput_state *state;
+    struct device *device, *next;
+
+    if (!rawinput_own_on()) return &fallback;
+
+    for (state = rawinput_states; state; state = state->next)
+        if (state->peb == peb) break;
+
+    if (state && state->pid == pid) return state;
+    if (state)
+    {
+        /* an ended process had this PEB: its handles went with it, don't close them here */
+        LIST_FOR_EACH_ENTRY_SAFE( device, next, &state->devices, struct device, entry )
+        {
+            free( device->data );
+            free( device );
+        }
+        free( state->registered_devices );
+        state->registered_devices = NULL;
+        state->registered_device_count = 0;
+        state->device_classes_key = 0;
+        state->device_classes_changed_event = 0;
+    }
+    else
+    {
+        if (!(state = calloc( 1, sizeof(*state) ))) return &fallback;
+        state->peb = peb;
+        state->next = rawinput_states;
+        rawinput_states = state;
+    }
+    list_init( &state->devices );
+    state->pid = pid;
+    return state;
+}
+
+#define registered_devices           (rawinput_state()->registered_devices)
+#define registered_device_count      (rawinput_state()->registered_device_count)
+#define device_classes_key           (rawinput_state()->device_classes_key)
+#define device_classes_changed_event (rawinput_state()->device_classes_changed_event)
 
 static struct device *add_device( HKEY key, DWORD type )
 {
@@ -125,7 +200,7 @@ static struct device *add_device( HKEY key, DWORD type )
         goto fail;
     }
 
-    LIST_FOR_EACH_ENTRY( device, &devices, struct device, entry )
+    LIST_FOR_EACH_ENTRY( device, &rawinput_state()->devices, struct device, entry )
     {
         if (device->handle == UlongToHandle( handle ))
         {
@@ -207,7 +282,7 @@ static struct device *add_device( HKEY key, DWORD type )
     device->handle = ULongToHandle(handle);
     device->info = info;
     device->data = preparsed;
-    list_add_tail( &devices, &device->entry );
+    list_add_tail( &rawinput_state()->devices, &device->entry );
 
     return device;
 
@@ -241,9 +316,6 @@ static const WCHAR guid_devinterface_mouseW[] =
     '{','3','7','8','d','e','4','4','c','-','5','6','e','f','-','1','1','d','1',
     '-','b','c','8','c','-','0','0','a','0','c','9','1','4','0','5','d','d','}',0
 };
-
-static HKEY device_classes_key;
-static HANDLE device_classes_changed_event;
 
 static void enumerate_devices( DWORD type, const WCHAR *class )
 {
@@ -314,7 +386,7 @@ static void rawinput_update_device_list(void)
          && status != STATUS_PENDING)
         ERR( "NtNotifyChangeKey failed, status %#x.\n", status );
 
-    LIST_FOR_EACH_ENTRY_SAFE( device, next, &devices, struct device, entry )
+    LIST_FOR_EACH_ENTRY_SAFE( device, next, &rawinput_state()->devices, struct device, entry )
     {
         list_remove( &device->entry );
         NtClose( device->file );
@@ -331,13 +403,13 @@ static struct device *find_device_from_handle( HANDLE handle, BOOL refresh )
 {
     struct device *device;
 
-    LIST_FOR_EACH_ENTRY( device, &devices, struct device, entry )
+    LIST_FOR_EACH_ENTRY( device, &rawinput_state()->devices, struct device, entry )
         if (device->handle == handle) return device;
     if (!refresh) return NULL;
 
     rawinput_update_device_list();
 
-    LIST_FOR_EACH_ENTRY( device, &devices, struct device, entry )
+    LIST_FOR_EACH_ENTRY( device, &rawinput_state()->devices, struct device, entry )
         if (device->handle == handle) return device;
 
     return NULL;
@@ -369,7 +441,7 @@ UINT WINAPI NtUserGetRawInputDeviceList( RAWINPUTDEVICELIST *device_list, UINT *
 
     rawinput_update_device_list();
 
-    LIST_FOR_EACH_ENTRY( device, &devices, struct device, entry )
+    LIST_FOR_EACH_ENTRY( device, &rawinput_state()->devices, struct device, entry )
     {
         if (*device_count < ++count || !device_list) continue;
         device_list->hDevice = device->handle;
@@ -627,7 +699,7 @@ static void post_device_notifications( const RAWINPUTDEVICE *filter )
     ULONG usages = MAKELONG( filter->usUsagePage, filter->usUsage );
     struct device *device;
 
-    LIST_FOR_EACH_ENTRY( device, &devices, struct device, entry )
+    LIST_FOR_EACH_ENTRY( device, &rawinput_state()->devices, struct device, entry )
     {
         switch (device->info.dwType)
         {

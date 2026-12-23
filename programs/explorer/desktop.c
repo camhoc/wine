@@ -82,6 +82,19 @@ static BOOL desktop_movable_icons_enabled(void)
     return cached == 1;
 }
 
+/* env.MADEIRA_DESKTOP_ICON_SNAP = 0: a dragged icon neither snaps to the grid nor keeps its place, as before */
+static BOOL desktop_icon_snap_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0)
+    {
+        WCHAR val[8] = {0};
+        DWORD len = GetEnvironmentVariableW( L"MADEIRA_DESKTOP_ICON_SNAP", val, ARRAY_SIZE(val) );
+        cached = !(len == 1 && val[0] == '0');
+    }
+    return cached;
+}
+
 static const WCHAR *launcher_pos_key_name( const WCHAR *path )
 {
     const WCHAR *slash = wcsrchr( path, L'\\' );
@@ -1079,7 +1092,7 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
             WCHAR save_path[MAX_PATH] = {0};
             int sx = 0, sy = 0;
             BOOL did_drag = FALSE;
-            if (GetCapture() == hwnd) ReleaseCapture();
+            if (!desktop_icon_snap_enabled() && GetCapture() == hwnd) ReleaseCapture();
             if (launchers_cs_ready) EnterCriticalSection( &launchers_cs );
             if (drag_launcher && drag_active)
             {
@@ -1095,6 +1108,8 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
             drag_pending = FALSE;
             drag_active = FALSE;
             if (launchers_cs_ready) LeaveCriticalSection( &launchers_cs );
+            /* only now: ReleaseCapture() sends WM_CAPTURECHANGED, which forgets the drag */
+            if (GetCapture() == hwnd) ReleaseCapture();
             if (did_drag)
             {
                 if (save_path[0]) save_launcher_pos( save_path, sx, sy );

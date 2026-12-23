@@ -65,6 +65,7 @@ struct buffer
     void *vm_ptr;
     SIZE_T vm_size;
     BOOL pinned;
+    HANDLE owner;           /* id of the Windows process whose buffer this is */
 
     /* members of Vulkan-backed buffer storages */
     struct vk_device *vk_device;
@@ -149,6 +150,8 @@ static struct
     struct rb_tree map;
     struct vk_device *vk_device;
 } buffers = { .map = { compare_buffer_name } };
+
+static pthread_mutex_t wgl_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void free_buffer( const struct opengl_funcs *funcs, struct buffer *buffer )
 {
@@ -1230,6 +1233,36 @@ NTSTATUS process_detach( void *args )
     struct buffer *buffer;
     void *next;
 
+#ifdef WINE_IOS
+    /* Every Windows process shares this library and it is never unloaded: free only
+     * the calling process's buffers, and leave a tree (and Vulkan objects) the
+     * other processes, and a later load of opengl32.dll, can go on using.
+     * env.MADEIRA_GL_BUFFER_OWNER = 0: all of them, as before. */
+    const char *owner_env = getenv( "MADEIRA_GL_BUFFER_OWNER" );
+    if (!(owner_env && owner_env[0] == '0'))
+    {
+        pthread_mutex_lock( &wgl_lock );
+        do
+        {
+            next = NULL;
+            RB_FOR_EACH_ENTRY( buffer, &buffers.map, struct buffer, entry )
+            {
+                if (buffer->owner != NtCurrentTeb()->ClientId.UniqueProcess) continue;
+                next = buffer;
+                break;
+            }
+            if ((buffer = next))
+            {
+                WARN( "Leaked buffer %p\n", buffer );
+                rb_remove( &buffers.map, &buffer->entry );
+                free_buffer( NULL, buffer );
+            }
+        } while (next);
+        pthread_mutex_unlock( &wgl_lock );
+        return STATUS_SUCCESS;
+    }
+#endif
+
     RB_FOR_EACH_ENTRY_DESTRUCTOR( buffer, next, &buffers.map, struct buffer, entry )
     {
         WARN( "Leaked buffer %p\n", buffer );
@@ -1266,8 +1299,6 @@ NTSTATUS get_pixel_formats( void *args )
 }
 
 #ifdef _WIN64
-
-static pthread_mutex_t wgl_lock = PTHREAD_MUTEX_INITIALIZER;
 
 NTSTATUS return_wow64_string( const void *str, PTR32 *wow64_str )
 {
@@ -1446,6 +1477,7 @@ static struct buffer *create_buffer_storage( TEB *teb, GLenum target, GLuint nam
 
     if (!(buffer = calloc( 1, sizeof(*buffer) ))) return NULL;
     buffer->name = buffer_name;
+    buffer->owner = NtCurrentTeb()->ClientId.UniqueProcess;
     buffer->size = size;
     buffer->vk_device = vk_device;
 
@@ -1737,6 +1769,7 @@ static void *wow64_map_buffer( TEB *teb, struct buffer *buffer, GLenum target, G
 
         if (!(buffer = calloc( 1, sizeof(*buffer) ))) return NULL;
         buffer->name = name ? name : get_target_name( teb, target );
+        buffer->owner = NtCurrentTeb()->ClientId.UniqueProcess;
         buffer->size = size;
         previous = set_named_buffer_storage( teb, buffer->name, buffer );
         assert( !previous );

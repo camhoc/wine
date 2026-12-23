@@ -651,6 +651,26 @@ static NTSTATUS WINAPI wow64_NtUserCallWinEventHook( void *arg, ULONG size )
                               FIELD_OFFSET( struct win_event_hook_params32, module ) + size);
 }
 
+/* env.MADEIRA_WOW64WIN_POINTERS = 0: the class atom of WM_MDICREATE and the bitmap address of ExtCreatePen
+ * are passed on as before */
+BOOL wow64win_pointers_on(void)
+{
+    static int on = -1;
+
+    if (on < 0)
+    {
+        UNICODE_STRING name = RTL_CONSTANT_STRING( L"MADEIRA_WOW64WIN_POINTERS" ), value;
+        WCHAR buffer[4];
+
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        on = !(!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) &&
+               value.Length == sizeof(WCHAR) && buffer[0] == '0');
+    }
+    return on;
+}
+
 static size_t packed_message_64to32( UINT message, WPARAM wparam,
                                      const void *params64, void *params32, size_t size )
 {
@@ -806,7 +826,7 @@ static size_t packed_message_64to32( UINT message, WPARAM wparam,
             MDICREATESTRUCT32 mcs32;
             const MDICREATESTRUCTW *mcs64 = params64;
 
-            mcs32.szClass = host_ptr32( mcs64->szClass );
+            mcs32.szClass = wow64win_pointers_on() ? host_ptr_or_intres32( mcs64->szClass ) : host_ptr32( mcs64->szClass );   /* iOS-Madeira: an atom stays an atom */
             mcs32.szTitle = host_ptr32( mcs64->szTitle );
             mcs32.hOwner  = HandleToLong( mcs64->hOwner );
             mcs32.x       = mcs64->x;
@@ -3811,7 +3831,7 @@ static LRESULT message_call_32to64( HWND hwnd, UINT msg, WPARAM wparam32, LPARAM
             MDICREATESTRUCT32 *cs32 = (void *)lparam;
             MDICREATESTRUCTW cs;
 
-            cs.szClass = guest_ptr32( cs32->szClass );
+            cs.szClass = wow64win_pointers_on() ? guest_ptr_or_intres32( cs32->szClass ) : guest_ptr32( cs32->szClass );   /* iOS-Madeira: an atom stays an atom */
             cs.szTitle = guest_ptr32( cs32->szTitle );
             cs.hOwner = LongToHandle( cs32->hOwner );
             cs.x = cs32->x;

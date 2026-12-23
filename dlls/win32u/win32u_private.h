@@ -23,6 +23,7 @@
 
 #include <stdarg.h>
 #include <stdlib.h>
+#include <pthread.h>
 #include "windef.h"
 #include "winbase.h"
 #include "ntgdi.h"
@@ -538,5 +539,30 @@ static inline const char *debugstr_ratio( struct ratio q )
 {
     return wine_dbg_sprintf( "%d:%d", q.num, q.den );
 }
+
+/* A lock that all Windows programs share on iOS (this library is loaded once) and that is
+ * held over server requests. A killed thread notices at its next request: inside an ntdll
+ * section it releases the lock first and exits after that (server_ios.c). */
+#ifdef WINE_IOS
+extern int ios_shared_lock_abort_on(void);
+extern void ios_server_section_enter(void);
+extern void ios_server_section_leave(void);
+
+static inline int shared_lock( pthread_mutex_t *mutex )
+{
+    if (ios_shared_lock_abort_on()) ios_server_section_enter();
+    return pthread_mutex_lock( mutex );
+}
+
+static inline int shared_unlock( pthread_mutex_t *mutex )
+{
+    int ret = pthread_mutex_unlock( mutex );
+    if (ios_shared_lock_abort_on()) ios_server_section_leave();
+    return ret;
+}
+#else
+#define shared_lock( mutex )   pthread_mutex_lock( mutex )
+#define shared_unlock( mutex ) pthread_mutex_unlock( mutex )
+#endif
 
 #endif /* __WINE_WIN32U_PRIVATE */

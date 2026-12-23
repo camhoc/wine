@@ -516,6 +516,7 @@ static CRASH_UNUSED void crash_addr( struct crash_line *l, const struct crash_mo
 #define CRASH_SLOTS 256
 
 static LONG crash_report_done;
+static BOOL crash_trace_on;     /* env.MADEIRA_REPORT_TRACE = 1 (log only, per game), read once at start like the switch below */
 static BOOL crash_report_off;   /* env.MADEIRA_CRASH_REPORT = 0, read once at start so the crash path never touches the environment or the PEB lock */
 static struct crash_mod crash_mods[CRASH_MAX_MODS];
 static ULONG_PTR crash_stack[CRASH_SLOTS];
@@ -541,6 +542,49 @@ static void crash_begin( void )
 {
     crash_text.n = 0;
     crash_str( &crash_text, "[crash-report] " );
+}
+
+/* One line that names an unhandled C++ exception: its type and base types, its what() text when it
+ * is a std::exception, and the first words of the object (a winrt::hresult_error has its HRESULT there). */
+static void crash_cxx( const EXCEPTION_RECORD *rec )
+{
+    ULONG_PTR obj = rec->ExceptionInformation[1], ti = rec->ExceptionInformation[2], word[4], what = 0;
+    ULONG_PTR base = sizeof(void *) == 8 && rec->NumberParameters >= 4 ? rec->ExceptionInformation[3] : 0;
+    unsigned int off = 0, count = 0, i, len;
+    char name[96];
+    BOOL std_exc = FALSE;
+    SIZE_T got;
+
+    if (rec->ExceptionCode != 0xe06d7363 || rec->NumberParameters < 3 || !ti) return;
+    if (!crash_read( (char *)ti + 0xc, &off, 4, NULL ) || !off || !crash_read( (char *)base + off, &count, 4, NULL )) return;
+    crash_begin();
+    crash_str( &crash_text, "C++ exception" );
+    for (i = 0; i < count && i < 4; i++)
+    {
+        unsigned int ct = 0, td = 0;
+        if (!crash_read( (char *)base + off + 4 + i * 4, &ct, 4, NULL ) || !ct ||
+            !crash_read( (char *)base + ct + 4, &td, 4, NULL ) || !td ||
+            !crash_read( (char *)base + td + 2 * sizeof(void *), name, sizeof(name) - 1, &got )) break;
+        name[got] = 0;
+        for (len = 0; name[len]; len++) if (name[len] < 0x20 || name[len] > 0x7e) name[len] = '?';
+        if (!strcmp( name, ".?AVexception@std@@" )) std_exc = TRUE;
+        crash_str( &crash_text, i ? ", " : " " );
+        crash_str( &crash_text, name );
+    }
+    if (std_exc && crash_read( (char *)obj + sizeof(void *), &what, sizeof(what), NULL ) && what &&
+        crash_read( (void *)what, name, sizeof(name) - 1, &got ))
+    {
+        name[got] = 0;
+        for (len = 0; name[len]; len++) if (name[len] < 0x20 || name[len] > 0x7e) name[len] = '?';
+        crash_str( &crash_text, ", what: " );
+        crash_str( &crash_text, name );
+    }
+    if (crash_read( (void *)obj, word, sizeof(word), NULL ))
+    {
+        crash_str( &crash_text, ", object:" );
+        for (i = 0; i < 4; i++) { crash_str( &crash_text, " " ); crash_hex( &crash_text, word[i], 2 * sizeof(void *) ); }
+    }
+    crash_flush();
 }
 
 static unsigned int crash_collect_modules( void )
@@ -586,6 +630,8 @@ void crash_report_init(void)
     WCHAR on[8];
     DWORD len = GetEnvironmentVariableW( L"MADEIRA_CRASH_REPORT", on, ARRAY_SIZE(on) );
     if (len && len < ARRAY_SIZE(on) && on[0] == '0') crash_report_off = TRUE;
+    len = GetEnvironmentVariableW( L"MADEIRA_REPORT_TRACE", on, ARRAY_SIZE(on) );
+    if (len == 1 && on[0] == '1') crash_trace_on = TRUE;
 }
 
 static unsigned char crash_used[CRASH_MAX_MODS];
@@ -618,6 +664,51 @@ static void crash_code( const char *what, ULONG_PTR addr, unsigned int before, u
         crash_hex( &crash_text, bytes[i], 2 );
     }
     crash_flush();
+}
+
+/* (crash-class) The C++ class of the object at v, when the program was built with run-time type information: the first
+ * word is the class's function table, the word before that table leads to its name (".?AVPlayer@@"). Names come from the
+ * program's own file, never from its data. Goes with MADEIRA_CRASH_REPORT. */
+static BOOL crash_class( ULONG_PTR v, char name[48] )
+{
+    ULONG_PTR table, locator;
+    unsigned int loc[6], i;
+    const struct crash_mod *m;
+
+    if (v < 0x10000 || (v & 3) || !crash_read( (void *)v, &table, sizeof(table), NULL )) return FALSE;
+    if (!(m = crash_find_module( crash_mods, crash_nmods, table )) || (table & (sizeof(table) - 1))) return FALSE;
+    if (!crash_read( (void *)(table - sizeof(table)), &locator, sizeof(locator), NULL )) return FALSE;
+    if (crash_find_module( crash_mods, crash_nmods, locator ) != m) return FALSE;
+    if (!crash_read( (void *)locator, loc, sizeof(void *) == 8 ? 24 : 16, NULL )) return FALSE;
+    /* 32-bit: loc[3] is the address of the type's record; 64-bit: its offset from the module */
+    if (loc[0] != (sizeof(void *) == 8)) return FALSE;
+    table = sizeof(void *) == 8 ? (ULONG_PTR)m->base + loc[3] : (ULONG_PTR)loc[3];
+    if (!crash_read( (void *)(table + 2 * sizeof(void *)), name, 47, NULL )) return FALSE;
+    name[47] = 0;
+    if (name[0] != '.' || name[1] != '?' || name[2] != 'A') return FALSE;
+    for (i = 0; name[i]; i++) if (name[i] < 33 || name[i] > 126) return FALSE;
+    return TRUE;
+}
+
+static void crash_classes( const ULONG_PTR *regs, unsigned int nregs, unsigned int slots )
+{
+    static char name[48];
+    static ULONG_PTR seen[10];
+    unsigned int i, j, n = 0;
+
+    for (i = 0; i < nregs + slots && n < ARRAY_SIZE(seen); i++)
+    {
+        ULONG_PTR v = i < nregs ? regs[i] : crash_stack[i - nregs];
+        for (j = 0; j < n; j++) if (seen[j] == v) break;
+        if (j < n || !crash_class( v, name )) continue;
+        seen[n++] = v;
+        crash_begin();
+        crash_str( &crash_text, i < nregs ? "class (register) " : "class (stack) " );
+        crash_addr( &crash_text, crash_mods, crash_nmods, v, sizeof(void *) * 2 );
+        crash_str( &crash_text, " " );
+        crash_str( &crash_text, name );
+        crash_flush();
+    }
 }
 
 static void crash_report( EXCEPTION_POINTERS *ep )
@@ -662,6 +753,7 @@ static void crash_report( EXCEPTION_POINTERS *ep )
         crash_hex( &crash_text, rec.ExceptionInformation[1], dg );
         crash_flush();
     }
+    if (crash_trace_on) crash_cxx( &rec );
 
     crash_begin();
 #ifdef __i386__
@@ -724,6 +816,14 @@ static void crash_report( EXCEPTION_POINTERS *ep )
         crash_flush();
     }
 
+    {
+#ifdef __i386__
+        const ULONG_PTR regs[] = { ctx.Esi, ctx.Edi, ctx.Ecx, ctx.Edx, ctx.Ebx, ctx.Eax };
+#else
+        const ULONG_PTR regs[] = { ctx.Rsi, ctx.Rdi, ctx.Rcx, ctx.Rdx, ctx.Rbx, ctx.Rax, ctx.R8, ctx.R9, ctx.R12, ctx.R13, ctx.R14, ctx.R15 };
+#endif
+        if (crash_trace_on) crash_classes( regs, ARRAY_SIZE(regs), slots );
+    }
     crash_code( "code ", ip, 64, 32 );
     for (i = 0, shown = 0; i < slots && shown < 4; i++)   /* the calls that led here: the bytes before each return address */
     {

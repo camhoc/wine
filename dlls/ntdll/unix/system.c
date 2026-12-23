@@ -308,6 +308,21 @@ enum smbios_type
 ULONG cpu_count = 1;
 ULONG madeira_peb_cpu_count = 0;  /* ml1122: 0 = report cpu_count */
 
+/* processors described one by one to Windows code: never more than the count it is told (ml1122).
+ * env.MADEIRA_CPU_COUNT_ALL = 0: all of them, as before. */
+unsigned int ios_described_cpu_count(void)
+{
+    static int on = -1;
+    ULONG count = madeira_reported_cpu_count();
+
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_CPU_COUNT_ALL" );
+        on = !(e && e[0] == '0');
+    }
+    return on && count < cpu_count ? count : cpu_count;
+}
+
 static char cpu_name[49];
 static char cpu_vendor[13];
 static USHORT cpu_level, cpu_revision;
@@ -1402,7 +1417,7 @@ static NTSTATUS create_logical_proc_info(void)
     size_t size;
     unsigned int p, i, j, k;
 
-    lcpu_no = cpu_count;
+    lcpu_no = ios_described_cpu_count();
 
     size = sizeof(pkgs_no);
     if (sysctlbyname("hw.packages", &pkgs_no, &size, NULL, 0))
@@ -1411,6 +1426,7 @@ static NTSTATUS create_logical_proc_info(void)
     size = sizeof(cores_no);
     if (sysctlbyname("hw.physicalcpu", &cores_no, &size, NULL, 0))
         cores_no = lcpu_no;
+    if (cores_no > lcpu_no) cores_no = lcpu_no;
 
     TRACE("%u logical CPUs from %u physical cores across %u packages\n",
             lcpu_no, cores_no, pkgs_no);
@@ -1501,7 +1517,7 @@ static NTSTATUS create_logical_proc_info(void)
                 if(cache_ctrs[i] == 0 && cache[i].Size > 0)
                 {
                     mask = 0;
-                    for(k = 0; k < cache_sharing[i]; ++k)
+                    for(k = 0; k < cache_sharing[i] && j * lcpu_per_core + k < lcpu_no; ++k)
                         mask |= (ULONG_PTR)1 << (j * lcpu_per_core + k);
 
                     if (!logical_proc_info_add_cache( mask, &cache[i] ))
@@ -1863,6 +1879,7 @@ static NTSTATUS create_cpuset_info(SYSTEM_CPU_SET_INFORMATION *info)
     BYTE core_index, cache_index, max_cache_level;
     unsigned int i, j;
     ULONG64 cpu_mask;
+    const unsigned int count = ios_described_cpu_count();
 
     if (!logical_proc_info_ex) return STATUS_NOT_IMPLEMENTED;
 
@@ -1878,12 +1895,12 @@ static NTSTATUS create_cpuset_info(SYSTEM_CPU_SET_INFORMATION *info)
         proc_info = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)((BYTE *)proc_info + proc_info->Size);
     }
 
-    memset(info, 0, cpu_count * sizeof(*info));
+    memset(info, 0, count * sizeof(*info));
 
     core_index = 0;
     cache_index = 0;
     proc_info = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)logical_proc_info_ex;
-    for (i = 0; i < cpu_count; ++i)
+    for (i = 0; i < count; ++i)
     {
         info[i].Size = sizeof(*info);
         info[i].Type = CpuSetInformation;
@@ -1901,7 +1918,7 @@ static NTSTATUS create_cpuset_info(SYSTEM_CPU_SET_INFORMATION *info)
                 continue;
             }
             cpu_mask = proc_info->Processor.GroupMask[0].Mask;
-            for (j = 0; j < cpu_count; ++j)
+            for (j = 0; j < count; ++j)
                 if (((ULONG64)1 << j) & cpu_mask)
                 {
                     info[j].CpuSet.CoreIndex = core_index;
@@ -1914,7 +1931,7 @@ static NTSTATUS create_cpuset_info(SYSTEM_CPU_SET_INFORMATION *info)
             if (proc_info->Cache.Level == max_cache_level)
             {
                 cpu_mask = proc_info->Cache.GroupMask.Mask;
-                for (j = 0; j < cpu_count; ++j)
+                for (j = 0; j < count; ++j)
                     if (((ULONG64)1 << j) & cpu_mask)
                         info[j].CpuSet.LastLevelCacheIndex = cache_index;
             }
@@ -1923,7 +1940,7 @@ static NTSTATUS create_cpuset_info(SYSTEM_CPU_SET_INFORMATION *info)
         else if (proc_info->Relationship == RelationNumaNode)
         {
             cpu_mask = proc_info->NumaNode.GroupMask.Mask;
-            for (j = 0; j < cpu_count; ++j)
+            for (j = 0; j < count; ++j)
                 if (((ULONG64)1 << j) & cpu_mask)
                     info[j].CpuSet.NumaNodeIndex = proc_info->NumaNode.NodeNumber;
         }
@@ -4415,7 +4432,7 @@ NTSTATUS WINAPI NtQuerySystemInformationEx( SYSTEM_INFORMATION_CLASS class,
         if (process && (ret = NtQueryInformationProcess(process, ProcessBasicInformation, &pbi, sizeof(pbi), NULL)))
             return ret;
 
-        if (size < (len = cpu_count * sizeof(SYSTEM_CPU_SET_INFORMATION)))
+        if (size < (len = ios_described_cpu_count() * sizeof(SYSTEM_CPU_SET_INFORMATION)))
         {
             ret = STATUS_BUFFER_TOO_SMALL;
             break;
@@ -4940,7 +4957,7 @@ NTSTATUS WINAPI NtPowerInformation( POWER_INFORMATION_LEVEL level, void *input, 
         int i, out_cpus;
 
         if ((output == NULL) || (out_size == 0)) return STATUS_INVALID_PARAMETER;
-        out_cpus = cpu_count;
+        out_cpus = ios_described_cpu_count();
         if ((out_size / sizeof(PROCESSOR_POWER_INFORMATION)) < out_cpus) return STATUS_BUFFER_TOO_SMALL;
 #if defined(linux)
         {

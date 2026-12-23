@@ -5060,7 +5060,7 @@ static void iat_life_sweep( const char *when )
     LIST_ENTRY *list, *entry;
     int n_mod = 0, n_slot = 0, n_pool = 0, n_pezero = 0, n_poolzero = 0;
 
-    if (sweeps >= 512 || reports >= 48) return;
+    if (sweeps >= 16 || reports >= 48) return;
     sweeps++;
 
     list = &NtCurrentTeb()->Peb->LdrData->InLoadOrderModuleList;
@@ -5745,12 +5745,57 @@ void WINAPI LdrShutdownProcess(void)
 }
 
 
+#ifdef __i386__
+/* madeira [exit-who] (log only): a 32-bit program that ends itself. The [term-stack] and [unwind] lines of the unix
+ * side need FEX's 64-bit state, so a 32-bit program's exit named no caller. One line per program: the return
+ * addresses on the stack, newest first, that really follow a call instruction. */
+static void exit_who( DWORD status )
+{
+    ULONG_PTR *sp = (ULONG_PTR *)&status, *end = NtCurrentTeb()->Tib.StackBase;
+    unsigned int len = 0, hits = 0, i;
+    char line[640];
+
+    if (end > sp + 4096) end = sp + 4096;
+    line[0] = 0;
+    for ( ; sp < end && hits < 14 && len < sizeof(line) - 48; sp++)
+    {
+        const BYTE *pc = (const BYTE *)*sp;
+        LDR_DATA_TABLE_ENTRY *mod;
+        BOOL call = FALSE;
+
+        if (*sp < 0x10000 || LdrFindEntryForAddress( pc, &mod )) continue;
+        if (*sp - (ULONG_PTR)mod->DllBase < 0x1000 + 8) continue;
+        __TRY
+        {
+            call = pc[-5] == 0xe8 ||                                     /* call rel32 */
+                   (pc[-2] == 0xff && (pc[-1] & 0x38) == 0x10) ||        /* call reg, [reg] */
+                   (pc[-3] == 0xff && (pc[-2] & 0x38) == 0x10) ||        /* call [reg+8] */
+                   (pc[-6] == 0xff && (pc[-5] & 0x38) == 0x10);          /* call [addr], [reg+32] */
+        }
+        __EXCEPT_PAGE_FAULT
+        {
+        }
+        __ENDTRY
+        if (!call) continue;
+        line[len++] = ' ';
+        for (i = 0; i < mod->BaseDllName.Length / sizeof(WCHAR) && i < 24; i++) line[len++] = (char)mod->BaseDllName.Buffer[i];
+        len += sprintf( line + len, "+%lx", (unsigned long)(*sp - (ULONG_PTR)mod->DllBase) );
+        hits++;
+    }
+    line[len] = 0;
+    ERR( "[exit-who] status=%08lx stack, newest first:%s\n", status, line );
+}
+#endif
+
 /******************************************************************
  *		RtlExitUserProcess (NTDLL.@)
  */
 void WINAPI RtlExitUserProcess( DWORD status )
 {
     RtlEnterCriticalSection( &loader_section );
+#ifdef __i386__
+    if (madeira_report_trace) exit_who( status );   /* [exit-who] */
+#endif
     RtlAcquirePebLock();
     NtTerminateProcess( 0, status );
     LdrShutdownProcess();
@@ -6660,9 +6705,7 @@ void loader_init( CONTEXT *context, void **entry )
             InitializeListHead( &hash_table[i] );
 
         init_user_process_params();
-#ifdef __i386__
         heap_init_madeira_policy();  /* environment ready, no guest threads yet */
-#endif
         sync_init_madeira_lean();  /* environment ready, no guest threads yet */
         load_global_options();
         version_init();

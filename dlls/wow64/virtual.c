@@ -612,6 +612,14 @@ NTSTATUS WINAPI wow64_NtProtectVirtualMemory( UINT *args )
     return status;
 }
 
+static BOOL query_guest_0(void)
+{
+    static UNICODE_STRING name = RTL_CONSTANT_STRING( L"MADEIRA_WOW64_QUERY_0" );
+    static int on = -1;
+
+    return madeira_env_not_0( &name, &on );
+}
+
 
 /**********************************************************************
  *           wow64_NtQueryVirtualMemory
@@ -644,6 +652,10 @@ NTSTATUS WINAPI wow64_NtQueryVirtualMemory( UINT *args )
     case MemoryWorkingSetExInformation:
     case MemoryImageInformation:
         addr = retarget_ptr( base, addr );
+        /* guest address 0 is the start of the window here, not a missing pointer: host NULL
+         * lies below every mapping, so the query would answer "free up to the top".
+         * env.MADEIRA_WOW64_QUERY_0 = 0: that answer, as before */
+        if (!addr && query_guest_0()) addr = (void *)base;
         break;
     default:
         break;

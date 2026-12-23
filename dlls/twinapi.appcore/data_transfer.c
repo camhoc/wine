@@ -20,6 +20,107 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
 
+/* env.MADEIRA_LATE_WINRT_CLASSES = 1 (unset or 0: GetForCurrentView and GetForWindow fail, as before) */
+static BOOL share_manager_on(void)
+{
+    char on[4];
+    return GetEnvironmentVariableA( "MADEIRA_LATE_WINRT_CLASSES", on, sizeof(on) ) == 1 && on[0] == '1';
+}
+
+/* A share manager that takes the program's handlers and never calls them: there is no share sheet
+ * here. Programs ask for it at start and only use it when the player shares something. */
+static HRESULT WINAPI data_transfer_manager_QueryInterface( IDataTransferManager *iface, REFIID iid, void **out )
+{
+    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+
+    if (!out) return E_POINTER;
+    if (IsEqualGUID( iid, &IID_IUnknown ) ||
+        IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_IDataTransferManager ))
+    {
+        *out = iface;
+        return S_OK;
+    }
+
+    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI data_transfer_manager_AddRef( IDataTransferManager *iface )
+{
+    return 2;
+}
+
+static ULONG WINAPI data_transfer_manager_Release( IDataTransferManager *iface )
+{
+    return 1;
+}
+
+static HRESULT WINAPI data_transfer_manager_GetIids( IDataTransferManager *iface, ULONG *iid_count, IID **iids )
+{
+    FIXME( "iface %p, iid_count %p, iids %p\n", iface, iid_count, iids );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI data_transfer_manager_GetRuntimeClassName( IDataTransferManager *iface, HSTRING *class_name )
+{
+    return WindowsCreateString( RuntimeClass_Windows_ApplicationModel_DataTransfer_DataTransferManager,
+                                ARRAY_SIZE( RuntimeClass_Windows_ApplicationModel_DataTransfer_DataTransferManager ) - 1,
+                                class_name );
+}
+
+static HRESULT WINAPI data_transfer_manager_GetTrustLevel( IDataTransferManager *iface, TrustLevel *trust_level )
+{
+    *trust_level = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI data_transfer_manager_add_DataRequested( IDataTransferManager *iface,
+    ITypedEventHandler_DataTransferManager_DataRequestedEventArgs *handler, EventRegistrationToken *token )
+{
+    FIXME( "iface %p, handler %p, token %p stub!\n", iface, handler, token );
+    token->value = 1;
+    return S_OK;
+}
+
+static HRESULT WINAPI data_transfer_manager_remove_DataRequested( IDataTransferManager *iface, EventRegistrationToken token )
+{
+    return S_OK;
+}
+
+static HRESULT WINAPI data_transfer_manager_add_TargetApplicationChosen( IDataTransferManager *iface,
+    ITypedEventHandler_DataTransferManager_TargetApplicationChosenEventArgs *handler, EventRegistrationToken *token )
+{
+    FIXME( "iface %p, handler %p, token %p stub!\n", iface, handler, token );
+    token->value = 1;
+    return S_OK;
+}
+
+static HRESULT WINAPI data_transfer_manager_remove_TargetApplicationChosen( IDataTransferManager *iface, EventRegistrationToken token )
+{
+    return S_OK;
+}
+
+static const IDataTransferManagerVtbl data_transfer_manager_vtbl =
+{
+    data_transfer_manager_QueryInterface,
+    data_transfer_manager_AddRef,
+    data_transfer_manager_Release,
+    /* IInspectable methods */
+    data_transfer_manager_GetIids,
+    data_transfer_manager_GetRuntimeClassName,
+    data_transfer_manager_GetTrustLevel,
+    /* IDataTransferManager methods */
+    data_transfer_manager_add_DataRequested,
+    data_transfer_manager_remove_DataRequested,
+    data_transfer_manager_add_TargetApplicationChosen,
+    data_transfer_manager_remove_TargetApplicationChosen,
+};
+
+static IDataTransferManager data_transfer_manager = {(IDataTransferManagerVtbl *)&data_transfer_manager_vtbl};
+
 struct data_transfer_manager_statics
 {
     IActivationFactory IActivationFactory_iface;
@@ -190,8 +291,11 @@ static HRESULT WINAPI data_transfer_manager_statics_ShowShareUI( IDataTransferMa
 
 static HRESULT WINAPI data_transfer_manager_statics_GetForCurrentView( IDataTransferManagerStatics *iface, IDataTransferManager **result )
 {
-    FIXME( "iface %p, result %p\n", iface, result );
-    return E_NOTIMPL;
+    FIXME( "iface %p, result %p semi-stub!\n", iface, result );
+    if (!share_manager_on()) return E_NOTIMPL;
+    if (!result) return E_POINTER;
+    *result = &data_transfer_manager;
+    return S_OK;
 }
 
 static IDataTransferManagerStaticsVtbl data_transfer_manager_statics_vtbl =
@@ -246,8 +350,9 @@ static ULONG WINAPI data_transfer_manager_interop_Release( IDataTransferManagerI
 
 static HRESULT WINAPI data_transfer_manager_interop_GetForWindow( IDataTransferManagerInterop *iface, HWND appWindow, REFIID iid, void **result )
 {
-    FIXME( "iface %p, appWindow %p, iid %s, result %p\n", iface, appWindow, debugstr_guid( iid ), result );
-    return E_NOTIMPL;
+    FIXME( "iface %p, appWindow %p, iid %s, result %p semi-stub!\n", iface, appWindow, debugstr_guid( iid ), result );
+    if (!share_manager_on()) return E_NOTIMPL;
+    return IDataTransferManager_QueryInterface( &data_transfer_manager, iid, result );
 }
 
 static HRESULT WINAPI data_transfer_manager_interop_ShowShareUIForWindow( IDataTransferManagerInterop *iface, HWND appWindow )

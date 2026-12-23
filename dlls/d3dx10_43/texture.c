@@ -737,6 +737,9 @@ HRESULT load_texture_data(const void *data, SIZE_T size, D3DX10_IMAGE_LOAD_INFO 
     if (!load_info->MipLevels || load_info->MipLevels == D3DX10_DEFAULT || load_info->MipLevels == D3DX10_FROM_FILE)
         load_info->MipLevels = (load_info->MipLevels == D3DX10_FROM_FILE) ? img_info.MipLevels : max_mip_level_count;
     load_info->MipLevels = min(max_mip_level_count, load_info->MipLevels);
+    /* There is no BC7 encoder: use the levels the file has, don't generate more. */
+    if (fmt_desc->format == D3DX_PIXEL_FORMAT_BC7_UNORM && d3dx_bc7_mips_enabled())
+        load_info->MipLevels = min(img_info.MipLevels - load_info->FirstMipLevel, load_info->MipLevels);
 
     if ((load_info->Width != image.size.width) || (load_info->Height != image.size.height)
             || (load_info->Depth != image.size.depth) || (load_info->MipLevels != image.mip_levels)

@@ -214,9 +214,9 @@ static inline HANDLE get_semaphore( RTL_CRITICAL_SECTION *crit )
     return NULL;
 }
 
-static inline NTSTATUS wait_semaphore( RTL_CRITICAL_SECTION *crit, int timeout )
+static inline NTSTATUS wait_semaphore( RTL_CRITICAL_SECTION *crit, int timeout_ms )
 {
-    LARGE_INTEGER time = {.QuadPart = timeout * (LONGLONG)-10000000};
+    LARGE_INTEGER time = {.QuadPart = timeout_ms * (LONGLONG)-10000};
     HANDLE sem = get_semaphore( crit );
 
     if (sem) return NtWaitForSingleObject( sem, FALSE, &time );
@@ -616,6 +616,19 @@ NTSTATUS WINAPI RtlpWaitForCriticalSection( RTL_CRITICAL_SECTION *crit )
     /* Don't allow blocking on a critical section during process termination */
     if (RtlDllShutdownInProgress())
     {
+        /* Madeira: iOS cannot stop a thread. The other threads of a process that is ending run on until
+         * their next server request, so the owner may still be inside: give it 0.1 s to leave. A section
+         * whose owner is really gone is noted, and is entered at once from then on. */
+        static RTL_CRITICAL_SECTION *gone[16];
+        static LONG count;
+        LONG i;
+
+        for (i = 0; i < ARRAY_SIZE(gone) && gone[i] != crit; i++) {}
+        if (ios_exit_lock_wait && i == ARRAY_SIZE(gone) && count < ARRAY_SIZE(gone))
+        {
+            if (wait_semaphore( crit, 100 ) == STATUS_WAIT_0) return STATUS_SUCCESS;
+            if ((i = InterlockedIncrement( &count ) - 1) < ARRAY_SIZE(gone)) gone[i] = crit;
+        }
         WARN( "process %s is shutting down, returning STATUS_SUCCESS\n",
               debugstr_w(NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer) );
         return STATUS_SUCCESS;
@@ -623,7 +636,7 @@ NTSTATUS WINAPI RtlpWaitForCriticalSection( RTL_CRITICAL_SECTION *crit )
 
     for (;;)
     {
-        NTSTATUS status = wait_semaphore( crit, timeout );
+        NTSTATUS status = wait_semaphore( crit, timeout * 1000 );
 
         if (status == STATUS_WAIT_0) break;
         if (status != WAIT_TIMEOUT) return status;
@@ -874,6 +887,15 @@ void WINAPI RtlInitializeSRWLock( RTL_SRWLOCK *lock )
     lock->Ptr = NULL;
 }
 
+/* env.MADEIRA_EC_STACK_WALK = 1: stack walks look a JIT-pool address up as the image address it stands for; read by sync_init_madeira_lean() */
+BOOL ios_ec_stack_walk = FALSE;
+
+/* env.MADEIRA_EXIT_LOCK_WAIT = 0: a taken critical section is entered at once while the program ends, as before; read by sync_init_madeira_lean() */
+BOOL ios_exit_lock_wait = TRUE;
+
+/* env.MADEIRA_SEH_NULL_CALL = 0: a call through a null pointer is unhandled at once, as before; read by sync_init_madeira_lean() */
+BOOL ios_seh_null_call = TRUE;
+
 /***********************************************************************
  *              RtlAcquireSRWLockExclusive (NTDLL.@)
  *
@@ -924,6 +946,24 @@ void sync_init_madeira_lean(void)
         ios_sync_lean = TRUE;
         ERR( "[sync-lean] MADEIRA_SYNC_LEAN=1: SRW history ring and WaitOnAddress counters off\n" );
     }
+
+    RtlInitUnicodeString( &name, L"MADEIRA_SEH_NULL_CALL" );
+    value.Buffer = buffer;
+    value.MaximumLength = sizeof(buffer);
+    if (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) && value.Length == sizeof(WCHAR))
+        ios_seh_null_call = buffer[0] != '0';
+
+    RtlInitUnicodeString( &name, L"MADEIRA_EXIT_LOCK_WAIT" );
+    value.Buffer = buffer;
+    value.MaximumLength = sizeof(buffer);
+    if (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) && value.Length == sizeof(WCHAR))
+        ios_exit_lock_wait = buffer[0] != '0';
+
+    RtlInitUnicodeString( &name, L"MADEIRA_EC_STACK_WALK" );
+    value.Buffer = buffer;
+    value.MaximumLength = sizeof(buffer);
+    if (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) && value.Length == sizeof(WCHAR))
+        ios_ec_stack_walk = buffer[0] == '1';
 
     RtlInitUnicodeString( &name, L"MADEIRA_FUTEX_FASTPATH" );
     value.Buffer = buffer;

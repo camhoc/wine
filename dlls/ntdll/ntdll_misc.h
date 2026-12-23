@@ -121,6 +121,10 @@ static inline void ascii_to_unicode( WCHAR *dst, const char *src, size_t len )
 extern TEB_FLS_DATA *fls_alloc_data(void);
 extern void heap_thread_detach(void);
 extern void heap_init_madeira_policy(void);
+extern BOOL ios_seh_null_call;
+extern BOOL ios_exit_lock_wait;
+extern BOOL ios_ec_stack_walk;
+extern BOOL madeira_report_trace;   /* [report-trace] MADEIRA_REPORT_TRACE=1, heap.c */
 extern void sync_init_madeira_lean(void);
 
 /* register context */

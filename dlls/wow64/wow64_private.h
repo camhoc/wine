@@ -62,6 +62,7 @@ extern ULONG_PTR default_zero_bits;
  *  - cross-process operations use the TARGET process's B, never ours; see
  *    wow_guest_base_for_process().
  */
+extern BOOL madeira_env_not_0( UNICODE_STRING *name, int *cache );   /* syscall.c */
 extern ULONG_PTR wow_guest_base;
 
 /* guest 32-bit address -> host pointer.  NULL stays NULL. */

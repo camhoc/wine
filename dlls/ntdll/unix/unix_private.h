@@ -51,6 +51,7 @@ static const WORD current_machine = IMAGE_FILE_MACHINE_ARMNT;
 static const WORD current_machine = IMAGE_FILE_MACHINE_ARM64;
 #endif
 extern WORD native_machine;
+extern unsigned int ios_described_cpu_count(void);
 extern ULONG cpu_count;
 extern ULONG madeira_peb_cpu_count;  /* ml1122 */
 
@@ -316,6 +317,11 @@ extern ULONG_PTR redirect_arm64ec_rva( void *module, ULONG_PTR rva, const IMAGE_
 extern void start_server( BOOL debug );
 
 extern unsigned int server_call_unlocked( void *req_ptr );
+#ifdef WINE_IOS
+extern int ios_shared_lock_abort_on(void);
+extern void ios_server_section_enter(void);
+extern void ios_server_section_leave(void);
+#endif
 extern void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset );
 extern void server_leave_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset );
 extern unsigned int server_select( const union select_op *select_op, data_size_t size, UINT flags,

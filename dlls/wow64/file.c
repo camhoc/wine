@@ -711,6 +711,23 @@ NTSTATUS WINAPI wow64_NtReadFile( UINT *args )
 }
 
 
+/* The elements of a scatter/gather list are 64-bit wide in a 32-bit program too, but hold guest
+ * addresses: one per 4 KB page of the transfer. */
+static FILE_SEGMENT_ELEMENT *segments_32to64( const FILE_SEGMENT_ELEMENT *segments32, ULONG len )
+{
+    static UNICODE_STRING name = RTL_CONSTANT_STRING( L"MADEIRA_WOW64_SEGMENTS" );
+    static int on = -1;
+    ULONG i, count = len / 0x1000 + !!(len % 0x1000);
+    FILE_SEGMENT_ELEMENT *segments;
+
+    /* env.MADEIRA_WOW64_SEGMENTS = 0: the list is passed on as it is, as before */
+    if (!segments32 || !count || !madeira_env_not_0( &name, &on )) return (FILE_SEGMENT_ELEMENT *)segments32;
+    segments = Wow64AllocateTemp( count * sizeof(*segments) );
+    for (i = 0; i < count; i++) segments[i].Buffer = guest_ptr32( (ULONG)segments32[i].Alignment );
+    return segments;
+}
+
+
 /**********************************************************************
  *           wow64_NtReadFileScatter
  */
@@ -730,7 +747,7 @@ NTSTATUS WINAPI wow64_NtReadFileScatter( UINT *args )
     NTSTATUS status;
 
     status = NtReadFileScatter( handle, event, apc_32to64( apc ), apc_param_32to64( apc, apc_param ),
-                                iosb_32to64( &io, io32 ), segments, len, offset, key );
+                                iosb_32to64( &io, io32 ), segments_32to64( segments, len ), len, offset, key );
     put_iosb( io32, &io );
     return status;
 }
@@ -976,7 +993,7 @@ NTSTATUS WINAPI wow64_NtWriteFileGather( UINT *args )
     NTSTATUS status;
 
     status = NtWriteFileGather( handle, event, apc_32to64( apc ), apc_param_32to64( apc, apc_param ),
-                                iosb_32to64( &io, io32 ), segments, len, offset, key );
+                                iosb_32to64( &io, io32 ), segments_32to64( segments, len ), len, offset, key );
     put_iosb( io32, &io );
     return status;
 }

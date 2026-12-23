@@ -42,6 +42,21 @@ struct activatable_class_data
     DWORD threading_model;
 };
 
+/* madeira [report-trace] (log only, per game): env.MADEIRA_REPORT_TRACE = 1; unset or 0: off */
+static BOOL report_trace_on(void)
+{
+    static LONG on = -1;
+    char value[4];
+
+    if (on < 0)
+    {
+        DWORD err = GetLastError();
+        on = GetEnvironmentVariableA( "MADEIRA_REPORT_TRACE", value, sizeof(value) ) == 1 && value[0] == '1';
+        SetLastError( err );
+    }
+    return on;
+}
+
 static HRESULT get_library_for_classid(const WCHAR *classid, WCHAR **out)
 {
     ACTCTX_SECTION_KEYED_DATA data;
@@ -82,6 +97,28 @@ static HRESULT get_library_for_classid(const WCHAR *classid, WCHAR **out)
             ERR("[dispatcher-queue] %s has no registry key, using coremessaging.dll\n", debugstr_w(classid));
             *out = wcsdup(L"coremessaging.dll");
             return *out ? S_OK : E_OUTOFMEMORY;
+        }
+        /* late-winrt-classes (env.MADEIRA_LATE_WINRT_CLASSES = 1; unset or 0: off): classes that Wine's DLLs have, but
+         * that a prefix made from an older Wine does not list. */
+        {
+            static const struct { const WCHAR *classid, *dll; } late[] =
+            {
+                { L"Windows.ApplicationModel.DataTransfer.DataTransferManager", L"C:\\windows\\system32\\twinapi.appcore.dll" },
+                { L"Windows.Data.Json.JsonArray", L"C:\\windows\\system32\\windows.web.dll" },
+            };
+            unsigned int i;
+
+            len = GetEnvironmentVariableW(L"MADEIRA_LATE_WINRT_CLASSES", on, ARRAY_SIZE(on));
+            if (len && len < ARRAY_SIZE(on) && on[0] == '1')
+            {
+                for (i = 0; i < ARRAY_SIZE(late); i++)
+                    if (!wcsicmp(classid, late[i].classid))
+                    {
+                        ERR("[late-winrt-classes] %s has no registry key, using %s\n", debugstr_w(classid), debugstr_w(late[i].dll));
+                        *out = wcsdup(late[i].dll);
+                        return *out ? S_OK : E_OUTOFMEMORY;
+                    }
+            }
         }
         WARN("Class %s not found in registry\n", debugstr_w(classid));
         return REGDB_E_CLASSNOTREG;
@@ -207,6 +244,14 @@ HRESULT WINAPI DECLSPEC_HOTPATCH RoGetActivationFactory(HSTRING classid, REFIID 
         {
             TRACE("Created interface %p\n", *class_factory);
             module = NULL;
+        }
+        else
+        {
+            /* madeira [winrt-iface] (log only): the class is there, the interface that the program needs is not */
+            static LONG count;
+            if (report_trace_on() && InterlockedIncrement(&count) <= 32)
+                ERR("[winrt-iface] failed: class %s in %s has no interface %s, hr %#lx.\n", debugstr_hstring(classid),
+                    debugstr_w(library), debugstr_guid(iid), hr);
         }
         IActivationFactory_Release(factory);
     }
