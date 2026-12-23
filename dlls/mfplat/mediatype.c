@@ -2996,13 +2996,27 @@ static UINT32 media_type_get_uint32(IMFMediaType *media_type, REFGUID guid)
     return SUCCEEDED(IMFMediaType_GetUINT32(media_type, guid, &value)) ? value : 0;
 }
 
+/* the size argument is optional on Windows: DroidDeck-Proton PR 89 by MaxsTechReview (LGPL-2.1-or-later) */
+/* (wine-null-args) env.MADEIRA_WINE_NULL_ARGS = 1; off by default */
+static BOOL madeira_null_args(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        WCHAR value[4];
+        DWORD len = GetEnvironmentVariableW( L"MADEIRA_WINE_NULL_ARGS", value, ARRAY_SIZE(value) );
+        on = (len == 1 && value[0] == '1');
+    }
+    return on;
+}
+
 /***********************************************************************
  *      MFCreateWaveFormatExFromMFMediaType (mfplat.@)
  */
 HRESULT WINAPI MFCreateWaveFormatExFromMFMediaType(IMFMediaType *mediatype, WAVEFORMATEX **ret_format,
         UINT32 *size, UINT32 flags)
 {
-    UINT32 extra_size = 0, user_size;
+    UINT32 extra_size = 0, user_size, format_size;
     WAVEFORMATEX *format;
     GUID major, subtype, basetype = MFAudioFormat_Base;
     void *user_data;
@@ -3038,6 +3052,7 @@ HRESULT WINAPI MFCreateWaveFormatExFromMFMediaType(IMFMediaType *mediatype, WAVE
     if (flags == MFWaveFormatExConvertFlag_ForceExtensible)
         extra_size = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(*format);
 
+    if (!size && madeira_null_args()) size = &format_size;   /* env.MADEIRA_WINE_NULL_ARGS = 1 */
     *size = sizeof(*format) + user_size + extra_size;
     if (!(format = CoTaskMemAlloc(*size)))
         return E_OUTOFMEMORY;
@@ -3279,12 +3294,14 @@ HRESULT WINAPI MFCreateAMMediaTypeFromMFMediaType(IMFMediaType *media_type, GUID
  */
 HRESULT WINAPI MFCreateMFVideoFormatFromMFMediaType(IMFMediaType *media_type, MFVIDEOFORMAT **video_format, UINT32 *size)
 {
-    UINT32 palette_size = 0, user_data_size = 0;
+    UINT32 palette_size = 0, user_data_size = 0, format_size;
     MFVIDEOFORMAT *format;
     INT32 stride;
     GUID guid;
 
     TRACE("%p, %p, %p.\n", media_type, video_format, size);
+
+    if (!size && madeira_null_args()) size = &format_size;   /* env.MADEIRA_WINE_NULL_ARGS = 1 */
 
     if (SUCCEEDED(IMFMediaType_GetBlobSize(media_type, &MF_MT_PALETTE, &palette_size)))
         *size = offsetof(MFVIDEOFORMAT, surfaceInfo.Palette[palette_size / sizeof(MFPaletteEntry) + 1]);

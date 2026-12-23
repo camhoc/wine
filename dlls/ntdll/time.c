@@ -432,10 +432,23 @@ static inline ULONGLONG qpc_to_ticks( ULONGLONG c )
  * process that never spins never reads it. One line when it first acts:
  *   [qpc-relief] rev=qpc-spin-relief-1 on: N us naps ... */
 #define QPC_RELIEF_RUN_US 300
-struct qpc_relief { DWORD tid, pad; ULONGLONG run_start; };
+/* rev=qpc-spin-relief-2. State of Decay 2 on build 231 (iPhone 17 Pro) had the line above on its
+ * thread 02c8 and still read the clock up to 2.5 M times a second there: one read in about a
+ * hundred came 1 us or more after the one before (the loop also asks something slower now and
+ * then), and each such gap ended the run and bought another 300 us of spinning.
+ * Now the run is the thread's time awake since it last did something longer than
+ * QPC_RELIEF_BREAK_US between two reads, and it counts as a wait while the gaps of 1 us and
+ * more add up to at most 1/4 of it. A nap still comes only straight after a read that was
+ * under 1 us away, and after a longer gap only once QPC_RELIEF_TIGHT such reads have followed,
+ * so code that works and takes the time around each piece of work is not put to sleep.
+ * env.MADEIRA_QPC_SPIN_GAPS = 0 goes back to rev 1: any gap of 1 us ends the run. */
+#define QPC_RELIEF_BREAK_US 50
+#define QPC_RELIEF_TIGHT    16
+struct qpc_relief { DWORD tid, tight; ULONGLONG run_start, work; };
 static struct qpc_relief qpc_relief_tab[256];   /* same tid hash as ios_xp_nt.qpc; a collision only restarts a run */
 static LONG qpc_relief_us = -1;                 /* -1 not read yet, 0 off, else the nap in us */
-static LONG qpc_relief_said;
+static LONG qpc_relief_gaps = 0;                /* MADEIRA_QPC_SPIN_GAPS, read with the switch above; 235: off unless 1 */
+static LONG qpc_relief_said, qpc_relief_naps;
 
 static LONG qpc_relief_read_switch(void)
 {
@@ -453,6 +466,10 @@ static LONG qpc_relief_read_switch(void)
         else if (us && us < 20) us = 20;
         else if (us > 2000) us = 2000;
     }
+    RtlInitUnicodeString( &name, L"MADEIRA_QPC_SPIN_GAPS" );
+    value.Length = 0;
+    if (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) && value.Length == sizeof(WCHAR) && buf[0] == '1')
+        WriteNoFence( &qpc_relief_gaps, 1 );
     InterlockedCompareExchange( &qpc_relief_us, us, -1 );
     return ReadNoFence( &qpc_relief_us );
 }
@@ -463,20 +480,38 @@ static ULONGLONG qpc_relief_step( DWORD tid, ULONGLONG c, ULONGLONG d, ULONGLONG
 {
     struct qpc_relief *r = &qpc_relief_tab[(tid >> 2) & 255];
     LARGE_INTEGER nap;
+    ULONGLONG after;
     LONG us;
 
-    if (r->tid != tid || d >= tick_us) { r->tid = tid; r->run_start = c; return c; }
+    if (r->tid != tid || d >= tick_us * QPC_RELIEF_BREAK_US || (d >= tick_us && !ReadNoFence( &qpc_relief_gaps )))
+    {
+        r->tid = tid; r->run_start = c; r->work = 0; r->tight = 0;
+        return c;
+    }
+    if (d >= tick_us) { r->work += d; r->tight = 0; return c; }
+    r->tight++;
     if (c - r->run_start < tick_us * QPC_RELIEF_RUN_US) return c;
+    if (r->work > (c - r->run_start) / 4) { r->run_start = c; r->work = 0; return c; }   /* busy, not waiting */
+    if (r->work && r->tight < QPC_RELIEF_TIGHT) return c;
+    if (c - r->run_start > tick_us * QPC_RELIEF_RUN_US * 8)   /* an old run must not hide new work */
+    {
+        r->run_start = c - tick_us * QPC_RELIEF_RUN_US * 4;
+        r->work /= 2;
+    }
     us = ReadNoFence( &qpc_relief_us );
     if (us < 0) us = qpc_relief_read_switch();
     if (us <= 0) { r->run_start = c; return c; }   /* off: look again a run later, costs one compare per read */
     if (!InterlockedExchange( &qpc_relief_said, 1 ))
-        ERR( "[qpc-relief] rev=qpc-spin-relief-1 on: %d us naps for a thread that reads the clock in a closed loop "
-             "(first: thread %04x after %u us of reads under 1 us apart; MADEIRA_QPC_SPIN_RELIEF)\n",
-             (int)us, (unsigned int)tid, QPC_RELIEF_RUN_US );
+        ERR( "[qpc-relief] rev=qpc-spin-relief-2 on: %d us naps for a thread that reads the clock in a closed loop "
+             "(first: thread %04x after %u us of reads, slower gaps %s; MADEIRA_QPC_SPIN_RELIEF, MADEIRA_QPC_SPIN_GAPS)\n",
+             (int)us, (unsigned int)tid, QPC_RELIEF_RUN_US, ReadNoFence( &qpc_relief_gaps ) ? "allowed" : "end it" );
+    if (InterlockedIncrement( &qpc_relief_naps ) == 100000)
+        ERR( "[qpc-relief] 100000 naps so far, latest on thread %04x\n", (unsigned int)tid );
     nap.QuadPart = -(LONGLONG)us * 10;
     NtDelayExecution( FALSE, &nap );
-    return qpc_read_cntvct();
+    after = qpc_read_cntvct();
+    r->run_start += after - c;   /* time asleep is not part of the run */
+    return after;
 }
 
 BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter )

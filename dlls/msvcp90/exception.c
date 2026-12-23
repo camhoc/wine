@@ -1643,3 +1643,26 @@ void init_exception(void *base)
     INIT_CXX_TYPE(failure, base);
     INIT_CXX_TYPE(range_error, base);
 }
+
+/* msvcp-exit-thunks. Idea from BCD 0.1.1024 (build/wine12/ec_crt.py), Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see
+ * LICENSE-BCD.md; written for Madeira 2026-12-23. The compiler turns struct copies and builtins into memcpy, memmove and memset
+ * calls, and SEH frames into a __C_specific_handler reference, after it has collected the ARM64EC call edges. The import stub is
+ * then linked with the image base as its exit thunk, so a game that ships its own x64 vcruntime140.dll makes the call jump to the
+ * file header. Naming the functions here makes the compiler emit the thunks. Never called.
+ * Only the second copies (msvcp*-optin.dll, build/wine-pe/build-optin-dlls.sh) are built with MADEIRA_MSVCP_EXIT_THUNKS; the
+ * DLLs every game gets are unchanged. */
+#if defined(__arm64ec__) && defined(__clang__) && defined(MADEIRA_MSVCP_EXIT_THUNKS)
+#if _MSVCP_VER >= 100
+extern EXCEPTION_DISPOSITION __cdecl __C_specific_handler( EXCEPTION_RECORD*, void*, CONTEXT*, struct _DISPATCHER_CONTEXT* );
+#endif
+__attribute__((used, noinline, no_builtin("memcpy", "memmove", "memset")))
+static void msvcp_exit_thunk_anchor( void *dst, const void *src, int val, size_t len )
+{
+    memcpy( dst, src, len );
+    memmove( dst, src, len );
+    memset( dst, val, len );
+#if _MSVCP_VER >= 100
+    __C_specific_handler( dst, dst, dst, dst );
+#endif
+}
+#endif

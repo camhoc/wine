@@ -41,6 +41,11 @@
  * treatment: index < 64 is read from TEB->TlsSlots in x64, the rest goes to
  * the EC function.
  *
+ * madeira [tls-x64] v2 (camhawk, Dec 22 2026), same switch: kernel32's own TlsGetValue entry
+ * goes to that routine too, and GetCurrentThreadId of kernel32 and kernelbase is answered in
+ * x64. v1 only patched kernelbase, while most games import both from kernel32, whose
+ * TlsGetValue is a `jmp [rip+x]` straight to the EC function (v1's log line said "NOT covered").
+ *
  * Installed once, from load_arm64ec_module() after arm64ec_process_init():
  * the emulator is up and no x64 code has run yet. Any FFS whose bytes are not
  * the linker's pattern (someone hooked it already) is left alone.
@@ -138,10 +143,18 @@ static const BYTE tls_get_x64[] =
 };
 #define TLS_GET_SLOT 0x23
 
+/* GetCurrentThreadId, complete in x64. */
+static const BYTE get_tid_x64[] =
+{
+    0x65,0x8b,0x04,0x25,0x48,0x00,0x00,0x00,  /* mov eax, gs:[48h]  (TEB ClientId.UniqueThread) */
+    0xc3,                                     /* ret */
+};
+
 /* Byte counts checked against an assembler listing (clang -c, llvm-objdump). */
 C_ASSERT( sizeof(cs_enter_x64) == 0x44 && CS_ENTER_SLOT + 8 == sizeof(cs_enter_x64) );
 C_ASSERT( sizeof(cs_leave_x64) == 0x4a && CS_LEAVE_SLOW_SLOT + 8 == sizeof(cs_leave_x64) );
 C_ASSERT( sizeof(cs_tryenter_x64) == 0x3f );
+C_ASSERT( sizeof(get_tid_x64) == 0x09 );
 C_ASSERT( sizeof(tls_get_x64) == 0x2b && TLS_GET_SLOT + 8 == sizeof(tls_get_x64) );
 
 /* Read once at startup. Unset means `dflt`; "1" on, anything else off. */
@@ -243,6 +256,44 @@ static BOOL x64_fp_redirect( BYTE *ffs, const void *stub )
     return TRUE;
 }
 
+/* An export's own address, no forwarders. RtlFindExportedRoutineByName answers with the EC
+ * function here, never with the x64 entry (v1 looked at kernel32 that way and could not see it). */
+static BYTE *x64_fp_raw_export( HMODULE module, const char *name )
+{
+    const IMAGE_EXPORT_DIRECTORY *exp;
+    const DWORD *functions;
+    const BYTE *p;
+    ULONG size;
+    int ordinal;
+
+    if (!module) return NULL;
+    if (!(exp = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_EXPORT, &size ))) return NULL;
+    ordinal = find_name_in_exports( module, exp, name );
+    if (ordinal < 0 || ordinal >= exp->NumberOfFunctions) return NULL;
+    functions = (const DWORD *)((const BYTE *)module + exp->AddressOfFunctions);
+    if (!functions[ordinal]) return NULL;
+    p = (const BYTE *)module + functions[ordinal];
+    if (p >= (const BYTE *)exp && p < (const BYTE *)exp + size) return NULL;
+    return (BYTE *)p;
+}
+
+/* kernel32's x64 entry for an export it takes from kernelbase: `jmp [rip+x]` in a 16-byte slot
+ * (after an 8-byte `lea rsp,[rsp+0]` with MADEIRA_ARM64X_HOTPATCH_THUNKS). Returns the entry if
+ * the 14 bytes that x64_fp_redirect writes are this thunk and its own padding, else NULL. */
+static BYTE *x64_fp_find_thunk( HMODULE module, const char *name )
+{
+    static const BYTE hotpatch[8] = { 0x48,0x8d,0xa4,0x24,0,0,0,0 };
+    BYTE *p;
+    unsigned int i;
+
+    if (!(p = x64_fp_raw_export( module, name ))) return NULL;
+    if (((ULONG_PTR)p & 15) || !x64_fp_in_section( module, p, ".text" )) return NULL;
+    if (!memcmp( p, hotpatch, sizeof(hotpatch) )) return p[8] == 0xff && p[9] == 0x25 ? p : NULL;
+    if (p[0] != 0xff || p[1] != 0x25) return NULL;
+    for (i = 6; i < X64_FFS_SIZE; i++) if (p[i] && p[i] != 0xcc) return NULL;
+    return p;
+}
+
 /* `slot`: offset of the 8-byte address after a `jmp [rip]`. */
 static void x64_fp_fill_slot( BYTE *stub, unsigned int slot, void *target )
 {
@@ -256,8 +307,8 @@ static void madeira_x64_fastpath_install(void)
      * released inside the x64 JIT code instead of a round trip into native ntdll (~100 cycles each,
      * millions of calls a second in Dark Souls III); contention still goes to Wine's code. Read when a 64-bit program starts. */
     BOOL cs = flag( L"MADEIRA_CS_X64", false );
-    /* x64 fast path for TlsGetValue (kernelbase). Default off (experimental). 1: a TLS
-     * index below 64 is read in the x64 JIT code, without a round trip into native code. Read when a 64-bit program starts. */
+    /* x64 fast path for TlsGetValue and GetCurrentThreadId (kernel32 and kernelbase). Default off (experimental). 1: a TLS
+     * index below 64 and the thread's own number are read in the x64 JIT code, without a round trip into native code. Read when a 64-bit program starts. */
     BOOL tls = flag( L"MADEIRA_TLS_X64", false );
     BYTE *enter_ffs = NULL, *leave_ffs = NULL, *try_ffs = NULL, *unwait_ffs = NULL, *tls_ffs = NULL;
     void *enter_ec = NULL, *leave_ec = NULL, *try_ec = NULL, *unwait_ec = NULL, *tls_ec = NULL;
@@ -312,6 +363,7 @@ static void madeira_x64_fastpath_install(void)
     memcpy( page + 0x100, cs_tryenter_x64, sizeof(cs_tryenter_x64) );
     memcpy( page + 0x180, tls_get_x64, sizeof(tls_get_x64) );
     x64_fp_fill_slot( page + 0x180, TLS_GET_SLOT, tls_ec );
+    memcpy( page + 0x1c0, get_tid_x64, sizeof(get_tid_x64) );
     NtProtectVirtualMemory( GetCurrentProcess(), (void **)&page, &size, PAGE_EXECUTE_READ, &old );
     NtFlushInstructionCache( GetCurrentProcess(), page, size );
 
@@ -329,14 +381,15 @@ static void madeira_x64_fastpath_install(void)
     if (tls)
     {
         BOOL ok = x64_fp_redirect( tls_ffs, page + 0x180 );
-        void *k32_thunk_target = NULL;
-        BYTE *k32 = NULL;
+        void *k32_thunk_target = NULL, *tid_ec;
+        BYTE *k32 = NULL, *k32_tls, *k32_tid, *kb_tid;
+        BOOL k32_ok, tid_ok, kb_tid_ok;
 
         /* kernel32's TlsGetValue is an x64 `jmp [rip+x]` through its import of kernelbase's; it only
          * reaches the stub if that slot holds kernelbase's x64 entry. Report which. */
         RtlInitUnicodeString( &us, L"kernel32.dll" );
         LdrGetDllHandle( NULL, 0, &us, &kernel32 );
-        if (kernel32 && (k32 = RtlFindExportedRoutineByName( kernel32, "TlsGetValue" )) &&
+        if ((k32 = x64_fp_raw_export( kernel32, "TlsGetValue" )) &&
             k32[0] == 0x48 && k32[1] == 0x8d && k32[2] == 0xa4 && k32[3] == 0x24 && k32[8] == 0xff)
             k32 += 8;  /* [arm64x-hotpatch-thunks] hotpatch prologue */
         if (k32 && k32[0] == 0xff && k32[1] == 0x25)
@@ -345,8 +398,14 @@ static void madeira_x64_fastpath_install(void)
             memcpy( &rel, k32 + 2, sizeof(rel) );
             k32_thunk_target = *(void **)(k32 + 6 + rel);
         }
-        ERR( "[tls-x64] v1 %s TlsGetValue=%p->%p (ec %p); kernel32 thunk -> %p (%s)\n",
-             ok ? "installed" : "FAILED", tls_ffs, page + 0x180, tls_ec, k32_thunk_target,
-             k32_thunk_target == tls_ffs ? "covered" : "NOT covered: kernel32 callers keep the EC round trip" );
+        /* v2: kernel32's entry itself, and GetCurrentThreadId. Each one stands alone: an entry with
+         * other bytes (hooked, or another linker) keeps the EC round trip. */
+        k32_ok = (k32_tls = x64_fp_find_thunk( kernel32, "TlsGetValue" )) && x64_fp_redirect( k32_tls, page + 0x180 );
+        tid_ok = (k32_tid = x64_fp_find_ffs( kernel32, "GetCurrentThreadId", &tid_ec )) && x64_fp_redirect( k32_tid, page + 0x1c0 );
+        kb_tid_ok = (kb_tid = x64_fp_find_ffs( kernelbase, "GetCurrentThreadId", &tid_ec )) && x64_fp_redirect( kb_tid, page + 0x1c0 );
+        ERR( "[tls-x64] v2 %s TlsGetValue=%p->%p (ec %p); kernel32 TlsGetValue=%p (import %p) %s; GetCurrentThreadId kernel32=%p %s kernelbase=%p %s\n",
+             ok ? "installed" : "FAILED", tls_ffs, page + 0x180, tls_ec, k32_tls, k32_thunk_target,
+             k32_ok ? "covered" : k32_thunk_target == tls_ffs ? "covered through its import" : "NOT covered",
+             k32_tid, tid_ok ? "covered" : "NOT covered", kb_tid, kb_tid_ok ? "covered" : "NOT covered" );
     }
 }

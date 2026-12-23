@@ -524,6 +524,7 @@ static int event_sync_signal( struct object *obj, unsigned int access, int signa
                 madeira_cell_xchg_state( cell, MADEIRA_CELL_DISABLED );
             else if (signal)
             {
+                __atomic_add_fetch( &cell->sets, 1, __ATOMIC_SEQ_CST );
                 if (__atomic_load_n( &cell->waiters, __ATOMIC_SEQ_CST ))
                     madeira_fast_wake( madeira_cell_futex( cell ), event->manual );
                 wake_up( &event->obj, !event->manual );

@@ -2237,3 +2237,77 @@ HRESULT WINAPI D3DXSHProjectCubeMap(unsigned int order, IDirect3DCubeTexture9 *t
     free(temp);
     return D3D_OK;
 }
+
+/* madeira d3dx9-volume-resource: Wine lists these four as stubs, and the first call ends the program ("unimplemented
+ * function"); GTA IV makes one. The resource is loaded and handed to D3DXCreateVolumeTextureFromFileInMemoryEx, as
+ * D3DXCreateTextureFromResourceEx does for 2D textures. The Ex pair is ported from madeira-bcd 0.1.1024 (Copyright 2026
+ * thebcd69, GPL-3.0-only with section 7 terms); modified: the switch, and the two short forms. */
+static BOOL volume_resource_enabled(void)
+{
+    char v[8];
+
+    /* 1: the four calls load the resource; unset or anything else: they fail */
+    return GetEnvironmentVariableA("MADEIRA_D3DX9_VOLUME_RESOURCE", v, sizeof(v)) == 1 && v[0] == '1';
+}
+
+HRESULT WINAPI D3DXCreateVolumeTextureFromResourceExW(struct IDirect3DDevice9 *device, HMODULE srcmodule,
+        const WCHAR *resource, UINT width, UINT height, UINT depth, UINT miplevels, DWORD usage,
+        D3DFORMAT format, D3DPOOL pool, DWORD filter, DWORD mipfilter, D3DCOLOR colorkey,
+        D3DXIMAGE_INFO *srcinfo, PALETTEENTRY *palette, struct IDirect3DVolumeTexture9 **volume_texture)
+{
+    HRSRC resinfo;
+    void *buffer;
+    DWORD size;
+
+    TRACE("device %p, srcmodule %p, resource %s, volume_texture %p.\n", device, srcmodule,
+            debugstr_w(resource), volume_texture);
+
+    if (!device || !volume_texture)
+        return D3DERR_INVALIDCALL;
+    if (!volume_resource_enabled())
+        return D3DERR_NOTAVAILABLE;
+    if (!(resinfo = FindResourceW(srcmodule, resource, (const WCHAR *)RT_RCDATA)))
+        return D3DXERR_INVALIDDATA;
+    if (FAILED(load_resource_into_memory(srcmodule, resinfo, &buffer, &size)))
+        return D3DXERR_INVALIDDATA;
+    return D3DXCreateVolumeTextureFromFileInMemoryEx(device, buffer, size, width, height, depth, miplevels,
+            usage, format, pool, filter, mipfilter, colorkey, srcinfo, palette, volume_texture);
+}
+
+HRESULT WINAPI D3DXCreateVolumeTextureFromResourceExA(struct IDirect3DDevice9 *device, HMODULE srcmodule,
+        const char *resource, UINT width, UINT height, UINT depth, UINT miplevels, DWORD usage,
+        D3DFORMAT format, D3DPOOL pool, DWORD filter, DWORD mipfilter, D3DCOLOR colorkey,
+        D3DXIMAGE_INFO *srcinfo, PALETTEENTRY *palette, struct IDirect3DVolumeTexture9 **volume_texture)
+{
+    HRSRC resinfo;
+    void *buffer;
+    DWORD size;
+
+    TRACE("device %p, srcmodule %p, resource %s, volume_texture %p.\n", device, srcmodule,
+            debugstr_a(resource), volume_texture);
+
+    if (!device || !volume_texture)
+        return D3DERR_INVALIDCALL;
+    if (!volume_resource_enabled())
+        return D3DERR_NOTAVAILABLE;
+    if (!(resinfo = FindResourceA(srcmodule, resource, (const char *)RT_RCDATA)))
+        return D3DXERR_INVALIDDATA;
+    if (FAILED(load_resource_into_memory(srcmodule, resinfo, &buffer, &size)))
+        return D3DXERR_INVALIDDATA;
+    return D3DXCreateVolumeTextureFromFileInMemoryEx(device, buffer, size, width, height, depth, miplevels,
+            usage, format, pool, filter, mipfilter, colorkey, srcinfo, palette, volume_texture);
+}
+
+HRESULT WINAPI D3DXCreateVolumeTextureFromResourceW(struct IDirect3DDevice9 *device, HMODULE srcmodule,
+        const WCHAR *resource, struct IDirect3DVolumeTexture9 **volume_texture)
+{
+    return D3DXCreateVolumeTextureFromResourceExW(device, srcmodule, resource, D3DX_DEFAULT, D3DX_DEFAULT, D3DX_DEFAULT,
+            D3DX_DEFAULT, 0, D3DFMT_UNKNOWN, D3DPOOL_MANAGED, D3DX_DEFAULT, D3DX_DEFAULT, 0, NULL, NULL, volume_texture);
+}
+
+HRESULT WINAPI D3DXCreateVolumeTextureFromResourceA(struct IDirect3DDevice9 *device, HMODULE srcmodule,
+        const char *resource, struct IDirect3DVolumeTexture9 **volume_texture)
+{
+    return D3DXCreateVolumeTextureFromResourceExA(device, srcmodule, resource, D3DX_DEFAULT, D3DX_DEFAULT, D3DX_DEFAULT,
+            D3DX_DEFAULT, 0, D3DFMT_UNKNOWN, D3DPOOL_MANAGED, D3DX_DEFAULT, D3DX_DEFAULT, 0, NULL, NULL, volume_texture);
+}

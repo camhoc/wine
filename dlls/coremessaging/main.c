@@ -120,6 +120,7 @@ struct dispatcher_queue_controller
 {
     IDispatcherQueueController IDispatcherQueueController_iface;
     LONG ref;
+    IDispatcherQueue *queue;    /* dispatcher-queue fix only; NULL with the switch off */
 };
 
 static inline struct dispatcher_queue_controller *impl_from_IDispatcherQueueController( IDispatcherQueueController *iface )
@@ -163,7 +164,11 @@ static ULONG WINAPI dispatcher_queue_controller_Release( IDispatcherQueueControl
 
     TRACE( "iface %p decreasing ref to %lu.\n", iface, ref );
 
-    if (!ref) free( impl );
+    if (!ref)
+    {
+        if (impl->queue) IDispatcherQueue_Release( impl->queue );
+        free( impl );
+    }
     return ref;
 }
 
@@ -187,6 +192,15 @@ static HRESULT WINAPI dispatcher_queue_controller_GetTrustLevel( IDispatcherQueu
 
 static HRESULT WINAPI dispatcher_queue_controller_get_DispatcherQueue( IDispatcherQueueController *iface, IDispatcherQueue **value )
 {
+    struct dispatcher_queue_controller *impl = impl_from_IDispatcherQueueController( iface );
+
+    if (impl->queue)   /* dispatcher-queue fix (env.MADEIRA_DISPATCHER_QUEUE = 1) */
+    {
+        if (!value) return E_POINTER;
+        *value = impl->queue;
+        IDispatcherQueue_AddRef( *value );
+        return S_OK;
+    }
     FIXME( "iface %p, value %p stub!\n", iface, value );
     return E_NOTIMPL;
 }
@@ -225,6 +239,12 @@ DEFINE_IINSPECTABLE( dispatcher_queue_controller_statics, IDispatcherQueueContro
 
 static HRESULT WINAPI dispatcher_queue_controller_statics_CreateOnDedicatedThread( IDispatcherQueueControllerStatics *iface, IDispatcherQueueController **result )
 {
+    if (dispatcher_queue_enabled())   /* dispatcher-queue fix */
+    {
+        DispatcherQueueOptions options = { sizeof(options), DQTYPE_THREAD_DEDICATED, DQTAT_COM_NONE };
+        if (!result) return E_POINTER;
+        return CreateDispatcherQueueController( options, (PDISPATCHERQUEUECONTROLLER *)result );
+    }
     FIXME( "iface %p, result %p stub!\n", iface, result );
     return E_NOTIMPL;
 }
@@ -261,6 +281,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
 
     if (!wcscmp( name, RuntimeClass_Windows_System_DispatcherQueueController ))
         IActivationFactory_QueryInterface( dispatcher_queue_controller_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( name, RuntimeClass_Windows_System_DispatcherQueue ) && dispatcher_queue_enabled())
+        IActivationFactory_QueryInterface( dispatcher_queue_factory, &IID_IActivationFactory, (void **)factory );
 
     if (*factory) return S_OK;
     return CLASS_E_CLASSNOTAVAILABLE;
@@ -280,6 +302,16 @@ HRESULT WINAPI CreateDispatcherQueueController( DispatcherQueueOptions options, 
 
     impl->IDispatcherQueueController_iface.lpVtbl = &dispatcher_queue_controller_vtbl;
     impl->ref = 1;
+
+    if (dispatcher_queue_enabled())   /* dispatcher-queue fix: the controller gets a real queue */
+    {
+        HRESULT hr = dispatcher_queue_create( options.threadType == DQTYPE_THREAD_DEDICATED, &impl->queue );
+        if (FAILED(hr))
+        {
+            free( impl );
+            return hr;
+        }
+    }
 
     *queue_controller = &impl->IDispatcherQueueController_iface;
     TRACE( "created IDispatcherQueueController %p.\n", *queue_controller );

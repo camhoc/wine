@@ -957,6 +957,12 @@ static void process_killed( struct process *process )
     release_job_process( process );
     start_sigkill_timer( process );
     signal_sync( process->sync );
+#ifdef WINE_IOS
+    {
+        extern void ios_alert_process_killed( void *peb, int status );
+        ios_alert_process_killed( (void *)(uintptr_t)process->peb, process->exit_code );
+    }
+#endif
 }
 
 /* add a thread to a process running threads list */
@@ -1474,8 +1480,9 @@ DECL_HANDLER(init_process_done)
      * never parks it (server_init_process_done always runs it), so it never
      * posts a start context whatever this reply says.  Clear its start wait
      * (only ever set for WoW64 processes), and make a context an earlier reader
-     * left PENDING refreshable (thread.c). */
-    if (current->ios_start_pending)
+     * left PENDING refreshable (thread.c).  Not with MADEIRA_CREATE_SUSPENDED=1,
+     * where it parks and posts it. */
+    if (current->ios_start_pending && !(reply->suspend && ios_srv_create_suspended_on()))
     {
         extern void ios_start_wait_cleared( struct thread *thread );
         current->ios_start_pending = 0;

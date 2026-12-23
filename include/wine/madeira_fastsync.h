@@ -134,7 +134,7 @@ struct madeira_sync_cell
     unsigned int manual;       /* 1 = manual-reset event                         */
     unsigned int kind;         /* MADEIRA_CELL_KIND_*                            */
     unsigned int smax;         /* semaphore maximum count, immutable             */
-    unsigned int reserved;     /* keeps the cell at 32 bytes, two per cache line */
+    unsigned int sets;         /* counts the sets of an event; cell stays 32 bytes */
 };
 
 /* The kind, read without synchronisation on purpose: it is written before the

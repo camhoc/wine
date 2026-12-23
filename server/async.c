@@ -344,6 +344,14 @@ void free_async_queue( struct async_queue *queue )
     }
 }
 
+/* the object replaced its fd after the async was created */
+void async_set_fd( struct async *async, struct fd *fd )
+{
+    grab_object( fd );
+    release_object( async->fd );
+    async->fd = fd;
+}
+
 void queue_async( struct async_queue *queue, struct async *async )
 {
     /* fd will be set to NULL in free_async_queue when fd is destroyed */

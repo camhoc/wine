@@ -69,8 +69,21 @@ static HRESULT get_library_for_classid(const WCHAR *classid, WCHAR **out)
         return REGDB_E_READREGDB;
     if (RegOpenKeyExW(hkey_root, classid, 0, KEY_READ, &hkey_class))
     {
-        WARN("Class %s not found in registry\n", debugstr_w(classid));
+        WCHAR on[8];
+        DWORD len;
+
         RegCloseKey(hkey_root);
+        /* Madeira fix dispatcher-queue (env.MADEIRA_DISPATCHER_QUEUE = 1): the prefix template
+         * predates coremessaging's Windows.System.DispatcherQueue class, and prefixes that already
+         * exist are never re-seeded, so the class has no registry key. Point it at coremessaging. */
+        len = GetEnvironmentVariableW(L"MADEIRA_DISPATCHER_QUEUE", on, ARRAY_SIZE(on));
+        if (len && len < ARRAY_SIZE(on) && on[0] == '1' && !wcscmp(classid, L"Windows.System.DispatcherQueue"))
+        {
+            ERR("[dispatcher-queue] %s has no registry key, using coremessaging.dll\n", debugstr_w(classid));
+            *out = wcsdup(L"coremessaging.dll");
+            return *out ? S_OK : E_OUTOFMEMORY;
+        }
+        WARN("Class %s not found in registry\n", debugstr_w(classid));
         return REGDB_E_CLASSNOTREG;
     }
     RegCloseKey(hkey_root);

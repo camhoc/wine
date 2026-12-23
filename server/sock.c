@@ -3223,6 +3223,17 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
             int bound = sock->bound;
 
             drop_kernel_binding( sock, unix_fd );
+            /* The request in progress still pointed at the fd just replaced; its completion then went
+             * through freed memory, in the server that runs inside the app. MADEIRA_CONNECT_RETRY_FD=0 = old. */
+            {
+                static int on = -1;
+                if (on < 0)
+                {
+                    const char *e = getenv( "MADEIRA_CONNECT_RETRY_FD" );
+                    on = !(e && e[0] == '0');
+                }
+                if (on) async_set_fd( async, sock->fd );
+            }
             if (!bound) sock->dropped_addr_len = 0;
             if ((unix_fd = get_unix_fd( sock->fd )) == -1) return;
             if (!restore_kernel_binding( sock, unix_fd )) return;

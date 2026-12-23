@@ -396,6 +396,20 @@ HRESULT WINAPI CorGetSvc(void *unk)
     return E_NOTIMPL;
 }
 
+/* pVersion may be NULL: Wine 36d9521 by Esme Povirk (Wine bug 60518) */
+/* (wine-null-args) env.MADEIRA_WINE_NULL_ARGS = 1; off by default */
+static BOOL madeira_null_args(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        WCHAR value[4];
+        DWORD len = GetEnvironmentVariableW( L"MADEIRA_WINE_NULL_ARGS", value, ARRAY_SIZE(value) );
+        on = (len == 1 && value[0] == '1');
+    }
+    return on;
+}
+
 HRESULT WINAPI GetRequestedRuntimeInfo(LPCWSTR pExe, LPCWSTR pwszVersion, LPCWSTR pConfigurationFile,
     DWORD startupFlags, DWORD runtimeInfoFlags, LPWSTR pDirectory, DWORD dwDirectory, DWORD *dwDirectoryLength,
     LPWSTR pVersion, DWORD cchBuffer, DWORD *dwlength)
@@ -421,7 +435,7 @@ HRESULT WINAPI GetRequestedRuntimeInfo(LPCWSTR pExe, LPCWSTR pwszVersion, LPCWST
 
         if (SUCCEEDED(ret))
         {
-            if(pwszVersion)
+            if(pwszVersion && (pVersion || !madeira_null_args()))
                 pVersion[0] = pwszVersion[0];
 
             *dwDirectoryLength = dwDirectory;

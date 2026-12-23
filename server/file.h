@@ -257,6 +257,7 @@ extern void free_async_queue( struct async_queue *queue );
 extern struct async *create_async( struct fd *fd, struct thread *thread, const struct async_data *data, struct iosb *iosb );
 extern struct async *create_request_async( struct fd *fd, const struct async_data *data, int is_system );
 extern obj_handle_t async_handoff( struct async *async, data_size_t *result, int force_blocking );
+extern void async_set_fd( struct async *async, struct fd *fd );
 extern void queue_async( struct async_queue *queue, struct async *async );
 extern void async_set_timeout( struct async *async, timeout_t timeout, unsigned int status );
 extern void async_set_result( struct object *obj, unsigned int status, apc_param_t total );

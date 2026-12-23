@@ -1670,6 +1670,7 @@ static enum madeira_fast_result madeira_fast_event_op( HANDLE handle, int set, L
 
     /* a reset releases nobody, so it is complete here, server included */
     if (!set) return MADEIRA_FAST_DONE;
+    __atomic_add_fetch( &cell->sets, 1, __ATOMIC_SEQ_CST );   /* before the wake below */
 
     if (__atomic_load_n( &cell->waiters, __ATOMIC_SEQ_CST ))
         madeira_fast_wake( madeira_cell_futex( cell ), manual );
@@ -1715,6 +1716,21 @@ static inline int madeira_peek_cell( struct madeira_sync_cell *cell, unsigned in
  * STATUS_NOT_IMPLEMENTED for "fall through to server_wait", in which case
  * *fallback is the timeout to use from here (a relative timeout less what was
  * spent here, so the total wait is unchanged). */
+/* [fast-event-release] env.MADEIRA_FAST_EVENT_RELEASE = 1 (default 0): SetEvent on a manual-reset event
+ * releases every thread waiting on it at that moment, as on Windows, even when ResetEvent follows at
+ * once. A fast waiter only looks at the state again after it wakes, reads "reset", and sleeps on: with
+ * no time limit and no later SetEvent it never returns. Off by default: every event wait passes here. */
+static int madeira_fast_release_on(void)
+{
+    static int on = -1;
+    if (__builtin_expect( on < 0, 0 ))
+    {
+        const char *e = getenv( "MADEIRA_FAST_EVENT_RELEASE" );
+        on = e && e[0] == '1';
+    }
+    return on;
+}
+
 static NTSTATUS madeira_fast_wait( HANDLE handle, const LARGE_INTEGER *timeout,
                                    const LARGE_INTEGER **fallback, LARGE_INTEGER *store )
 {
@@ -1722,6 +1738,7 @@ static NTSTATUS madeira_fast_wait( HANDLE handle, const LARGE_INTEGER *timeout,
     unsigned int manual = 0, gen = 0, kind = 0;
     unsigned long long t0, spent = 0, budget_ns;
     int i, st, rounds;
+    unsigned int sets;
 
     *fallback = timeout;
     if (!madeira_fastsync_enabled())
@@ -1737,6 +1754,7 @@ static NTSTATUS madeira_fast_wait( HANDLE handle, const LARGE_INTEGER *timeout,
     if (!(cell = madeira_fast_lookup( handle, SYNCHRONIZE, &manual, &gen, &kind )))
         return STATUS_NOT_IMPLEMENTED;
 
+    sets = __atomic_load_n( &cell->sets, __ATOMIC_SEQ_CST );
     if (madeira_fast_try( cell, manual, gen, kind )) return STATUS_SUCCESS;
 
     /* A zero timeout is a state query; only the RESET answer may be given
@@ -1789,6 +1807,10 @@ static NTSTATUS madeira_fast_wait( HANDLE handle, const LARGE_INTEGER *timeout,
     t0 = madeira_now_ns();
     for (rounds = 0; rounds < 64; rounds++)
     {
+        /* a manual-reset event that was set releases us even if it was reset since */
+        if (manual && madeira_fast_release_on() &&
+            __atomic_load_n( &cell->sets, __ATOMIC_SEQ_CST ) != sets && madeira_cell_alive( cell, gen ))
+            return STATUS_SUCCESS;
         spent = madeira_now_ns() - t0;
         if (spent >= budget_ns) break;
 
@@ -1821,6 +1843,10 @@ static NTSTATUS madeira_fast_wait( HANDLE handle, const LARGE_INTEGER *timeout,
         else if (st != MADEIRA_CELL_RESET && st != MADEIRA_CELL_SET) break;
         if (madeira_fast_try( cell, manual, gen, kind )) return STATUS_SUCCESS;
     }
+
+    if (manual && madeira_fast_release_on() &&
+        __atomic_load_n( &cell->sets, __ATOMIC_SEQ_CST ) != sets && madeira_cell_alive( cell, gen ))
+        return STATUS_SUCCESS;
 
     if (timeout && timeout->QuadPart < 0)
     {
@@ -5031,7 +5057,71 @@ static struct
     const void *addr;   /* wait-on-address cookie; NULL = not currently parked */
     ULONGLONG since;    /* NtQuerySystemTime at park entry */
     int inf;            /* 1 = INFINITE wait */
+    void *peb;          /* the parked thread's process */
 } ios_alert_waiters[IOS_ALERT_WAITER_MAX];
+
+/* [alert-kill-wake] env.MADEIRA_ALERT_KILL_WAKE = 1 (default 0). Processes the server has ended: no
+ * signal can reach a thread parked in NtWaitForAlertByThreadId (SRW locks, condition variables,
+ * WaitOnAddress), so the server wakes it and it ends itself. Without this the ended program keeps its
+ * JIT pool range and socket slot (its cleanup waits for the last thread), and if it was the game,
+ * whose first thread slept like this, the app keeps it "running". Off by default: it runs on the
+ * path of every such sleep, and no player log has been tied to it yet. */
+#define IOS_KILLED_PEB_MAX 64
+static int ios_alert_kill_wake_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_ALERT_KILL_WAKE" );
+        on = e && e[0] == '1';
+    }
+    return on;
+}
+static struct { void *peb; int status; } ios_killed_pebs[IOS_KILLED_PEB_MAX];
+static LONG ios_killed_peb_next;
+
+void ios_alert_process_killed( void *peb, int status )   /* on the wineserver's thread */
+{
+    int i, woken = 0;
+
+    if (!peb || !ios_alert_kill_wake_on()) return;
+    i = (unsigned int)(InterlockedIncrement( &ios_killed_peb_next ) - 1) % IOS_KILLED_PEB_MAX;
+    ios_killed_pebs[i].status = status;
+    __atomic_store_n( &ios_killed_pebs[i].peb, peb, __ATOMIC_SEQ_CST );
+    __sync_synchronize();
+    for (i = 0; i < IOS_ALERT_WAITER_MAX; i++)
+        if (ios_alert_waiters[i].addr && ios_alert_waiters[i].peb == peb)
+        {
+            NtAlertThreadByThreadId( ios_alert_waiters[i].tid );
+            woken++;
+        }
+    if (woken) dprintf( 2, "[alert-kill-wake] peb=%p ended (status 0x%x): woke %d parked thread(s)\n",
+                        peb, (unsigned)status, woken );
+}
+
+/* a new process starts with this PEB: an address of an ended one is used again */
+void ios_alert_process_started( void *peb )
+{
+    int i;
+
+    for (i = 0; i < IOS_KILLED_PEB_MAX; i++)
+        if (__atomic_load_n( &ios_killed_pebs[i].peb, __ATOMIC_ACQUIRE ) == peb)
+            __atomic_store_n( &ios_killed_pebs[i].peb, NULL, __ATOMIC_SEQ_CST );
+}
+
+static void ios_alert_exit_if_killed( void *peb, int slot )
+{
+    int i;
+
+    if (!ios_alert_kill_wake_on()) return;
+    __sync_synchronize();
+    for (i = 0; i < IOS_KILLED_PEB_MAX; i++)
+        if (__atomic_load_n( &ios_killed_pebs[i].peb, __ATOMIC_ACQUIRE ) == peb)
+        {
+            if (slot >= 0) { ios_alert_waiters[slot].addr = NULL; ios_alert_waiters[slot].tid = NULL; }
+            abort_thread( ios_killed_pebs[i].status );
+        }
+}
 
 static int ios_alert_waiter_slot( void *tid )
 {
@@ -5524,6 +5614,7 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
             NtQuerySystemTime( &ios_wnow );
             ios_alert_waiters[ios_wslot].since = ios_wnow.QuadPart;
             ios_alert_waiters[ios_wslot].inf = !timeout;
+            ios_alert_waiters[ios_wslot].peb = NtCurrentTeb()->Peb;
             ios_alert_waiters[ios_wslot].addr = address ? address : (const void *)0x1;
         }
 
@@ -5550,6 +5641,7 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
         if (ios_rc && (ULONG_PTR)address > 0x10000 && (ULONG_PTR)address < 0x8000000000ULL)
             ios_snap_ok = ios_alert_waiter_read( &ios_snap, ios_al, sizeof(ios_snap) );
 
+        ios_alert_exit_if_killed( NtCurrentTeb()->Peb, ios_wslot );
         while (!InterlockedExchange( futex, 0 ))
         {
             unsigned long long ios_woke;
@@ -5578,6 +5670,7 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
             }
             else
                 ret = futex_wait( futex, 0, NULL );
+            ios_alert_exit_if_killed( NtCurrentTeb()->Peb, ios_wslot );
             ios_woke = mach_absolute_time();   /* ml1122 */
             if (*(volatile LONG *)futex)
             {

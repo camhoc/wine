@@ -42,6 +42,11 @@
 
 HRESULT async_action_create( IUnknown *invoker, async_operation_callback callback, IAsyncAction **out );
 
+/* dispatcher_queue.c, Madeira fix dispatcher-queue (env.MADEIRA_DISPATCHER_QUEUE = 1) */
+BOOL dispatcher_queue_enabled(void);
+HRESULT dispatcher_queue_create( BOOL dedicated, IDispatcherQueue **out );
+extern IActivationFactory *dispatcher_queue_factory;
+
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
     static inline impl_type *impl_from( iface_type *iface )                                        \
     {                                                                                              \

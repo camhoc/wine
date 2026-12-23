@@ -2470,7 +2470,7 @@ static void cf_to_string( CFTypeRef type_ref, char *buffer, size_t buffer_size )
 
     if (CFGetTypeID(type_ref) == CFDataGetTypeID())
     {
-        size_t length = MIN(CFDataGetLength(type_ref), buffer_size);
+        size_t length = MIN(CFDataGetLength(type_ref), buffer_size - 1);  /* room for the terminator below */
         CFDataGetBytes(type_ref, CFRangeMake(0, length), (UInt8*)buffer);
         buffer[length] = 0;
     }
@@ -3202,7 +3202,17 @@ static void get_timezone_info( RTL_DYNAMIC_TIME_ZONE_INFORMATION *tzi )
     tm1 = tm2 = *tm;
     tm1.tm_isdst = 0;
     tm2.tm_isdst = 1;
-    inverted_dst = mktime(&tm1) < mktime(&tm2);
+    {
+        /* tz-inverse-dst. From BCD 0.1.1024 (wine 5fa65f76c97), copyright 2026 thebcd69 (BCD), modified for Madeira
+         * 2026-12-23 (off line). A zone has inverse daylight saving when the "daylight" reading lies exactly one hour
+         * after the "standard" one. Apple's C library also answers a later "daylight" reading, but not by an hour, for
+         * zones without daylight saving (Singapore, Kuala Lumpur, Santo Domingo, Danmarkshavn), and those were
+         * reported one hour off. MADEIRA_TZ_INVERSE_DST=0: any later reading counts, as before. */
+        const char *strict = getenv( "MADEIRA_TZ_INVERSE_DST" );
+        time_t t1 = mktime(&tm1), t2 = mktime(&tm2);
+        if (!strict || strcmp( strict, "1" )) inverted_dst = t1 < t2;   /* 235: off unless 1 */
+        else inverted_dst = t1 != (time_t)-1 && t2 != (time_t)-1 && t2 - t1 == 3600;
+    }
     if (inverted_dst) bias += 60;
 
     memset(tzi, 0, sizeof(*tzi));

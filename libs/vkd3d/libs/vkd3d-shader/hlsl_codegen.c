@@ -3940,6 +3940,22 @@ static bool is_same_vectorizable_expr(struct hlsl_ir_expr *a, struct hlsl_ir_exp
     if (a->op != b->op)
         return false;
 
+    /* hlsl-vector-types: from BCD 0.1.1024 (build/wine12/hlsl_types.py), Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see
+     * LICENSE-BCD.md; modified for Madeira 2026-12-23. The combined vector takes the first expression's component type, so
+     * (int)x and (uint)x must not share one. env.MADEIRA_HLSL_VECTOR_TYPES = 1; off without it. */
+    if (a->node.data_type->e.numeric.type != b->node.data_type->e.numeric.type)
+    {
+        static int on = -1;
+
+        if (on < 0)
+        {
+            const char *e = getenv("MADEIRA_HLSL_VECTOR_TYPES");
+            on = e && e[0] == '1' && !e[1];
+        }
+        if (on)
+            return false;
+    }
+
     for (size_t j = 0; j < HLSL_MAX_OPERANDS; ++j)
     {
         if (!a->operands[j].node)

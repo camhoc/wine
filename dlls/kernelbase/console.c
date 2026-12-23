@@ -81,6 +81,20 @@ static BOOL WINAPI default_ctrl_handler( DWORD type )
 static struct ctrl_handler default_handler = { default_ctrl_handler, NULL };
 static struct ctrl_handler *ctrl_handlers = &default_handler;
 
+/* (console-title-quiet) env.MADEIRA_CONSOLE_TITLE_QUIET = 1, per game, off by default. Madeira starts a console program
+ * without a console, where Windows would have given it one. Changing the window title or the text colours then fails
+ * with ERROR_INVALID_ACCESS, and .NET turns that into an exception: SMAPI (Stardew Valley's mod loader) stopped at its
+ * first line, "System.IO.IOException: Invalid access." There is nothing to change, so these two answer TRUE. */
+static BOOL console_no_window_ok( DWORD code )
+{
+    static int on = -1;
+    WCHAR value[4];
+
+    if (code != IOCTL_CONDRV_SET_TITLE && code != IOCTL_CONDRV_SET_OUTPUT_INFO) return FALSE;
+    if (on < 0) on = GetEnvironmentVariableW( L"MADEIRA_CONSOLE_TITLE_QUIET", value, ARRAY_SIZE(value) ) == 1 && value[0] == '1';
+    return on;
+}
+
 static BOOL console_ioctl( HANDLE handle, DWORD code, void *in_buff, DWORD in_count,
                            void *out_buff, DWORD out_count, DWORD *read )
 {
@@ -89,6 +103,11 @@ static BOOL console_ioctl( HANDLE handle, DWORD code, void *in_buff, DWORD in_co
 
     if (handle == CONSOLE_HANDLE_SHELL_NO_WINDOW)
     {
+        if (console_no_window_ok( code ))
+        {
+            if (read) *read = 0;
+            return TRUE;
+        }
         WARN("Incorrect access to Shell-no-window console (ioctl=%lx)\n", code);
         SetLastError( ERROR_INVALID_ACCESS );
         return FALSE;

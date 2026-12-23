@@ -121,6 +121,7 @@ struct context
 #ifdef WINE_IOS
     int                     ios_snapshot; /* WoW64: filled by a Mach capture, not by the thread */
     int                     ios_dirty;    /* WoW64: a SetThreadContext waits for resume_thread() */
+    int                     ios_set;      /* 64-bit: holds a SetThreadContext, not re-captured before the resume */
 #endif
 };
 #define CTX_NATIVE  0  /* context for native machine */
@@ -481,6 +482,7 @@ static struct context *create_thread_context( struct thread *thread )
 #ifdef WINE_IOS
     context->ios_snapshot = 0;   /* alloc_object() poisons with 0x55 */
     context->ios_dirty    = 0;
+    context->ios_set      = 0;
 #endif
     memset( &context->regs, 0, sizeof(context->regs) );
     context->regs[CTX_NATIVE].machine = native_machine;
@@ -984,7 +986,10 @@ static void set_thread_info( struct thread *thread,
  * release sites for a cached context (the select suspend-context handback)
  * never fire either, so for 64-bit processes the first snapshot answers every
  * later GetThreadContext and a SetThreadContext only updates that cache.
- * That upstream behaviour is kept unchanged for 64-bit processes.
+ * That upstream behaviour is the default for 64-bit processes; with
+ * MADEIRA_CTX_REFRESH_64=1 their snapshots are re-captured too, except while one
+ * holds a SetThreadContext made since the last resume (which still only updates
+ * the cache).
  *
  * For WoW64 (i386) processes -- managed runtimes' stop-the-world collectors
  * suspend, read, sometimes redirect and resume their threads -- the context
@@ -1025,6 +1030,35 @@ static int ios_ctx_switch( int *cache, const char *name )
     return *cache;
 }
 
+/* [ctx-refresh-64] A garbage collector (Unity Mono, .NET) that suspends the same 64-bit thread again
+ * and reads its registers got those of the first time, and scanned the stack from an old stack
+ * pointer. Off by default: nobody has seen a game fixed by it yet. */
+static int ios_ctx_refresh_64_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_CTX_REFRESH_64" );
+        on = e && e[0] == '1';
+        if (on) fprintf( stderr, "[ctx-refresh-64] on: 64-bit thread contexts are read again at every stop\n" );
+    }
+    return on;
+}
+
+/* [create-suspended] MADEIRA_CREATE_SUSPENDED=1: a program started with CREATE_SUSPENDED really waits
+ * (build/ntdll-unix/server_ios.c). Its first thread, 64-bit too, then posts its own start context, so
+ * a reader must wait for that instead of capturing one, which would make the thread's wait fail. */
+int ios_srv_create_suspended_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_CREATE_SUSPENDED" );
+        on = e && e[0] == '1';
+    }
+    return on;
+}
+
 static int ios_wow_ctx_set_on( struct thread *thread )
 {
     return ios_process_is_wow64( thread->process ) && ios_ctx_switch( &ctx_set, "MADEIRA_CTX_SET" );
@@ -1035,7 +1069,7 @@ static void ios_wow_ctx_refresh( struct thread *thread )
 {
     struct context_data fresh[2];
 
-    if (!thread->context->ios_snapshot || thread->context->ios_dirty) return;
+    if (!thread->context->ios_snapshot || thread->context->ios_dirty || thread->context->ios_set) return;
     if (thread == current || !is_process_init_done( thread->process )) return;
     if (!ios_ctx_switch( &ctx_refresh, "MADEIRA_CTX_REFRESH" )) return;
 
@@ -1074,14 +1108,14 @@ void stop_thread( struct thread *thread )
     if (thread->context)
     {
         /* WoW64 processes: a cached Mach snapshot is not a context (see below) */
-        if (ios_process_is_wow64( thread->process )) ios_wow_ctx_refresh( thread );
+        if (ios_process_is_wow64( thread->process ) || ios_ctx_refresh_64_on()) ios_wow_ctx_refresh( thread );
         return;
     }
 #endif
     if (thread->context) return;  /* already suspended, no need for a signal */
     if (!(thread->context = create_thread_context( thread ))) return;
 #ifdef WINE_IOS
-    if (ios_process_is_wow64( thread->process ))
+    if (ios_process_is_wow64( thread->process ) || (thread->ios_start_pending && ios_srv_create_suspended_on()))
     {
         /* Mark it refreshable BEFORE the first capture, so a capture that fails
          * (no port yet, init not finished) does not wedge the context in
@@ -1100,6 +1134,7 @@ void stop_thread( struct thread *thread )
             return;
         }
     }
+    else if (ios_ctx_refresh_64_on()) thread->context->ios_snapshot = 1;
 #endif
     /* can't stop a thread while initialisation is in progress */
     if (!is_process_init_done(thread->process)) return;
@@ -1218,6 +1253,7 @@ int resume_thread( struct thread *thread )
             /* WoW64: apply a SetThreadContext made while suspended, while a
              * persistent Mach hold (if any) still stops the thread. */
             if (thread->context && thread->context->ios_dirty) ios_wow_ctx_apply( thread );
+            if (thread->context) thread->context->ios_set = 0;
             {   /* ml730: final logical resume releases exactly one physical hold */
                 extern int ios_thread_mach_release( struct thread * );
                 ios_thread_mach_release( thread );
@@ -2253,7 +2289,8 @@ DECL_HANDLER(new_thread)
             thread->suspend++;
 #ifdef WINE_IOS
             /* see the start-context note in stop_thread() */
-            if (ios_process_is_wow64( process ) && ios_ctx_switch( &ctx_start_wait, "MADEIRA_CTX_START_WAIT" ))
+            if ((ios_process_is_wow64( process ) || ios_srv_create_suspended_on()) &&
+                ios_ctx_switch( &ctx_start_wait, "MADEIRA_CTX_START_WAIT" ))
                 thread->ios_start_pending = 1;
 #endif
         }
@@ -2583,6 +2620,8 @@ DECL_HANDLER(select)
         signal_sync( ctx->sync );
 #ifdef WINE_IOS
         current->ios_start_pending = 0;   /* it posted its start context */
+        if (ios_ctx_refresh_64_on() && !ios_process_is_wow64( current->process ))
+            ctx->ios_snapshot = 0;        /* the thread's own context, never replaced by a snapshot */
 #endif
     }
 
@@ -2966,6 +3005,7 @@ DECL_HANDLER(set_thread_context)
              * A Mach snapshot is applied by resume_thread(). */
             if (thread != current && ios_wow_ctx_set_on( thread ) && thread->context->ios_snapshot)
                 thread->context->ios_dirty = 1;
+            else if (thread != current && !ios_process_is_wow64( thread->process )) thread->context->ios_set = 1;
 #endif
         }
     }
