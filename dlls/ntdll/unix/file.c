@@ -7666,6 +7666,159 @@ static void ios_needle_scan_note( int unix_fd, const void *guest_buf, unsigned i
     dprintf( 2, "[needle-scan] file on disk: %d match line(s) (a match inside a 128-byte chunk overlap prints twice)\n", hits_file );
 }
 #endif
+#ifdef WINE_IOS
+/* madeira [read-record] rev=read-record-1 (LOG ONLY, env.MADEIRA_READ_RECORD = 1, per game; off by default).
+ *
+ * Black Ops III on build 231 dies while its job threads unpack blocks it has just streamed in: one run copied
+ * from a NULL source, one copied past the end of a 32 KB stack buffer, one hashed a NULL name on the first
+ * thread. All three fit bad data coming in, and no log says whether the reads were good. So this keeps the last
+ * 64 overlapped disk-file reads of a program (file, offset, length, result, a checksum of the buffer taken
+ * before the program is told the read is done) and, when the program ends itself, reads the same ranges
+ * again past the cache and prints whether they match:
+ *   DIFF  the read put wrong bytes in the buffer: Madeira's fault
+ *   same  the bytes were what the file holds: look at the unpacking, or at a damaged install (the same
+ *         file+offset must have the same sum on another player's device)
+ * Failed and short reads are printed as they happen. Nothing the program sees is changed. */
+#define IOS_RR_COUNT 64
+struct ios_read_record
+{
+    void              *peb;
+    unsigned long long seq, offset, sum;
+    const void        *buffer;
+    unsigned int       tid, length, total, status;
+    char               path[MAXPATHLEN];
+};
+static struct ios_read_record ios_rr[IOS_RR_COUNT];
+static unsigned long long ios_rr_seq;
+static pthread_mutex_t ios_rr_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static BOOL ios_read_record_on(void)
+{
+    const char *e = getenv( "MADEIRA_READ_RECORD" );   /* read every time: this image outlives a game session */
+    return e && e[0] == '1' && !e[1];
+}
+
+static unsigned long long ios_rr_sum( unsigned long long h, const unsigned char *p, size_t size )
+{
+    unsigned long long w;
+
+    for (; size >= sizeof(w); p += sizeof(w), size -= sizeof(w))
+    {
+        memcpy( &w, p, sizeof(w) );
+        h = (h ^ w) * 0x100000001b3ull;
+        h ^= h >> 29;
+    }
+    while (size--) h = (h ^ *p++) * 0x100000001b3ull;
+    return h;
+}
+
+static const char *ios_rr_name( const char *path )
+{
+    size_t len = strlen( path );
+    return len > 60 ? path + len - 60 : path;
+}
+
+static void ios_read_record_note( int fd, const void *buffer, unsigned int length, unsigned int total,
+                                  unsigned int status, unsigned long long offset )
+{
+    static int bad_lines;
+    struct ios_read_record rec;
+
+    memset( &rec, 0, sizeof(rec) );
+    rec.peb    = NtCurrentTeb()->Peb;
+    rec.tid    = GetCurrentThreadId();
+    rec.offset = offset;
+    rec.buffer = buffer;
+    rec.length = length;
+    rec.total  = total;
+    rec.status = status;
+#ifdef F_GETPATH
+    if (fcntl( fd, F_GETPATH, rec.path ) == -1) rec.path[0] = 0;
+#endif
+    if (!status && total) rec.sum = ios_rr_sum( 0, buffer, total );
+    if ((status || total != length) && __atomic_fetch_add( &bad_lines, 1, __ATOMIC_RELAXED ) < 64)
+        dprintf( 2, "[read-record] %s READ tid=%04x status=%08x got=%u of %u offset=0x%llx %s\n",
+                 status ? "FAILED" : "SHORT", rec.tid, status, total, length, offset, ios_rr_name( rec.path ) );
+
+    pthread_mutex_lock( &ios_rr_lock );
+    if (!ios_rr_seq) dprintf( 2, "[read-record] rev=read-record-1 on\n" );
+    rec.seq = ++ios_rr_seq;
+    ios_rr[(rec.seq - 1) % IOS_RR_COUNT] = rec;
+    pthread_mutex_unlock( &ios_rr_lock );
+}
+
+/* called from NtTerminateProcess when a program ends itself (a crash goes that way too) */
+void ios_read_record_dump( unsigned int exit_code )
+{
+    void *peb = NtCurrentTeb()->Peb;
+    struct ios_read_record *rec;
+    unsigned int i, same = 0, diff = 0, skipped = 0;
+    unsigned long long first;
+    unsigned char *chunk;
+
+    if (!ios_read_record_on()) return;
+    if (!(rec = malloc( sizeof(*rec) ))) return;
+    if (!(chunk = malloc( 0x10000 )))
+    {
+        free( rec );
+        return;
+    }
+    pthread_mutex_lock( &ios_rr_lock );
+    first = ios_rr_seq > IOS_RR_COUNT ? ios_rr_seq - IOS_RR_COUNT : 0;
+    pthread_mutex_unlock( &ios_rr_lock );
+
+    for (i = 0; i < IOS_RR_COUNT; i++)
+    {
+        const char *verdict = "not read again";
+        unsigned long long sum = 0;
+        size_t done = 0;
+        ssize_t got = 0;
+        int fd;
+
+        pthread_mutex_lock( &ios_rr_lock );
+        *rec = ios_rr[(first + i) % IOS_RR_COUNT];
+        if (rec->peb == peb) ios_rr[(first + i) % IOS_RR_COUNT].peb = NULL;   /* print each one once */
+        pthread_mutex_unlock( &ios_rr_lock );
+        if (rec->peb != peb) continue;
+
+        if (!rec->status && rec->total && rec->path[0] && (fd = open( rec->path, O_RDONLY )) != -1)
+        {
+#ifdef F_NOCACHE
+            fcntl( fd, F_NOCACHE, 1 );
+#endif
+            /* whole 64 KB pieces, a multiple of 8, so the sum comes out as it did over the whole buffer */
+            while (done < rec->total)
+            {
+                size_t want = min( rec->total - done, 0x10000 ), have = 0;
+
+                while (have < want)
+                {
+                    got = pread( fd, chunk + have, want - have, rec->offset + done + have );
+                    if (got == -1 && errno == EINTR) continue;
+                    if (got <= 0) break;
+                    have += got;
+                }
+                if (have < want) break;
+                sum = ios_rr_sum( sum, chunk, have );
+                done += have;
+            }
+            close( fd );
+            if (done == rec->total) verdict = sum == rec->sum ? "same" : "DIFF";
+        }
+        if (verdict[0] == 's') same++;
+        else if (verdict[0] == 'D') diff++;
+        else skipped++;
+        dprintf( 2, "[read-record] #%llu tid=%04x status=%08x got=%u of %u offset=0x%llx buffer=%p sum=%016llx %s %s\n",
+                 rec->seq, rec->tid, rec->status, rec->total, rec->length, rec->offset, rec->buffer, rec->sum,
+                 verdict, ios_rr_name( rec->path ) );
+    }
+    if (same || diff || skipped)
+        dprintf( 2, "[read-record] end of program, exit code %08x: %u same, %u DIFF, %u not read again\n",
+                 exit_code, same, diff, skipped );
+    free( chunk );
+    free( rec );
+}
+#endif
 NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
                             IO_STATUS_BLOCK *io, void *buffer, ULONG length,
                             LARGE_INTEGER *offset, ULONG *key )
@@ -7905,6 +8058,11 @@ done:
     }
     if (status == STATUS_SUCCESS && total >= (16u << 20) && buffer && (!offset || !offset->QuadPart))
         ios_needle_scan_note( unix_handle, buffer, total );     /* bo3-needle-scan: off unless MADEIRA_NEEDLE_SCAN = 1 */
+#endif
+#ifdef WINE_IOS
+    /* madeira [read-record]: off unless MADEIRA_READ_RECORD=1 */
+    if (type == FD_TYPE_FILE && async_read && offset && ios_read_record_on())
+        ios_read_record_note( unix_handle, buffer, length, total, status, offset->QuadPart );
 #endif
     send_completion = cvalue != 0;
 
