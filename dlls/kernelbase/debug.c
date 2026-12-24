@@ -518,6 +518,7 @@ static CRASH_UNUSED void crash_addr( struct crash_line *l, const struct crash_mo
 static LONG crash_report_done;
 static BOOL crash_trace_on;     /* env.MADEIRA_REPORT_TRACE = 1 (log only, per game), read once at start like the switch below */
 static BOOL crash_report_off;   /* env.MADEIRA_CRASH_REPORT = 0, read once at start so the crash path never touches the environment or the PEB lock */
+static WCHAR isolate_list[128]; /* env.MADEIRA_THREAD_FAULT_ISOLATE, read once at start (thread-fault-isolate) */
 static struct crash_mod crash_mods[CRASH_MAX_MODS];
 static ULONG_PTR crash_stack[CRASH_SLOTS];
 static struct crash_line crash_text;
@@ -632,6 +633,8 @@ void crash_report_init(void)
     if (len && len < ARRAY_SIZE(on) && on[0] == '0') crash_report_off = TRUE;
     len = GetEnvironmentVariableW( L"MADEIRA_REPORT_TRACE", on, ARRAY_SIZE(on) );
     if (len == 1 && on[0] == '1') crash_trace_on = TRUE;
+    len = GetEnvironmentVariableW( L"MADEIRA_THREAD_FAULT_ISOLATE", isolate_list, ARRAY_SIZE(isolate_list) );
+    if (len >= ARRAY_SIZE(isolate_list) || (len == 1 && isolate_list[0] == '0')) isolate_list[0] = 0;
 }
 
 static unsigned char crash_used[CRASH_MAX_MODS];
@@ -886,6 +889,7 @@ static void crash_report( EXCEPTION_POINTERS *ep )
 }
 #else
 void crash_report_init(void) {}
+static const WCHAR isolate_list[1];
 static void crash_report( EXCEPTION_POINTERS *ep ) {}
 #endif
 
@@ -1110,6 +1114,67 @@ static BOOL check_resource_write( void *addr )
 }
 
 
+/* thread-fault-isolate-pure-begin */
+/* TRUE if name (len characters, no terminator needed) is one of the comma separated names in list; case is ignored,
+ * spaces around a name too */
+static BOOL isolate_name_listed( const WCHAR *list, const WCHAR *name, unsigned int len )
+{
+    while (*list)
+    {
+        const WCHAR *end;
+        unsigned int i, n;
+
+        while (*list == ' ' || *list == ',') list++;
+        for (end = list; *end && *end != ','; end++) ;
+        for (n = end - list; n && list[n - 1] == ' '; n--) ;
+        if (n && n == len)
+        {
+            for (i = 0; i < n; i++)
+            {
+                WCHAR a = list[i], b = name[i];
+                if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+                if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+                if (a != b) break;
+            }
+            if (i == n) return TRUE;
+        }
+        list = end;
+    }
+    return FALSE;
+}
+/* thread-fault-isolate-pure-end */
+
+/* (thread-fault-isolate) env.MADEIRA_THREAD_FAULT_ISOLATE = GfeSDK.dll (names, comma separated; no line or 0 = off).
+ * TEKKEN 7 on build 235 (three logs of one player): a worker thread that NVIDIA's GfeSDK.dll started itself waits on a
+ * lock whose memory already holds something else:
+ *     [cs-bad] ml672 Wait crit=00000070823C4EE0 sem=f00000000 lock=33 recursion=0 owner=0000
+ *     [cs-raise] ml671 Wait status=c0000008
+ *     [child-end] tekkengame-win64-shipping.exe status=0xc0000008 lived=40.63s
+ * The game draws at 57 fps until that thread's exception ends the whole program. So when an exception nobody handled ends
+ * a thread that a named DLL started, only that thread ends. Never a thread another module started (the program's first
+ * thread starts in the exe), never a stack overflow, never a thread that holds the loader lock. BCD's settings list
+ * (thebcd69/bcd-games, GPL-3.0) names the same cure for the same game; this code was written here, not copied. */
+static void isolate_faulting_thread( const EXCEPTION_RECORD *rec )
+{
+    static LONG count;
+    const RTL_CRITICAL_SECTION *loader_lock = NtCurrentTeb()->Peb->LoaderLock;
+    LDR_DATA_TABLE_ENTRY *mod;
+    void *start = NULL;
+
+    if (!isolate_list[0] || rec->ExceptionCode == STATUS_STACK_OVERFLOW) return;
+    if (loader_lock && HandleToULong( loader_lock->OwningThread ) == GetCurrentThreadId()) return;
+    if (NtQueryInformationThread( GetCurrentThread(), ThreadQuerySetWin32StartAddress, &start, sizeof(start), NULL ) || !start)
+        return;
+    if (LdrFindEntryForAddress( start, &mod ) || !(mod->Flags & LDR_IMAGE_IS_DLL)) return;
+    if (!isolate_name_listed( isolate_list, mod->BaseDllName.Buffer, mod->BaseDllName.Length / sizeof(WCHAR) )) return;
+    if (InterlockedIncrement( &count ) <= 16)
+        ERR( "[thread-isolate] rev=1 thread %04lx, started by %s, met exception %08lx at %p: only this thread ends "
+             "(MADEIRA_THREAD_FAULT_ISOLATE = 0 turns this off)\n", GetCurrentThreadId(),
+             debugstr_wn( mod->BaseDllName.Buffer, mod->BaseDllName.Length / sizeof(WCHAR) ), rec->ExceptionCode, rec->ExceptionAddress );
+    RtlExitUserThread( 0 );
+}
+
+
 /*******************************************************************
  *         UnhandledExceptionFilter   (kernelbase.@)
  */
@@ -1133,6 +1198,7 @@ LONG WINAPI UnhandledExceptionFilter( EXCEPTION_POINTERS *epointers )
     NtQueryInformationProcess( GetCurrentProcess(), ProcessDebugPort, &debug_port, sizeof(debug_port), NULL );
     if (!debug_port)
     {
+        isolate_faulting_thread( rec );
         if (rec->ExceptionCode == CONTROL_C_EXIT)
         {
             /* do not launch the debugger on ^C, simply terminate the process */

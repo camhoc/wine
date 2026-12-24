@@ -1855,12 +1855,37 @@ NTSTATUS WINAPI wow64_NtUserCallMsgFilter( UINT *args )
     return ret;
 }
 
+/* MADEIRA: a hook of the own program gets lparam back as the 32-bit value it was. For WH_KEYBOARD_LL and WH_MOUSE_LL the
+ * next hook can be in another program, and then win32u reads the event through lparam (message_ios.c,
+ * WM_WINE_KEYBOARD_LL_HOOK): it must be a host address, or the read fails and that hook never sees the event. The kind of
+ * hook is not known here, but only these (and WH_MOUSE, a pointer too) have a WM_KEY* or WM_MOUSE* message in wparam;
+ * WH_KEYBOARD has a virtual key there, below WM_KEYFIRST. The window starts at a multiple of 4 GB, so a 32-bit hook still
+ * gets the same value. env.MADEIRA_WOW_HOOK_CHAIN = 0: as before. */
+static LPARAM next_hook_lparam( INT code, WPARAM wparam, LPARAM lparam )
+{
+    static int on = -1;
+
+    if (code != HC_ACTION || !lparam) return lparam;
+    if (!(wparam >= WM_KEYFIRST && wparam <= WM_KEYLAST) && !(wparam >= WM_MOUSEFIRST && wparam <= WM_MOUSELAST)) return lparam;
+    if (on < 0)
+    {
+        UNICODE_STRING name = RTL_CONSTANT_STRING( L"MADEIRA_WOW_HOOK_CHAIN" ), value;
+        WCHAR buffer[4];
+
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        on = !(!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) && value.Length == sizeof(WCHAR) && buffer[0] == '0');
+    }
+    return on ? (LPARAM)guest_ptr32( lparam ) : lparam;
+}
+
 NTSTATUS WINAPI wow64_NtUserCallNextHookEx( UINT *args )
 {
     HHOOK hhook = get_handle( &args );
     INT code = get_ulong( &args );
     WPARAM wparam = get_ulong( &args );
-    LPARAM lparam = get_ulong( &args );
+    LPARAM lparam = next_hook_lparam( code, wparam, get_ulong( &args ));
 
     return NtUserCallNextHookEx( hhook, code, wparam, lparam );
 }

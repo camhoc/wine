@@ -545,6 +545,9 @@ void CDECL _initterm(_INITTERMFUN *start,_INITTERMFUN *end)
   _INITTERMFUN* current = start;
 
   TRACE("(%p,%p)\n",start,end);
+#if defined(__arm64ec__) && _MSVCR_VER >= 140
+  msvcrt_check_give_alloc();
+#endif
   while (current<end)
   {
     if (*current)
@@ -567,6 +570,9 @@ int CDECL _initterm_e(_INITTERM_E_FN *table, _INITTERM_E_FN *end)
     int res = 0;
 
     TRACE("(%p, %p)\n", table, end);
+#if defined(__arm64ec__) && _MSVCR_VER >= 140
+    msvcrt_check_give_alloc();
+#endif
 
     while (!res && table < end) {
         if (*table) {

@@ -23,6 +23,8 @@
 
 #include <sys/types.h>
 
+#include <stdlib.h>
+
 #include "object.h"
 
 struct fd;
@@ -140,9 +142,15 @@ extern struct _KUSER_SHARED_DATA *user_shared_data;
 
 typedef void (*timeout_callback)( void *private );
 
+/* From Wine 7a89cb87 (Piotr Caban), Wine bug 60694: the sum went past the end of 64 bits and became a time long ago.
+ * env.MADEIRA_LONG_TIMEOUT = 0: as before. */
 static inline abstime_t timeout_to_abstime( timeout_t timeout )
 {
-    return timeout > 0 ? timeout : timeout - monotonic_time;
+    static int limit = -1;
+    if (limit < 0) { const char *e = getenv( "MADEIRA_LONG_TIMEOUT" ); limit = !(e && e[0] == '0'); }
+    if (timeout > 0) return timeout;
+    if (limit && -TIMEOUT_INFINITE + monotonic_time > timeout) return -TIMEOUT_INFINITE;
+    return timeout - monotonic_time;
 }
 
 static inline timeout_t abstime_to_timeout( abstime_t abstime )

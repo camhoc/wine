@@ -1477,7 +1477,17 @@ failed:
  * the directory has no such name, -1 when the scan has to answer. */
 static int dircache_match( const struct dircache_dir *dir, const WCHAR *name, int length, char *out )
 {
+    /* A folder copied in from another system can hold "Data" and "data". As lookup_unix_name does without the cache,
+     * the exact name wins. env.MADEIRA_DIRCACHE_EXACT = 0: the first one that matches without regard to case. */
+    static int exact = -1;
+    const struct dircache_name *found = NULL;
     unsigned int i, hash;
+
+    if (exact < 0)
+    {
+        const char *e = getenv( "MADEIRA_DIRCACHE_EXACT" );
+        exact = !(e && e[0] == '0');
+    }
 
     if (dir->unlisted) return -1;
     hash = dircache_hash_name( name, length );
@@ -1486,10 +1496,15 @@ static int dircache_match( const struct dircache_dir *dir, const WCHAR *name, in
         const struct dircache_name *n = &dir->names[i];
         if (n->hash != hash || n->wlen != length) continue;
         if (wcsnicmp( dir->wbuf + n->woff, name, length )) continue;
-        strcpy( out, dir->ubuf + n->uoff );
-        return 1;
+        if (!found) found = n;
+        if (!exact) break;
+        if (memcmp( dir->wbuf + n->woff, name, length * sizeof(WCHAR) )) continue;
+        found = n;
+        break;
     }
-    return 0;
+    if (!found) return 0;
+    strcpy( out, dir->ubuf + found->uoff );
+    return 1;
 }
 
 /* caller holds dircache_mutex */
@@ -7753,7 +7768,7 @@ static void ios_needle_scan_note( int unix_fd, const void *guest_buf, unsigned i
 }
 #endif
 #ifdef WINE_IOS
-/* madeira [read-record] rev=read-record-1 (LOG ONLY, env.MADEIRA_READ_RECORD = 1, per game; off by default).
+/* madeira [read-record] rev=read-record-2 (LOG ONLY, env.MADEIRA_READ_RECORD = 1, per game; off by default).
  *
  * Black Ops III on build 231 dies while its job threads unpack blocks it has just streamed in: one run copied
  * from a NULL source, one copied past the end of a 32 KB stack buffer, one hashed a NULL name on the first
@@ -7764,6 +7779,10 @@ static void ios_needle_scan_note( int unix_fd, const void *guest_buf, unsigned i
  *   DIFF  the read put wrong bytes in the buffer: Madeira's fault
  *   same  the bytes were what the file holds: look at the unpacking, or at a damaged install (the same
  *         file+offset must have the same sum on another player's device)
+ * Rev 2 also looks at the buffer itself at the end, unless a later read went over it:
+ *   buffer now same                 nobody has written to it since the read
+ *   buffer now CHANGED from +0x...  something wrote over it after the read (the game may, on purpose)
+ * and at a crash says which registers and stack values point into those buffers (signal_arm64_ios.c).
  * Failed and short reads are printed as they happen. Nothing the program sees is changed. */
 #define IOS_RR_COUNT 64
 struct ios_read_record
@@ -7827,10 +7846,36 @@ static void ios_read_record_note( int fd, const void *buffer, unsigned int lengt
                  status ? "FAILED" : "SHORT", rec.tid, status, total, length, offset, ios_rr_name( rec.path ) );
 
     pthread_mutex_lock( &ios_rr_lock );
-    if (!ios_rr_seq) dprintf( 2, "[read-record] rev=read-record-1 on\n" );
+    if (!ios_rr_seq) dprintf( 2, "[read-record] rev=read-record-2 on\n" );
     rec.seq = ++ios_rr_seq;
     ios_rr[(rec.seq - 1) % IOS_RR_COUNT] = rec;
     pthread_mutex_unlock( &ios_rr_lock );
+}
+
+/* Called from the fault handler: which kept read filled the buffer ptr points into. Never waits. */
+BOOL ios_read_record_where( unsigned long long ptr, char *out, size_t size )
+{
+    const struct ios_read_record *best = NULL;
+    void *peb = NtCurrentTeb()->Peb;
+    unsigned int i;
+
+    if (!ios_read_record_on() || pthread_mutex_trylock( &ios_rr_lock )) return FALSE;
+    for (i = 0; i < IOS_RR_COUNT; i++)
+    {
+        const struct ios_read_record *rec = &ios_rr[i];
+        unsigned long long start = (unsigned long long)(ULONG_PTR)rec->buffer;
+
+        if (rec->peb != peb || ptr < start || ptr >= start + rec->length) continue;
+        if (!best || rec->seq > best->seq) best = rec;
+    }
+    if (best)
+    {
+        unsigned long long pos = ptr - (unsigned long long)(ULONG_PTR)best->buffer;
+        snprintf( out, size, "read #%llu+0x%llx (%u of %u bytes, status %08x) = file offset 0x%llx %s", best->seq, pos,
+                  best->total, best->length, best->status, best->offset + pos, ios_rr_name( best->path ) );
+    }
+    pthread_mutex_unlock( &ios_rr_lock );
+    return best != NULL;
 }
 
 /* called from NtTerminateProcess when a program ends itself (a crash goes that way too) */
@@ -7838,13 +7883,13 @@ void ios_read_record_dump( unsigned int exit_code )
 {
     void *peb = NtCurrentTeb()->Peb;
     struct ios_read_record *rec;
-    unsigned int i, same = 0, diff = 0, skipped = 0;
+    unsigned int i, j, same = 0, diff = 0, skipped = 0, changed = 0;
     unsigned long long first;
     unsigned char *chunk;
 
     if (!ios_read_record_on()) return;
     if (!(rec = malloc( sizeof(*rec) ))) return;
-    if (!(chunk = malloc( 0x10000 )))
+    if (!(chunk = malloc( 0x20000 )))   /* the file's bytes, then the buffer's */
     {
         free( rec );
         return;
@@ -7855,7 +7900,10 @@ void ios_read_record_dump( unsigned int exit_code )
 
     for (i = 0; i < IOS_RR_COUNT; i++)
     {
-        const char *verdict = "not read again";
+        const char *verdict = "not read again", *now = "reused";
+        char where[40];
+        BOOL reused = FALSE, unreadable = FALSE;
+        unsigned long long changed_at = ~0ull;
         unsigned long long sum = 0;
         size_t done = 0;
         ssize_t got = 0;
@@ -7864,6 +7912,13 @@ void ios_read_record_dump( unsigned int exit_code )
         pthread_mutex_lock( &ios_rr_lock );
         *rec = ios_rr[(first + i) % IOS_RR_COUNT];
         if (rec->peb == peb) ios_rr[(first + i) % IOS_RR_COUNT].peb = NULL;   /* print each one once */
+        for (j = 0; j < IOS_RR_COUNT; j++)
+        {
+            const struct ios_read_record *later = &ios_rr[j];
+            if (later->peb == peb && later->seq > rec->seq &&
+                (const char *)later->buffer < (const char *)rec->buffer + rec->total &&
+                (const char *)rec->buffer < (const char *)later->buffer + later->length) reused = TRUE;
+        }
         pthread_mutex_unlock( &ios_rr_lock );
         if (rec->peb != peb) continue;
 
@@ -7886,21 +7941,41 @@ void ios_read_record_dump( unsigned int exit_code )
                 }
                 if (have < want) break;
                 sum = ios_rr_sum( sum, chunk, have );
+                if (!reused && !unreadable && changed_at == ~0ull)
+                {
+                    unsigned char *mem = chunk + 0x10000;
+                    size_t k;
+
+                    if (virtual_uninterrupted_read_memory( (const char *)rec->buffer + done, mem, have ) != have) unreadable = TRUE;
+                    else if (memcmp( mem, chunk, have ))
+                    {
+                        for (k = 0; mem[k] == chunk[k]; k++) ;
+                        changed_at = done + k;
+                    }
+                }
                 done += have;
             }
             close( fd );
             if (done == rec->total) verdict = sum == rec->sum ? "same" : "DIFF";
         }
+        if (changed_at != ~0ull)
+        {
+            snprintf( where, sizeof(where), "CHANGED from +0x%llx", changed_at );
+            now = where;
+            changed++;
+        }
+        else if (unreadable) now = "gone";
+        else if (!reused) now = done && done == rec->total ? "same" : "not compared";
         if (verdict[0] == 's') same++;
         else if (verdict[0] == 'D') diff++;
         else skipped++;
-        dprintf( 2, "[read-record] #%llu tid=%04x status=%08x got=%u of %u offset=0x%llx buffer=%p sum=%016llx %s %s\n",
+        dprintf( 2, "[read-record] #%llu tid=%04x status=%08x got=%u of %u offset=0x%llx buffer=%p sum=%016llx %s, buffer now %s %s\n",
                  rec->seq, rec->tid, rec->status, rec->total, rec->length, rec->offset, rec->buffer, rec->sum,
-                 verdict, ios_rr_name( rec->path ) );
+                 verdict, now, ios_rr_name( rec->path ) );
     }
     if (same || diff || skipped)
-        dprintf( 2, "[read-record] end of program, exit code %08x: %u same, %u DIFF, %u not read again\n",
-                 exit_code, same, diff, skipped );
+        dprintf( 2, "[read-record] end of program, exit code %08x: %u same, %u DIFF, %u not read again, %u buffers changed since\n",
+                 exit_code, same, diff, skipped, changed );
     free( chunk );
     free( rec );
 }

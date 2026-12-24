@@ -2333,6 +2333,17 @@ HICON get_window_icon_info( HWND hwnd, UINT type, HICON icon, ICONINFO *ret )
     return NULL;
 }
 
+/* From Wine e93c13be (Rémi Bernon): get_icon_info makes two bitmaps per icon, and no driver here takes them over. Four GDI
+ * handles were lost for each icon a program sets and each window it shows. env.MADEIRA_ICON_HANDLES = 0: as before. */
+void delete_window_icon_info( HICON icon, const ICONINFO *info )
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv( "MADEIRA_ICON_HANDLES" ); on = !(e && e[0] == '0'); }
+    if (!on || !icon) return;
+    if (info->hbmColor) NtGdiDeleteObjectApp( info->hbmColor );
+    if (info->hbmMask) NtGdiDeleteObjectApp( info->hbmMask );
+}
+
 static BOOL is_fullscreen( const MONITORINFO *info, const RECT *rect )
 {
     return rect->left <= info->rcMonitor.left && rect->right >= info->rcMonitor.right &&
@@ -2516,6 +2527,8 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
         {
             icon_small = get_window_icon_info( hwnd, ICON_SMALL, icon_small, &ii_small );
             user_driver->pSetWindowIcons( hwnd, icon, &ii, icon_small, &ii_small );
+            delete_window_icon_info( icon_small, &ii_small );
+            delete_window_icon_info( icon, &ii );
         }
 
         owner_hint = NtUserGetWindowRelative(hwnd, GW_OWNER);

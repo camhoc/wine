@@ -1917,8 +1917,18 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
         instance->extensions.has_VK_EXT_surface_maintenance1 &&
         physical_device->extensions.has_VK_KHR_swapchain_maintenance1)
     {
+        const VkBaseInStructure *next = create_info->pNext;
+#ifdef WINE_IOS
+        /* MADEIRA vk-swapchain-chain: the structs that the game (or DXVK) put on the chain were dropped here. A
+         * swapchain with VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR and no format list crashes KosmicKrisp.
+         * MADEIRA_VK_SWAPCHAIN_CHAIN=0: drop them, as Wine does. */
+        const char *env = getenv( "MADEIRA_VK_SWAPCHAIN_CHAIN" );
+        if (env && !strcmp( env, "0" )) next = NULL;
+#endif
         scaling.scalingBehavior = VK_PRESENT_SCALING_STRETCH_BIT_EXT;
-        create_info_host.pNext = &scaling;
+        scaling.pNext = next;
+        while (next && next->sType != VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_EXT) next = next->pNext;
+        if (!next) create_info_host.pNext = &scaling;  /* the application's own scaling stays */
     }
 
     if (!(swapchain = calloc( 1, sizeof(*swapchain) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;

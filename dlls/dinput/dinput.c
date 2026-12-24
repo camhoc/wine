@@ -342,7 +342,7 @@ static HRESULT WINAPI dinput7_CreateDeviceEx( IDirectInput7W *iface, const GUID 
     /* Madeira (ml760): the host gamepad, by its one fixed instance GUID. A
      * game re-creates the device from the GUID it stored last run, so this has
      * to be recognised here and not only in EnumDevices. */
-    else if (IsEqualGUID( &ios_joystick_guid, guid )) hr = ios_joystick_create_device( impl, guid, &device );
+    else if (ios_joystick_matches( guid )) hr = ios_joystick_create_device( impl, &ios_joystick_guid, &device );
     else
     {
         hr = hid_joystick_create_device( impl, guid, &device );

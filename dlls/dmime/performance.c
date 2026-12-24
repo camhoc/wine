@@ -2085,6 +2085,32 @@ static HRESULT WINAPI performance_tool_GetMediaTypes(IDirectMusicTool *iface, DW
     return E_NOTIMPL;
 }
 
+/* From Wine 134bd0c1 (Anton Baskanov): Play alone goes on where the buffer stopped, so a sound that was played before was cut or
+ * silent. env.MADEIRA_DMUSIC_WAVE_REWIND = 0: as before. */
+static void performance_rewind_wave(DMUS_WAVE_PMSG *wave)
+{
+    IDirectSoundBuffer *buffer = (IDirectSoundBuffer *)wave->punkUser;
+    static int on = -1;
+    WAVEFORMATEX format = {0};
+    DWORD pos;
+    HRESULT hr;
+
+    if (on < 0)
+    {
+        char value[8];
+        DWORD len = GetEnvironmentVariableA("MADEIRA_DMUSIC_WAVE_REWIND", value, sizeof(value));
+        on = !(len && len < sizeof(value) && value[0] == '0');
+    }
+    if (!on) return;
+
+    if (FAILED(hr = IDirectSoundBuffer_GetFormat(buffer, &format, sizeof(format), NULL)))
+        WARN("Failed to get wave buffer format, hr %#lx\n", hr);
+    IDirectSoundBuffer_Stop(buffer);
+    pos = wave->rtStartOffset * format.nSamplesPerSec / 10000000 * format.nBlockAlign;
+    if (FAILED(hr = IDirectSoundBuffer_SetCurrentPosition(buffer, pos)))
+        WARN("Failed to set wave buffer current position, hr %#lx\n", hr);
+}
+
 static HRESULT WINAPI performance_tool_ProcessPMsg(IDirectMusicTool *iface,
         IDirectMusicPerformance *performance, DMUS_PMSG *msg)
 {
@@ -2252,6 +2278,7 @@ static HRESULT WINAPI performance_tool_ProcessPMsg(IDirectMusicTool *iface,
     }
 
     case DMUS_PMSGT_WAVE:
+        performance_rewind_wave((DMUS_WAVE_PMSG *)msg);
         if (FAILED(hr = IDirectSoundBuffer_Play((IDirectSoundBuffer *)msg->punkUser, 0, 0, 0)))
             WARN("Failed to play wave buffer, hr %#lx\n", hr);
         break;

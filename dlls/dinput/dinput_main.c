@@ -447,6 +447,21 @@ void input_thread_start(void)
     CloseHandle( start_event );
 }
 
+/* From Wine 9e603496 (Connor McAdams): a plain SendMessageW lets other threads' messages into the window procedure of a
+ * game that only called Acquire, Unacquire or Release. env.MADEIRA_DINPUT_QUIET_ACQUIRE = 0: as before. */
+static void notify_input_thread( WPARAM notify )
+{
+    static int quiet = -1;
+    if (quiet < 0)
+    {
+        WCHAR value[8];
+        DWORD len = GetEnvironmentVariableW( L"MADEIRA_DINPUT_QUIET_ACQUIRE", value, ARRAY_SIZE(value) );
+        quiet = !(len && len < ARRAY_SIZE(value) && value[0] == '0');
+    }
+    if (quiet) SendMessageTimeoutW( di_em_win, INPUT_THREAD_NOTIFY, notify, 0, SMTO_BLOCK, INFINITE, NULL );
+    else SendMessageW( di_em_win, INPUT_THREAD_NOTIFY, notify, 0 );
+}
+
 void dinput_hooks_acquire_device( IDirectInputDevice8W *iface )
 {
     struct dinput_device *impl = impl_from_IDirectInputDevice8W( iface );
@@ -457,7 +472,7 @@ void dinput_hooks_acquire_device( IDirectInputDevice8W *iface )
     list_add_tail( &acquired_device_list, &impl->entry );
     LeaveCriticalSection( &dinput_hook_crit );
 
-    SendMessageW( di_em_win, INPUT_THREAD_NOTIFY, NOTIFY_REFRESH_DEVICES, 0 );
+    notify_input_thread( NOTIFY_REFRESH_DEVICES );
 }
 
 void dinput_hooks_unacquire_device( IDirectInputDevice8W *iface )
@@ -468,7 +483,7 @@ void dinput_hooks_unacquire_device( IDirectInputDevice8W *iface )
     list_remove( &impl->entry );
     LeaveCriticalSection( &dinput_hook_crit );
 
-    SendMessageW( di_em_win, INPUT_THREAD_NOTIFY, NOTIFY_REFRESH_DEVICES, 0 );
+    notify_input_thread( NOTIFY_REFRESH_DEVICES );
 }
 
 void input_thread_add_user(void)
@@ -490,7 +505,7 @@ void input_thread_remove_user(void)
 
         if (!(stop_event = CreateEventW( NULL, FALSE, FALSE, NULL )))
             ERR( "Failed to create stop event, error %lu\n", GetLastError() );
-        SendMessageW( di_em_win, INPUT_THREAD_NOTIFY, NOTIFY_THREAD_STOP, 0 );
+        notify_input_thread( NOTIFY_THREAD_STOP );
         WaitForSingleObject( stop_event, INFINITE );
         CloseHandle( stop_event );
         CloseHandle( dinput_thread );

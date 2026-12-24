@@ -8312,7 +8312,7 @@ DEFINE_THISCALL_WRAPPER(num_put_char_do_put_ptr, 32)
 ostreambuf_iterator_char* __thiscall num_put_char_do_put_ptr(const num_put *this, ostreambuf_iterator_char *ret,
         ostreambuf_iterator_char dest, ios_base *base, char fill, const void *v)
 {
-    char tmp[17]; /* 8(16^8==2^64)*2(separators between every digit) + 1 */
+    char tmp[33]; /* 16(16^16==2^64)*2(separators between every digit) + 1 (msvcp-ptr-put-buffer) */
 
     TRACE("(%p %p %p %d %p)\n", this, ret, base, fill, v);
 
@@ -9284,7 +9284,7 @@ DEFINE_THISCALL_WRAPPER(num_put_wchar_do_put_ptr, 32)
 ostreambuf_iterator_wchar* __thiscall num_put_wchar_do_put_ptr(const num_put *this, ostreambuf_iterator_wchar *ret,
         ostreambuf_iterator_wchar dest, ios_base *base, wchar_t fill, const void *v)
 {
-    char tmp[17]; /* 8(16^8==2^64)*2(separators between every digit) + 1 */
+    char tmp[33]; /* 16(16^16==2^64)*2(separators between every digit) + 1 (msvcp-ptr-put-buffer) */
 
     TRACE("(%p %p %p %d %p)\n", this, ret, base, fill, v);
 
@@ -9301,7 +9301,7 @@ DEFINE_THISCALL_WRAPPER(num_put_short_do_put_ptr, 32)
 ostreambuf_iterator_wchar* __thiscall num_put_short_do_put_ptr(const num_put *this, ostreambuf_iterator_wchar *ret,
         ostreambuf_iterator_wchar dest, ios_base *base, wchar_t fill, const void *v)
 {
-    char tmp[17]; /* 8(16^8==2^64)*2(separators between every digit) + 1 */
+    char tmp[33]; /* 16(16^16==2^64)*2(separators between every digit) + 1 (msvcp-ptr-put-buffer) */
 
     TRACE("(%p %p %p %d %p)\n", this, ret, base, fill, v);
 

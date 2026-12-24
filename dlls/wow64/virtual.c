@@ -475,13 +475,34 @@ NTSTATUS WINAPI wow64_NtLockVirtualMemory( UINT *args )
 }
 
 
+/* env.MADEIRA_MAP_EXEC_VIEW = 0 (the 64-bit side's switch, ntdll/signal_arm64ec.c): as before */
+static BOOL map_exec_view(void)
+{
+    static UNICODE_STRING name = RTL_CONSTANT_STRING( L"MADEIRA_MAP_EXEC_VIEW" );
+    static int on = -1;
+
+    return madeira_env_not_0( &name, &on );
+}
+
 static void notify_map_view_of_section( HANDLE handle, void *addr, SIZE_T size, ULONG alloc,
                                         ULONG protect, NTSTATUS *ret_status )
 {
     SECTION_IMAGE_INFORMATION info;
     NTSTATUS status;
 
-    if (!NtCurrentTeb()->Tib.ArbitraryUserPointer) return;
+    if (!NtCurrentTeb()->Tib.ArbitraryUserPointer)
+    {
+        /* map-exec-view-32: not a loader image map, so FEX was told nothing. A view that asks for execute stayed unknown
+         * to it as code and running from it died with c0000005. Tell it the way wow64_NtProtectVirtualMemory does; the
+         * first call takes a lock that the second one lets go. */
+        if ((protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) &&
+            pBTCpuNotifyMemoryProtect && map_exec_view())
+        {
+            pBTCpuNotifyMemoryProtect( addr, size, protect, FALSE, 0 );
+            pBTCpuNotifyMemoryProtect( addr, size, protect, TRUE, STATUS_SUCCESS );
+        }
+        return;
+    }
     if (NtQuerySection( handle, SectionImageInformation, &info, sizeof(info), NULL )) return;
     if (info.Machine != current_machine) return;
     init_image_mapping( addr );

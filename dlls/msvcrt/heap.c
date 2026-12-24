@@ -21,6 +21,7 @@
  *       handler and non atomic heap operations
  */
 
+#include <direct.h>
 #include <malloc.h>
 #include "msvcrt.h"
 #include "mtdll.h"
@@ -915,3 +916,194 @@ void msvcrt_destroy_heap(void)
     if(sb_heap)
         HeapDestroy(sb_heap);
 }
+
+#if defined(__arm64ec__) && _MSVCR_VER >= 140
+/* madeira [crt-give] (env MADEIRA_UCRT_GIVE_ALLOC=1, off by default, on for Roblox Studio)
+ *
+ * mimalloc-redirect.dll takes over the heap of an x64 program by writing a jump
+ * over the first bytes of ucrtbase's malloc, free and the rest of that family.
+ * In an x64 ucrtbase those bytes belong to the functions themselves, so what
+ * _strdup() or _Getdays() allocates comes from the new heap too, and the
+ * program's free() can take it. In an ARM64EC ucrtbase the bytes are only the
+ * x64 entry sequence of the export: the ARM64 code in here still calls the
+ * ARM64 malloc(), the program gets a block of the process heap, and hands it to
+ * a free() that has never seen it.
+ *
+ * Once malloc's entry sequence has been replaced, the entry sequences of the
+ * functions below, which give away memory the caller has to free, are aimed at
+ * variants that return the block from the program's own malloc. Only x64
+ * callers use entry sequences; the emulator and the ARM64EC DLLs, which use the
+ * ARM64 malloc() and free(), keep the original functions.
+ */
+static void * (CDECL *give_malloc)(size_t);
+
+extern char * CDECL _Getdays(void);
+extern char * CDECL _Getmonths(void);
+extern void * CDECL _Gettnames(void);
+extern wchar_t * CDECL _W_Getdays(void);
+extern wchar_t * CDECL _W_Getmonths(void);
+
+/* move a block of ours into the heap the program's free() works on */
+static void *give_block(void *ptr)
+{
+    size_t size;
+    void *ret;
+
+    if (!ptr) return NULL;
+    size = _msize(ptr);
+    if ((ret = give_malloc(size))) memcpy(ret, ptr, size);
+    else *_errno() = ENOMEM;
+    free(ptr);
+    return ret;
+}
+
+static char * CDECL give__strdup(const char *str) { return give_block(_strdup(str)); }
+static wchar_t * CDECL give__wcsdup(const wchar_t *str) { return give_block(_wcsdup(str)); }
+static char * CDECL give__Getdays(void) { return give_block(_Getdays()); }
+static char * CDECL give__Getmonths(void) { return give_block(_Getmonths()); }
+static wchar_t * CDECL give__W_Getdays(void) { return give_block(_W_Getdays()); }
+static wchar_t * CDECL give__W_Getmonths(void) { return give_block(_W_Getmonths()); }
+static char * CDECL give__tempnam(const char *dir, const char *prefix) { return give_block(_tempnam(dir, prefix)); }
+static wchar_t * CDECL give__wtempnam(const wchar_t *dir, const wchar_t *prefix) { return give_block(_wtempnam(dir, prefix)); }
+
+static char * CDECL give__getcwd(char *buf, int size)
+{
+    char *ret = _getcwd(buf, size);
+    return buf ? ret : give_block(ret);
+}
+
+static wchar_t * CDECL give__wgetcwd(wchar_t *buf, int size)
+{
+    wchar_t *ret = _wgetcwd(buf, size);
+    return buf ? ret : give_block(ret);
+}
+
+static char * CDECL give__getdcwd(int drive, char *buf, int size)
+{
+    char *ret = _getdcwd(drive, buf, size);
+    return buf ? ret : give_block(ret);
+}
+
+static wchar_t * CDECL give__wgetdcwd(int drive, wchar_t *buf, int size)
+{
+    wchar_t *ret = _wgetdcwd(drive, buf, size);
+    return buf ? ret : give_block(ret);
+}
+
+static char * CDECL give__fullpath(char *buf, const char *path, size_t size)
+{
+    char *ret = _fullpath(buf, path, size);
+    return buf ? ret : give_block(ret);
+}
+
+static wchar_t * CDECL give__wfullpath(wchar_t *buf, const wchar_t *path, size_t size)
+{
+    wchar_t *ret = _wfullpath(buf, path, size);
+    return buf ? ret : give_block(ret);
+}
+
+static int CDECL give__dupenv_s(char **buffer, size_t *count, const char *name)
+{
+    int ret = _dupenv_s(buffer, count, name);
+
+    if (ret || !*buffer || (*buffer = give_block(*buffer))) return ret;
+    if (count) *count = 0;
+    return ENOMEM;
+}
+
+static int CDECL give__wdupenv_s(wchar_t **buffer, size_t *count, const wchar_t *name)
+{
+    int ret = _wdupenv_s(buffer, count, name);
+
+    if (ret || !*buffer || (*buffer = give_block(*buffer))) return ret;
+    if (count) *count = 0;
+    return ENOMEM;
+}
+
+/* this block holds pointers into itself */
+static void * CDECL give__Gettnames(void)
+{
+    __lc_time_data *names = _Gettnames(), *ret;
+    unsigned int i;
+    size_t size;
+
+    if (!names) return NULL;
+    size = _msize(names);
+    if ((ret = give_malloc(size)))
+    {
+        memcpy(ret, names, size);
+        for (i = 0; i < ARRAY_SIZE(ret->str.str); i++)
+            ret->str.str[i] = (char *)ret + (names->str.str[i] - (char *)names);
+        for (i = 0; i < ARRAY_SIZE(ret->wstr.wstr); i++)
+            ret->wstr.wstr[i] = (wchar_t *)((char *)ret + ((char *)names->wstr.wstr[i] - (char *)names));
+    }
+    else *_errno() = ENOMEM;
+    free(names);
+    return ret;
+}
+
+static const struct
+{
+    const char *name;
+    void *func;
+} give_funcs[] =
+{
+#define X(name) { #name, give_ ## name }
+    X(_Getdays), X(_Getmonths), X(_Gettnames), X(_W_Getdays), X(_W_Getmonths),
+    { "_W_Gettnames", give__Gettnames },
+    X(_dupenv_s), X(_fullpath), X(_getcwd), X(_getdcwd), X(_strdup), X(_tempnam),
+    X(_wcsdup), X(_wdupenv_s), X(_wfullpath), X(_wgetcwd), X(_wgetdcwd), X(_wtempnam)
+#undef X
+};
+
+/* mov %rsp,%rax; mov %rbx,0x20(%rax); push %rbp; pop %rbp; jmp rel32 */
+static const BYTE entry_sequence[] = { 0x48,0x8b,0xc4,0x48,0x89,0x58,0x20,0x55,0x5d,0xe9 };
+
+/* Called where the CRT start-up code of every x64 module comes by before its
+ * own code runs. */
+void msvcrt_check_give_alloc(void)
+{
+    static LONG state;  /* 0 not known yet, 1 off or done */
+    static const DWORD len = sizeof(entry_sequence) + sizeof(LONG);
+    unsigned int i, count = 0;
+    HMODULE module;
+    BYTE *entry;
+    WCHAR sw[4];
+    DWORD old, err;
+
+    if (state) return;
+
+    err = GetLastError();
+    if (GetEnvironmentVariableW(L"MADEIRA_UCRT_GIVE_ALLOC", sw, ARRAY_SIZE(sw)) != 1 || sw[0] != '1')
+    {
+        InterlockedExchange(&state, 1);
+        goto done;
+    }
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, L"ucrtbase.dll", &module)) goto done;
+    if (!(entry = (BYTE *)GetProcAddress(module, "malloc"))) goto done;
+    if (!memcmp(entry, entry_sequence, sizeof(entry_sequence))) goto done;  /* not redirected (yet) */
+    if (InterlockedCompareExchange(&state, 1, 0)) goto done;
+
+    give_malloc = (void *)entry;
+    for (i = 0; i < ARRAY_SIZE(give_funcs); i++)
+    {
+        INT_PTR offset;
+
+        if (!(entry = (BYTE *)GetProcAddress(module, give_funcs[i].name))) continue;
+        offset = (BYTE *)give_funcs[i].func - (entry + len);
+        /* leave it alone if the program redirected this one as well */
+        if (memcmp(entry, entry_sequence, sizeof(entry_sequence)) || offset != (LONG)offset) continue;
+        if (!VirtualProtect(entry, len, PAGE_EXECUTE_READWRITE, &old)) continue;
+        *(LONG UNALIGNED *)(entry + sizeof(entry_sequence)) = offset;
+        VirtualProtect(entry, len, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), entry, len);
+        count++;
+    }
+    ERR("[crt-give] rev=1 malloc is redirected (first bytes %02x %02x %02x %02x %02x): %u of %u functions that give "
+        "memory away now use it (MADEIRA_UCRT_GIVE_ALLOC=0 disables)\n", ((BYTE *)give_malloc)[0],
+        ((BYTE *)give_malloc)[1], ((BYTE *)give_malloc)[2], ((BYTE *)give_malloc)[3], ((BYTE *)give_malloc)[4],
+        count, (unsigned int)ARRAY_SIZE(give_funcs));
+done:
+    SetLastError(err);
+}
+#endif

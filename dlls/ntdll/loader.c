@@ -4649,6 +4649,26 @@ static BOOL madeira_msvcr_mixed_builtin( const WCHAR *load_path, const WCHAR *na
 #endif
 
 #ifdef __arm64ec__
+/* The same for a full path outside the Windows folder: LoadLibrary( "C:\\Game\\12on7\\d3d12.dll" ) with no such file fails
+ * on Windows, and the fallback answered with Wine's own d3d12. Off by default, because a game copy that lacks a file may
+ * run on that answer today: env.MADEIRA_FULL_PATH_MISSING = 1 turns it on. */
+static BOOL madeira_full_path_missing( const WCHAR *libname )
+{
+    static int on = -1;
+
+    if (RtlDetermineDosPathNameType_U( libname ) != RtlPathTypeDriveAbsolute) return FALSE;
+    if (!wcsnicmp( libname + 1, L":\\windows\\", 10 ) || !wcsnicmp( libname + 1, L":/windows/", 10 )) return FALSE;
+    if (on < 0)
+    {
+        UNICODE_STRING nm, val;
+        WCHAR buf[8];
+        RtlInitUnicodeString( &nm, L"MADEIRA_FULL_PATH_MISSING" );
+        val.Buffer = buf; val.Length = 0; val.MaximumLength = sizeof(buf);
+        on = !RtlQueryEnvironmentVariable_U( NULL, &nm, &val ) && val.Length == sizeof(WCHAR) && buf[0] == '1';
+    }
+    return on;
+}
+
 /* iOS-Madeira: the mixed-arch fallback below loads sysx64\<basename> when a
  * load fails. When the file is simply not there (STATUS_DLL_NOT_FOUND) and the
  * name is relative with a folder in it, such as the
@@ -4663,7 +4683,7 @@ static BOOL madeira_skip_folder_fallback( const WCHAR *libname )
     static LONG logged;
 
     if (!contains_path( libname )) return FALSE;
-    if (RtlDetermineDosPathNameType_U( libname ) != RtlPathTypeRelative) return FALSE;
+    if (RtlDetermineDosPathNameType_U( libname ) != RtlPathTypeRelative && !madeira_full_path_missing( libname )) return FALSE;
     if (enabled < 0)
     {
         UNICODE_STRING nm, val;

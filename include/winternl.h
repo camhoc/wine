@@ -2020,6 +2020,10 @@ typedef enum _PROCESSINFOCLASS {
      * of truth for B — wow64.dll and the FEX WoW64 module each read it once
      * at process init.  No environment variables, no cross-process globals. */
     ProcessWineIosWowGuestBase = 1010,
+    /* madeira [short-map-fex-arena]: ULONG_PTR[2] = the FEX arena [base, end) for
+     * the WoW64 emulator, 0/0 when there is none, it is off, or the emulator's
+     * own bands can hold it. */
+    ProcessWineIosFexArena = 1011,
 #endif
 } PROCESSINFOCLASS;
 

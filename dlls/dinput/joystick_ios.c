@@ -844,6 +844,28 @@ static HRESULT ios_joystick_unacquire( IDirectInputDevice8W *iface )
     return DI_OK;
 }
 
+/* CreateDevice takes three names for a joystick: the instance GUID from EnumDevices, GUID_Joystick (the first joystick)
+ * and the product GUID. joystick_hid.c get_instance_from_guid knows all three, but the host pad is not in its list, so a
+ * game that uses one of the last two got DIERR_DEVICENOTREG for a pad it had just been shown. For those two the answer is
+ * yes only while the pad is shown and connected; joystick_hid.c looks otherwise.
+ * env.MADEIRA_DINPUT_PAD_GUIDS = 0: the instance GUID only, as before. */
+BOOL ios_joystick_matches( const GUID *guid )
+{
+    static int on = -1;
+    DIDEVICEINSTANCEW instance = { .dwSize = sizeof(instance) };
+    GUID product = dinput_pidvid_guid;
+
+    if (IsEqualGUID( &ios_joystick_guid, guid )) return TRUE;
+    product.Data1 = MAKELONG( IOS_JOYSTICK_VID, IOS_JOYSTICK_PID );
+    if (!IsEqualGUID( &GUID_Joystick, guid ) && !IsEqualGUID( &product, guid )) return FALSE;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_DINPUT_PAD_GUIDS" );
+        on = !(e && e[0] == '0');
+    }
+    return on && SUCCEEDED(ios_joystick_enum_device( 0, 0, &instance, 0x0800, 0 ));
+}
+
 HRESULT ios_joystick_create_device( struct dinput *dinput, const GUID *guid, IDirectInputDevice8W **out )
 {
     static const DIPROPHEADER filter =

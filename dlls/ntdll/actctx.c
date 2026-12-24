@@ -3201,7 +3201,8 @@ static WCHAR *lookup_manifest_file( HANDLE dir, struct assembly_identity *ai )
     RtlInitUnicodeString( &lookup_us, lookup );
 
 #ifdef __arm64ec__
-    if (!wcsncmp( lookup, L"amd64_", 6 )) memcpy( lookup, L"a??", 3 * sizeof(WCHAR) );
+    /* madeira (studio-by-hand): "*" became "arm64" above, but this is an x64 process: an amd64 assembly is its own */
+    if (!wcsncmp( lookup, L"amd64_", 6 ) || !wcsncmp( lookup, L"arm64_", 6 )) memcpy( lookup, L"a??", 3 * sizeof(WCHAR) );
 #endif
 
     if (!NtQueryDirectoryFile( dir, 0, NULL, NULL, &io, buffer, sizeof(buffer),

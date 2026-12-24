@@ -514,6 +514,21 @@ static ULONGLONG qpc_relief_step( DWORD tid, ULONGLONG c, ULONGLONG d, ULONGLONG
     return after;
 }
 
+static BOOL qpc_tight_sync(void)
+{
+    static LONG mode;   /* 0 not yet, 1 off, 2 on */
+
+    if (!mode)
+    {
+        UNICODE_STRING name = RTL_CONSTANT_STRING( L"MADEIRA_QPC_TIGHT_SYNC" );
+        WCHAR buf[2];
+        UNICODE_STRING value = { 0, sizeof(buf), buf };
+
+        mode = (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) && value.Length == sizeof(WCHAR) && buf[0] == '0') ? 1 : 2;
+    }
+    return mode == 2;
+}
+
 BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter )
 {
     ULONGLONG c;
@@ -535,8 +550,14 @@ BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter
         NtQueryPerformanceCounter( &sys, NULL );
         c1 = qpc_read_cntvct();
         off = sys.QuadPart - (LONGLONG)qpc_to_ticks( c0 + (c1 - c0) / 2 );
-        if (!qpc_last_sync || off > qpc_offset + TICKSPERSEC / 1000) qpc_offset = off;
-        qpc_last_sync = c1;
+        /* A thread that lost its core between the reads gets an offset that is too large by up to half that time, and
+         * an offset never goes back: the clock then stayed ahead for good. Take only a comparison made within 200 us;
+         * a missed one is made again at the next read. env.MADEIRA_QPC_TIGHT_SYNC = 0: take every one, as before. */
+        if (!qpc_last_sync || c1 - c0 < qpc_freq / 5000 || !qpc_tight_sync())
+        {
+            if (!qpc_last_sync || off > qpc_offset + TICKSPERSEC / 1000) qpc_offset = off;
+            qpc_last_sync = c1;
+        }
         c = c1;
     }
     counter->QuadPart = (LONGLONG)qpc_to_ticks( c ) + qpc_offset;

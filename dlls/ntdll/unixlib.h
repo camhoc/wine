@@ -132,6 +132,7 @@ struct ios_get_fex_arena_params
 {
     ULONG64 base;   /* OUT: 0 when no arena was reserved */
     ULONG64 end;    /* OUT: exclusive */
+    ULONG64 min_size; /* OUT: smallest arena the PE side may hand over (short-map-fex-arena) */
 };
 
 /* A PE loader write made after an ARM64EC image was copied into the iOS JIT

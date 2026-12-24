@@ -593,6 +593,15 @@ static size_t cmsg_align_32( size_t len )
 
 /* we assume that cmsg_data does not require translation, which is currently
  * true for all messages */
+/* From Wine 77f392c0 (Paul Gofman): the copy took 16 bytes too many of each message and wrote them behind the caller's buffer, and
+ * the room check asked for 16 bytes too many. env.MADEIRA_WSA_CONTROL_COPY = 0: as before. */
+static int wsa_control_copy_exact(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv( "MADEIRA_WSA_CONTROL_COPY" ); on = !(e && e[0] == '0'); }
+    return on;
+}
+
 static int wow64_translate_control( const WSABUF *control64, struct afd_wsabuf_32 *control32 )
 {
     char *const buf32 = afd_guest_ptr(control32->buf);
@@ -604,8 +613,9 @@ static int wow64_translate_control( const WSABUF *control64, struct afd_wsabuf_3
     {
         struct cmsghdr_32 *cmsg32 = (struct cmsghdr_32 *)ptr32;
         const WSACMSGHDR *cmsg64 = (const WSACMSGHDR *)ptr64;
+        ULONG data_len = cmsg64->cmsg_len - (wsa_control_copy_exact() ? sizeof(*cmsg64) : 0);
 
-        if (ptr32 + sizeof(*cmsg32) + cmsg_align_32( cmsg64->cmsg_len ) > buf32 + max_len)
+        if (ptr32 + sizeof(*cmsg32) + cmsg_align_32( data_len ) > buf32 + max_len)
         {
             control32->len = 0;
             return 0;
@@ -614,14 +624,14 @@ static int wow64_translate_control( const WSABUF *control64, struct afd_wsabuf_3
         cmsg32->cmsg_len = cmsg64->cmsg_len - sizeof(*cmsg64) + sizeof(*cmsg32);
         cmsg32->cmsg_level = cmsg64->cmsg_level;
         cmsg32->cmsg_type = cmsg64->cmsg_type;
-        memcpy( cmsg32 + 1, cmsg64 + 1, cmsg64->cmsg_len );
+        memcpy( cmsg32 + 1, cmsg64 + 1, data_len );
 
         ptr64 += WSA_CMSG_ALIGN( cmsg64->cmsg_len );
         ptr32 += cmsg_align_32( cmsg32->cmsg_len );
     }
 
     control32->len = ptr32 - buf32;
-    FIXME("-> %d\n", control32->len);
+    TRACE("-> %d\n", control32->len);
     return 1;
 }
 

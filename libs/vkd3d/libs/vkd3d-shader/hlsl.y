@@ -266,6 +266,28 @@ static bool explicit_compatible_data_types(struct hlsl_ctx *ctx, struct hlsl_typ
     return hlsl_types_are_componentwise_compatible(ctx, src, dst);
 }
 
+/* Madeira [hlsl-sampler-param]: "sampler" does not say which texture type it reads, and "sampler2D" and the
+ * others do; Microsoft's compiler takes one for the other, so a function with a sampler2D parameter can be
+ * called with a plain "sampler". Two different exact types, and comparison samplers, still do not match.
+ * Only calls that had no match before are changed. Off: env.MADEIRA_HLSL_SAMPLER_PARAM = 0. */
+static bool sampler_types_are_interchangeable(const struct hlsl_type *src, const struct hlsl_type *dst)
+{
+    static int off = -1;
+
+    if (src->class != HLSL_CLASS_SAMPLER || dst->class != HLSL_CLASS_SAMPLER || src->sampler_dim == dst->sampler_dim)
+        return false;
+    if (src->sampler_dim == HLSL_SAMPLER_DIM_COMPARISON || dst->sampler_dim == HLSL_SAMPLER_DIM_COMPARISON)
+        return false;
+    if (src->sampler_dim != HLSL_SAMPLER_DIM_GENERIC && dst->sampler_dim != HLSL_SAMPLER_DIM_GENERIC)
+        return false;
+    if (off < 0)
+    {
+        const char *e = getenv("MADEIRA_HLSL_SAMPLER_PARAM");
+        off = e && e[0] == '0' && !e[1];
+    }
+    return !off;
+}
+
 static bool implicit_compatible_data_types(struct hlsl_ctx *ctx, struct hlsl_type *src, struct hlsl_type *dst)
 {
     if (hlsl_is_numeric_type(src) != hlsl_is_numeric_type(dst))
@@ -326,6 +348,9 @@ static bool implicit_compatible_data_types(struct hlsl_ctx *ctx, struct hlsl_typ
         }
     }
 
+    if (sampler_types_are_interchangeable(src, dst))
+        return true;
+
     return hlsl_types_are_componentwise_equal(ctx, src, dst);
 }
 
@@ -357,6 +382,9 @@ static struct hlsl_ir_node *add_cast(struct hlsl_ctx *ctx, struct hlsl_block *bl
 
     if (src_type->class == HLSL_CLASS_NULL)
         return node;
+
+    if (sampler_types_are_interchangeable(src_type, dst_type))
+        return node;   /* An object: nothing to convert, and only a load can stand for one. */
 
     return hlsl_block_add_cast(ctx, block, node, dst_type, loc);
 }
@@ -2959,6 +2987,7 @@ static uint32_t get_argument_conversion_mask(const struct hlsl_ir_var *parameter
         COMPONENT_TYPE_MISMATCH       = 1u << 2,
         COMPONENT_TYPE_CLASS_MISMATCH = 1u << 3,
         COMPONENT_COUNT_NARROWING     = 1u << 4,
+        SAMPLER_TYPE_MISMATCH         = 1u << 5,
     };
     struct
     {
@@ -2967,6 +2996,10 @@ static uint32_t get_argument_conversion_mask(const struct hlsl_ir_var *parameter
         unsigned int count, width;
     } p, a;
     uint32_t mask = 0;
+
+    /* An overload with the sampler's own type goes first. */
+    if (sampler_types_are_interchangeable(arg->data_type, parameter->data_type))
+        return SAMPLER_TYPE_MISMATCH;
 
     /* TODO: Non-numeric types. */
     if (!hlsl_is_numeric_type(arg->data_type))
@@ -5781,6 +5814,17 @@ static void log_no_compatible_call(struct hlsl_ctx *ctx, const char *name,
     }
 }
 
+/* Madeira [hlsl-sampler-param]: whether the call fits only because one kind of sampler is taken for another. */
+static bool call_converts_sampler(const struct hlsl_ir_function_decl *decl, const struct parse_initializer *args)
+{
+    for (unsigned int i = 0; i < args->args_count && i < decl->parameters.count; ++i)
+    {
+        if (sampler_types_are_interchangeable(args->args[i]->data_type, decl->parameters.vars[i]->data_type))
+            return true;
+    }
+    return false;
+}
+
 static struct hlsl_block *add_call(struct hlsl_ctx *ctx, const char *name,
         struct parse_initializer *args, const struct vkd3d_shader_location *loc)
 {
@@ -5793,7 +5837,13 @@ static struct hlsl_block *add_call(struct hlsl_ctx *ctx, const char *name,
             goto fail;
     }
 
-    if ((decl = find_function_call(ctx, name, args, false, loc)))
+    decl = find_function_call(ctx, name, args, false, loc);
+    /* A call that went to a built-in function before still does. */
+    if (decl && call_converts_sampler(decl, args) && bsearch(name, intrinsic_functions,
+            ARRAY_SIZE(intrinsic_functions), sizeof(*intrinsic_functions), intrinsic_function_name_compare))
+        decl = NULL;
+
+    if (decl)
     {
         if (!add_user_call(ctx, decl, args, loc))
             goto fail;

@@ -408,7 +408,50 @@ static const KBDTABLES kbdus_tables =
 };
 
 static LONG clipping_cursor; /* clipping thread counter */
-static LONG enable_mouse_in_pointer = -1;
+/* Every Windows program here shares this file's variables, and EnableMouseInPointer is a choice of one program: keep it
+ * per program. env.MADEIRA_MOUSE_POINTER_OWN = 0: one for all, as before. */
+struct mouse_pointer_state
+{
+    struct mouse_pointer_state *next;
+    void *peb;
+    DWORD pid;
+    LONG enabled;  /* -1 = never set */
+};
+
+static LONG *mouse_in_pointer(void)
+{
+    static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    static struct mouse_pointer_state *states, shared = { .enabled = -1 };
+    static int own = -1;
+    void *peb = NtCurrentTeb()->Peb;
+    DWORD pid = GetCurrentProcessId();
+    struct mouse_pointer_state *state;
+
+    if (own < 0)
+    {
+        const char *e = getenv( "MADEIRA_MOUSE_POINTER_OWN" );
+        own = !(e && e[0] == '0');
+    }
+    if (!own) return &shared.enabled;
+
+    pthread_mutex_lock( &mutex );
+    for (state = states; state; state = state->next) if (state->peb == peb) break;
+    if (!state && (state = calloc( 1, sizeof(*state) )))
+    {
+        state->peb = peb;
+        state->next = states;
+        states = state;
+    }
+    if (!state) state = &shared;
+    else if (state->pid != pid)  /* new, or an ended program had this PEB */
+    {
+        state->pid = pid;
+        state->enabled = -1;
+    }
+    pthread_mutex_unlock( &mutex );
+    return &state->enabled;
+}
+
 static LONG last_frame = 0;
 
 struct pointer
@@ -2750,7 +2793,7 @@ BOOL WINAPI NtUserEnableMouseInPointer( BOOL enable )
 
     TRACE( "enable %u\n", enable );
 
-    if ((prev = InterlockedCompareExchange( &enable_mouse_in_pointer, !!enable, -1 )) != -1 && prev != enable)
+    if ((prev = InterlockedCompareExchange( mouse_in_pointer(), !!enable, -1 )) != -1 && prev != enable)
     {
         RtlSetLastWin32Error( ERROR_ACCESS_DENIED );
         return FALSE;
@@ -2774,14 +2817,14 @@ BOOL WINAPI NtUserEnableMouseInPointerForThread( void )
  */
 BOOL WINAPI NtUserIsMouseInPointerEnabled(void)
 {
-    BOOL ret = ReadNoFence( &enable_mouse_in_pointer ) == 1;
+    BOOL ret = ReadNoFence( mouse_in_pointer() ) == 1;
     TRACE( "-> %d.\n", ret );
     return ret;
 }
 
 BOOL is_mouse_in_pointer_enabled( HWND hwnd )
 {
-    return ReadNoFence( &enable_mouse_in_pointer ) == 1;
+    return ReadNoFence( mouse_in_pointer() ) == 1;
 }
 
 static BOOL is_captured_by_system(void)

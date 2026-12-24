@@ -173,6 +173,29 @@ static inline struct ec_thread_state *ec_state( void )
 #define ec_win          (ec_state()->win)
 #define ml633_root_used (ec_state()->root_used)
 
+/* How many frames a search for a handler may pass. 65536 is less than a stack holds: thread stacks here are at least
+ * 8 MB (virtual_ios.c), and a recursion of the smallest usual x64 frame (sub rsp,28h) puts 174762 frames in that. The
+ * search then ended before the __except that waits for the stack overflow, and the program ended. The walk still stops at
+ * once when it makes no progress. env.MADEIRA_DEEP_UNWIND = 0: 65536 frames, as before. */
+static ULONG ec_max_frames( ULONG_PTR stack_size )
+{
+    static LONG mode;   /* 0 not yet, 1 off, 2 on */
+
+    if (!mode)
+    {
+        UNICODE_STRING name, value;
+        WCHAR buffer[2];
+
+        RtlInitUnicodeString( &name, L"MADEIRA_DEEP_UNWIND" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        mode = (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) &&
+                value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+    }
+    return (ULONG)min( stack_size / 16, mode == 2 ? 0x100000 : 0x10000 );
+}
+
 static void ec_stack_window_begin( ULONG_PTR rsp )
 {
     MEMORY_BASIC_INFORMATION mbi;
@@ -214,7 +237,7 @@ static void ec_stack_window_begin( ULONG_PTR rsp )
      * generous for AAPCS64), with an absolute ceiling so a huge stack cannot buy
      * an unbounded walk. Repeated (pc,frame) pairs are caught separately — a
      * non-advancing walk is corrupt no matter how much budget remains. */
-    ec_win.budget = (ULONG)min( (hi - base) / 16, 65536 );
+    ec_win.budget = ec_max_frames( hi - base );
     if (ec_win.budget < 256) ec_win.budget = 256;
     ec_win.last_frame = 0;
     ec_win.on_emu = FALSE;
@@ -816,7 +839,7 @@ NTSTATUS arm64ec_process_init_dispatchers( HMODULE module )
          * ios_teb_tsd_offset avoids this only because its reader goes through
          * GetProcAddress on the live module. The unix side has one copy per
          * Mach task and cannot be duplicated, so it is the authoritative source. */
-        struct ios_get_fex_arena_params arena_params = { 0, 0 };
+        struct ios_get_fex_arena_params arena_params = { 0, 0, 0 };
         ULONG_PTR ios_fex_arena_base = 0, ios_fex_arena_end = 0;
         ULONG_PTR *band_base = RtlFindExportedRoutineByName( module, "ios_fex_band_base" );
         ULONG_PTR *band_end  = RtlFindExportedRoutineByName( module, "ios_fex_band_end" );
@@ -845,7 +868,10 @@ NTSTATUS arm64ec_process_init_dispatchers( HMODULE module )
             else if (e <= b)                  why = "end is not above base";
             else if (b & 0xffff)              why = "base is not 64K aligned";
             else if (e & 0xffff)              why = "end is not 64K aligned";
-            else if (e - b < 0x40000000ull)   why = "range is under the 1GB minimum";
+            /* madeira [short-map-fex-arena]: the unix side gives the minimum: 1 GB, or 512 MB
+             * for the smaller arena beside a held 32-bit slot on a 454 GB map. */
+            else if (e - b < (arena_params.min_size ? arena_params.min_size : 0x40000000ull))
+                                              why = "range is under the minimum size";
 
             if (why)
             {
@@ -1446,6 +1472,61 @@ static void ios_page_history_note( char kind, void *addr, SIZE_T size, ULONG pro
     page_history[i].kind = kind;
 }
 
+/* Madeira [lazy-ph-notify] rev=lazy-ph-notify-1 (env MADEIRA_LAZY_PH_NOTIFY = 1 turns it on; unset = off).
+ *
+ * virtual_ios.c keeps only the first 16 MB of a 64 MB to 1 GB placeholder reserved ("[lazy-ph] ml1310")
+ * and hands the addresses behind it to other allocations, while the program is told it owns the whole
+ * range. The emulator was told the same: a coalesce of the program's pieces arrived as a FREE of the
+ * whole range, and it forgot that live code sits there. BeamNG.drive, build 235, 2 player logs:
+ *   [lazy-ph] ml1310 placeholder 0x7db79f0000-0x7dd79f0000 (512 MB): first 16 MB reserved
+ *   [iOS-xrem] via=aligned #1 0x7db7a30000-0x7dd79f0000          (Chromium's renderer thread)
+ *   NoExec instruction in entry block: 7DCF7C6A9A                  (LuaJIT's code, live since +30 s)
+ *
+ * A coalesce joins free placeholders. It frees nothing, and what they held before was reported when it was
+ * freed, so there is nothing to report. A new placeholder is reported up to the first 16 MB: a first-step
+ * placement can have live memory of others behind it. The program sees no difference. */
+#define IOS_LAZY_PH_MIN   ((SIZE_T)64 << 20)   /* the same numbers as virtual_ios.c */
+#define IOS_LAZY_PH_MAX   ((SIZE_T)1 << 30)
+#define IOS_LAZY_PH_STEP  ((SIZE_T)16 << 20)
+
+static BOOL ios_lazy_ph_notify_on(void)
+{
+    static int mode;
+
+    if (!mode)
+    {
+        UNICODE_STRING name, value;
+        WCHAR buffer[2];
+
+        RtlInitUnicodeString( &name, L"MADEIRA_LAZY_PH_NOTIFY" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        mode = (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) &&
+                value.Length == sizeof(WCHAR) && buffer[0] == '1') ? 2 : 1;
+    }
+    return mode == 2;
+}
+
+/* the part of a successful allocation the emulator is told about */
+static SIZE_T ios_lazy_ph_alloc_size( SIZE_T size, ULONG type )
+{
+    if (!(type & MEM_RESERVE_PLACEHOLDER) || size < IOS_LAZY_PH_MIN || size >= IOS_LAZY_PH_MAX) return size;
+    return ios_lazy_ph_notify_on() ? IOS_LAZY_PH_STEP : size;
+}
+
+/* TRUE: this free is a coalesce, the emulator is not told */
+static BOOL ios_lazy_ph_skip_free( void *addr, SIZE_T size, ULONG type )
+{
+    static LONG logged;
+
+    if (!(type & MEM_COALESCE_PLACEHOLDERS) || !ios_lazy_ph_notify_on()) return FALSE;
+    if (InterlockedIncrement( &logged ) <= 8)
+        ERR( "[lazy-ph-notify] rev=lazy-ph-notify-1 coalesce of %p+%Ix is not reported to the emulator as a free"
+             " (MADEIRA_LAZY_PH_NOTIFY=0 turns this off)\n", addr, size );
+    return TRUE;
+}
+
 NTSTATUS SYSCALL_API NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR zero_bits,
                                               SIZE_T *size_ptr, ULONG type, ULONG protect )
 {
@@ -1507,7 +1588,9 @@ NTSTATUS SYSCALL_API NtAllocateVirtualMemoryEx( HANDLE process, PVOID *ret, SIZE
 
     if (!is_current) send_cross_process_notification( process, CrossProcessPostVirtualAlloc,
                                                       *ret, *size_ptr, 3, type, protect, status );
-    else if (pNotifyMemoryAlloc) pNotifyMemoryAlloc( *ret, *size_ptr, type, protect, TRUE, status );
+    else if (pNotifyMemoryAlloc)
+        pNotifyMemoryAlloc( *ret, status ? *size_ptr : ios_lazy_ph_alloc_size( *size_ptr, type ),
+                            type, protect, TRUE, status );
 
     leave_syscall_callback();
     return status;
@@ -2576,19 +2659,21 @@ NTSTATUS SYSCALL_API NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_
 {
     BOOL is_current = RtlIsCurrentProcess( process );
     NTSTATUS status;
+    BOOL skip;
 
     if (!enter_syscall_callback())
         return syscall_NtFreeVirtualMemory( process, addr_ptr, size_ptr, type );
 
+    skip = is_current && ios_lazy_ph_skip_free( *addr_ptr, *size_ptr, type );
     if (!is_current) send_cross_process_notification( process, CrossProcessPreVirtualFree,
                                                       *addr_ptr, *size_ptr, 2, type, 0 );
-    else if (pNotifyMemoryFree) pNotifyMemoryFree( *addr_ptr, *size_ptr, type, FALSE, 0 );
+    else if (pNotifyMemoryFree && !skip) pNotifyMemoryFree( *addr_ptr, *size_ptr, type, FALSE, 0 );
 
     status = syscall_NtFreeVirtualMemory( process, addr_ptr, size_ptr, type );
 
     if (!is_current) send_cross_process_notification( process, CrossProcessPostVirtualFree,
                                                       *addr_ptr, *size_ptr, 2, type, status );
-    else if (pNotifyMemoryFree) pNotifyMemoryFree( *addr_ptr, *size_ptr, type, TRUE, status );
+    else if (pNotifyMemoryFree && !skip) pNotifyMemoryFree( *addr_ptr, *size_ptr, type, TRUE, status );
 
     /* ml386 probe (task #57): same-region free livelock — CEF calls
      * NtFreeVirtualMemory on ONE 64KB range thousands of times while making no
@@ -3088,7 +3173,7 @@ static BOOL process_strips_volatile_metadata(void)
 
     if (strips == -1)
     {
-        /* iOS-Madeira: on by default for ...\game\bin\win64\cs2.exe only (Cameron, Dec 2 2026: CS2 does not run on
+        /* iOS-Madeira: on by default for ...\game\bin\win64\cs2.exe only (the maintainer, Dec 2 2026: CS2 does not run on
          * 184); env MADEIRA_CS2_VOLATILE_STRIP = 0 (CS2's own config) turns it off. */
         const UNICODE_STRING *path = &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName;
         SIZE_T len = path->Length / sizeof(WCHAR), suffix = ARRAY_SIZE(cs2W) - 1;
@@ -7556,7 +7641,7 @@ static NTSTATUS call_seh_handlers_impl( EXCEPTION_RECORD *rec, CONTEXT *orig_con
         }
 
         if ((dispatch.ControlPc == prev_pc && dispatch.EstablisherFrame == prev_frame) ||
-            ++walk_steps > 0x10000)
+            ++walk_steps > max( 0x10000, ec_win.budget ))
         {
             /* iOS-Madeira ml327 LIVELOCK BREAKER.
              *
