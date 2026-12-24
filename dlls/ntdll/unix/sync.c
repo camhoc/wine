@@ -3639,26 +3639,44 @@ NTSTATUS WINAPI NtYieldExecution(void)
     {
         static __thread unsigned long long ios_last_yield_ns;
         static __thread unsigned ios_yield_streak;
+        static __thread unsigned long long ios_yield_began_ns;
         struct timespec ts;
         unsigned long long now;
         clock_gettime( CLOCK_MONOTONIC, &ts );
         now = (unsigned long long)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+        /* yield-nap-after: 256 yields are over in less than 100 us, so a program whose graphics thread hands over with Sleep(0)
+         * (wined3d, older games) slept on every short wait. madeira.cfg yield-nap-after-us = 2000 counts time instead: a wait
+         * has to go on for 2 ms before it naps, and a gap of 50 us starts a new one. Idea and numbers from DroidDeck for iOS
+         * ea8f9e2 (GPL-3.0), which measured Peggle at 58 pictures a second instead of 20. 0 (default): the count above. */
+        static long long ios_yafter;
         static long long ios_ysleep = -1, ios_ystreak = 256;   /* ml1124: madeira.cfg yield-sleep-us (default 100, 0 = never sleep), yield-streak (256) */
         if (ios_ysleep < 0)
         {
             ios_ystreak = madeira_cfg_int( "yield-streak", 256 );
             ios_ysleep = madeira_cfg_int( "yield-sleep-us", 100 );
+            ios_yafter = madeira_cfg_int( "yield-nap-after-us", 0 );
+            if (ios_yafter < 0) ios_yafter = 0;
             if (ios_ysleep < 0) ios_ysleep = 0;
-            fprintf( stderr, "[sync-census] ml1124 adaptive yield: sleep %lld us after %lld back-to-back yields%s\n",
+            if (ios_yafter)
+                fprintf( stderr, "[yield-nap] a thread naps %lld us only after %lld us of one wait without a pause\n",
+                         ios_ysleep, ios_yafter );
+            else fprintf( stderr, "[sync-census] ml1124 adaptive yield: sleep %lld us after %lld back-to-back yields%s\n",
                      ios_ysleep, ios_ystreak, ios_ysleep ? "" : " (DISABLED)" );
         }
         if (now - ios_last_yield_ns < 2000000ull) ios_yield_streak++; else ios_yield_streak = 0;
+        if (ios_yafter && now - ios_last_yield_ns > 50000ull) ios_yield_began_ns = now;
         ios_last_yield_ns = now;
         __sync_fetch_and_add( &ios_xp_yield, 1 );   /* ml1131 */
-        if (ios_ysleep && ios_yield_streak > ios_ystreak)
+        if (ios_ysleep && (ios_yafter ? now - ios_yield_began_ns > (unsigned long long)ios_yafter * 1000
+                                      : ios_yield_streak > ios_ystreak))
         {
             __sync_fetch_and_add( &ios_xp_yield_slept, 1 );
             usleep( (useconds_t)ios_ysleep );
+            if (ios_yafter)   /* the nap itself is no gap: the same wait goes on */
+            {
+                clock_gettime( CLOCK_MONOTONIC, &ts );
+                ios_last_yield_ns = (unsigned long long)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+            }
             return STATUS_SUCCESS;
         }
     }

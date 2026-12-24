@@ -206,6 +206,27 @@ static const ID3DX11DataLoaderVtbl resourcedataloadervtbl =
     resourcedataloader_Destroy
 };
 
+/* d3dx hresult. From the BCD fork by thebcd69 (tools/patch-wine-d3dx-hresult.py, GPL-3.0; see LICENSE-BCD.md), changed for Madeira 2026-12-24.
+ * pHResult gets the same result the function returns, as Microsoft documents. Off: env.MADEIRA_D3DX_HRESULT = 0. */
+static BOOL madeira_d3dx_hresult(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        char v[4];
+        DWORD n = GetEnvironmentVariableA("MADEIRA_D3DX_HRESULT", v, sizeof(v));
+        on = !(n == 1 && v[0] == '0');
+    }
+    return on;
+}
+
+static HRESULT d3dx_store_hresult(HRESULT hr, HRESULT *hresult)
+{
+    if (hresult && madeira_d3dx_hresult())
+        *hresult = hr;
+    return hr;
+}
+
 HRESULT WINAPI D3DX11CompileFromMemory(const char *data, SIZE_T data_size, const char *filename,
         const D3D10_SHADER_MACRO *defines, ID3D10Include *include, const char *entry_point,
         const char *target, UINT sflags, UINT eflags, ID3DX11ThreadPump *pump, ID3D10Blob **shader,
@@ -220,8 +241,8 @@ HRESULT WINAPI D3DX11CompileFromMemory(const char *data, SIZE_T data_size, const
     if (pump)
         FIXME("Unimplemented ID3DX11ThreadPump handling.\n");
 
-    return D3DCompile(data, data_size, filename, defines, include, entry_point, target,
-            sflags, eflags, shader, error_messages);
+    return d3dx_store_hresult(D3DCompile(data, data_size, filename, defines, include, entry_point, target,
+            sflags, eflags, shader, error_messages), hresult);
 }
 
 HRESULT WINAPI D3DX11CompileFromFileA(const char *filename, const D3D10_SHADER_MACRO *defines,

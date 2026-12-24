@@ -598,6 +598,20 @@ NTSTATUS WINAPI wow64_NtMapViewOfSectionEx( UINT *args )
     return status;
 }
 
+/* wow64-oldprot-after: as in Valve's Wine (dlls/wow64/virtual.c, LGPL-2.1). The 32-bit program's own pointer for the old
+ * protection was passed on, so the write to it happened between the two calls of BTCpuNotifyMemoryProtect, while FEX's
+ * thread-creation lock is held. A packed program points it at a page of its own code; FEX watches that page, the write
+ * faults, and the fault waits for the same lock for ever (DroidDeck for iOS 98e74b7: Peggle's bass.dll). The value now goes
+ * to a local first and to the program once the lock is free. env.MADEIRA_WOW_OLDPROT_AFTER = 0: as before. */
+static BOOL oldprot_after(void)
+{
+    static UNICODE_STRING name = RTL_CONSTANT_STRING( L"MADEIRA_WOW_OLDPROT_AFTER" );
+    static int on = -1;
+
+    return madeira_env_not_0( &name, &on );
+}
+
+
 /**********************************************************************
  *           wow64_NtProtectVirtualMemory
  */
@@ -613,13 +627,14 @@ NTSTATUS WINAPI wow64_NtProtectVirtualMemory( UINT *args )
     void *addr = guest_ptr32_in( base, *addr32 );
     SIZE_T size = *size32;
     BOOL is_current = RtlIsCurrentProcess( process );
+    ULONG prev = 0, *old_ptr = (old_prot && oldprot_after()) ? &prev : old_prot;  /* a NULL still fails as it did */
     NTSTATUS status;
 
     if (!is_current) send_cross_process_notification( process, CrossProcessPreVirtualProtect,
                                                       addr, size, 2, new_prot, 0 );
     else if (pBTCpuNotifyMemoryProtect) pBTCpuNotifyMemoryProtect( addr, size, new_prot, FALSE, 0 );
 
-    status = NtProtectVirtualMemory( process, &addr, &size, new_prot, old_prot );
+    status = NtProtectVirtualMemory( process, &addr, &size, new_prot, old_ptr );
 
     if (!is_current) send_cross_process_notification( process, CrossProcessPostVirtualProtect,
                                                       addr, size, 2, new_prot, status );
@@ -629,6 +644,7 @@ NTSTATUS WINAPI wow64_NtProtectVirtualMemory( UINT *args )
     {
         put_addr_in( base, addr32, addr );
         put_size( size32, size );
+        if (old_ptr != old_prot) *old_prot = prev;
     }
     return status;
 }

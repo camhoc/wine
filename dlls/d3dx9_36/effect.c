@@ -218,6 +218,8 @@ struct ID3DXEffectCompilerImpl
 {
     ID3DXEffectCompiler ID3DXEffectCompiler_iface;
     LONG ref;
+    ID3DBlob *source;
+    DWORD flags;
 };
 
 static HRESULT d3dx9_effect_init_from_binary(struct d3dx_effect *effect,
@@ -4668,6 +4670,7 @@ static ULONG WINAPI ID3DXEffectCompilerImpl_Release(ID3DXEffectCompiler *iface)
 
     if (!refcount)
     {
+        if (compiler->source) ID3D10Blob_Release(compiler->source);
         free(compiler);
     }
 
@@ -5113,9 +5116,41 @@ static HRESULT WINAPI ID3DXEffectCompilerImpl_GetLiteral(ID3DXEffectCompiler *if
 static HRESULT WINAPI ID3DXEffectCompilerImpl_CompileEffect(ID3DXEffectCompiler *iface, DWORD flags,
         ID3DXBuffer **effect, ID3DXBuffer **error_msgs)
 {
-    FIXME("iface %p, flags %#lx, effect %p, error_msgs %p stub!\n", iface, flags, effect, error_msgs);
+    struct ID3DXEffectCompilerImpl *compiler = impl_from_ID3DXEffectCompiler(iface);
+    static LONG reports;
+    ID3DBlob *bytecode = NULL, *errors = NULL;
+    UINT compile_flags = (flags | compiler->flags) & ~(D3DXFX_NOT_CLONEABLE | D3DXFX_LARGEADDRESSAWARE);
+    HRESULT hr;
 
-    return E_NOTIMPL;
+    if (effect) *effect = NULL;
+    if (error_msgs) *error_msgs = NULL;
+    if (!compiler->source)
+    {
+        FIXME("iface %p, flags %#lx, effect %p, error_msgs %p stub!\n", iface, flags, effect, error_msgs);
+        return E_NOTIMPL;
+    }
+    if (!effect) return D3DERR_INVALIDCALL;
+
+#if D3DX_SDK_VERSION <= 36
+    compile_flags |= D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY;
+#endif
+    hr = D3DCompile(ID3D10Blob_GetBufferPointer(compiler->source), ID3D10Blob_GetBufferSize(compiler->source),
+            NULL, NULL, NULL, NULL, "fx_2_0", compile_flags, 0, &bytecode, &errors);
+    if (InterlockedIncrement(&reports) <= 8)
+        ERR("[d3dx9-effect] target=fx_2_0 status=%#lx bytes=%Iu\n", hr,
+                bytecode ? ID3D10Blob_GetBufferSize(bytecode) : 0);
+    if (error_msgs)
+        *error_msgs = (ID3DXBuffer *)errors;
+    else if (errors)
+        ID3D10Blob_Release(errors);
+    if (FAILED(hr))
+    {
+        if (bytecode) ID3D10Blob_Release(bytecode);
+        return hr;
+    }
+    if (!bytecode) return E_FAIL;
+    *effect = (ID3DXBuffer *)bytecode;
+    return hr;
 }
 
 static HRESULT WINAPI ID3DXEffectCompilerImpl_CompileShader(ID3DXEffectCompiler *iface, D3DXHANDLE function,
@@ -6842,23 +6877,47 @@ HRESULT WINAPI D3DXCreateEffect(struct IDirect3DDevice9 *device, const void *dat
     return D3DXCreateEffectEx(device, data, data_size, defines, include, NULL, flags, pool, effect, messages);
 }
 
+/* D3DX9 effect compiler. From the BCD fork by thebcd69 (tools/patch-wine-d3dx9-effect-compiler.py, GPL-3.0; see
+ * LICENSE-BCD.md), changed for Madeira 2026-12-24. Opt-in: env.MADEIRA_D3DX9_EFFECT_COMPILER = 1. */
+static BOOL madeira_effect_compiler(void)
+{
+    char value[2];
+    return GetEnvironmentVariableA("MADEIRA_D3DX9_EFFECT_COMPILER", value, sizeof(value)) == 1 && value[0] == '1';
+}
+
 static HRESULT d3dx9_effect_compiler_init(struct ID3DXEffectCompilerImpl *compiler,
         const char *data, SIZE_T data_size, const D3D_SHADER_MACRO *defines, ID3DInclude *include,
-        UINT eflags, ID3DBlob **messages)
+        UINT eflags, ID3DBlob **messages, const WCHAR *file)
 {
+    HRESULT hr;
+
     TRACE("compiler %p, data %p, data_size %Iu, defines %p, include %p, eflags %#x, messages %p.\n",
             compiler, data, data_size, defines, include, eflags, messages);
 
     compiler->ID3DXEffectCompiler_iface.lpVtbl = &ID3DXEffectCompiler_Vtbl;
     compiler->ref = 1;
-
-    FIXME("ID3DXEffectCompiler implementation is only a stub.\n");
-
-    return D3D_OK;
+    compiler->flags = eflags;
+    /* Consume defines and include callbacks while their caller still owns them. */
+    if (file)
+        hr = D3DXPreprocessShaderFromFileW(file, (const D3DXMACRO *)defines,
+                (ID3DXInclude *)include, (ID3DXBuffer **)&compiler->source, (ID3DXBuffer **)messages);
+    else if (madeira_effect_compiler())
+        hr = D3DPreprocess(data, data_size, NULL, defines, include, &compiler->source, messages);
+    else
+    {
+        FIXME("ID3DXEffectCompiler implementation is only a stub.\n");
+        return D3D_OK;
+    }
+    if (FAILED(hr) && compiler->source)
+    {
+        ID3D10Blob_Release(compiler->source);
+        compiler->source = NULL;
+    }
+    return hr;
 }
 
-HRESULT WINAPI D3DXCreateEffectCompiler(const char *data, UINT data_size, const D3DXMACRO *defines,
-        ID3DXInclude *include, DWORD flags, ID3DXEffectCompiler **compiler, ID3DXBuffer **messages)
+static HRESULT d3dx9_create_effect_compiler(const char *data, UINT data_size, const D3DXMACRO *defines,
+        ID3DXInclude *include, DWORD flags, ID3DXEffectCompiler **compiler, ID3DXBuffer **messages, const WCHAR *file)
 {
     struct ID3DXEffectCompilerImpl *object;
     HRESULT hr;
@@ -6866,7 +6925,7 @@ HRESULT WINAPI D3DXCreateEffectCompiler(const char *data, UINT data_size, const 
     TRACE("data %p, data_size %u, defines %p, include %p, flags %#lx, compiler %p, messages %p.\n",
             data, data_size, defines, include, flags, compiler, messages);
 
-    if (!data || !compiler)
+    if ((!data && !file) || !compiler)
     {
         WARN("Invalid arguments supplied\n");
         return D3DERR_INVALIDCALL;
@@ -6877,7 +6936,7 @@ HRESULT WINAPI D3DXCreateEffectCompiler(const char *data, UINT data_size, const 
         return E_OUTOFMEMORY;
 
     hr = d3dx9_effect_compiler_init(object, data, data_size, (const D3D_SHADER_MACRO *)defines,
-            (ID3DInclude *)include, flags, (ID3DBlob **)messages);
+            (ID3DInclude *)include, flags, (ID3DBlob **)messages, file);
     if (FAILED(hr))
     {
         WARN("Failed to initialize effect compiler\n");
@@ -6890,6 +6949,12 @@ HRESULT WINAPI D3DXCreateEffectCompiler(const char *data, UINT data_size, const 
     TRACE("Created ID3DXEffectCompiler %p\n", object);
 
     return D3D_OK;
+}
+
+HRESULT WINAPI D3DXCreateEffectCompiler(const char *data, UINT data_size, const D3DXMACRO *defines,
+        ID3DXInclude *include, DWORD flags, ID3DXEffectCompiler **compiler, ID3DXBuffer **messages)
+{
+    return d3dx9_create_effect_compiler(data, data_size, defines, include, flags, compiler, messages, NULL);
 }
 
 /*** IUnknown methods ***/
@@ -7174,6 +7239,9 @@ HRESULT WINAPI D3DXCreateEffectCompilerFromFileW(const WCHAR *srcfile, const D3D
 
     if (!srcfile)
         return D3DERR_INVALIDCALL;
+
+    if (madeira_effect_compiler())
+        return d3dx9_create_effect_compiler(NULL, 0, defines, include, flags, compiler, messages, srcfile);
 
     ret = map_view_of_file(srcfile, &buffer, &size);
 

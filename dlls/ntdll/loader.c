@@ -4868,6 +4868,38 @@ static void madeira_log_gamedir_override( const UNICODE_STRING *nt_name )
          debugstr_us( nt_name ), debugstr_w( watched[i] ) );
 }
 
+#ifndef _WIN64
+/* Madeira gog-xdd: GOG's Heroes of Might and Magic 3 (Heroes3.exe, 2024 and later) imports its DirectDraw from xdd.dll, a
+ * renamed DDrawCompat. DDrawCompat after 0.4.0 patches Windows' own ddraw/gdi32 internals and ends the program on every
+ * Wine, 0xc0000409 at the start (https://bugs.winehq.org/show_bug.cgi?id=57455). With this, that import gets Madeira's
+ * ddraw.dll (or cnc-ddraw, env.MADEIRA_DDRAW = cnc), which has the same exports; no game file changes.
+ * env.MADEIRA_GOG_XDD: unset = Heroes3.exe only, 1 = any 32-bit program, 0 = off (the game's own xdd.dll). */
+static BOOL madeira_gog_xdd( const WCHAR *libname )
+{
+    static int on = -1;
+    const WCHAR *base = libname, *p;
+
+    for (p = libname; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
+    if (wcsicmp( base, L"xdd.dll" )) return FALSE;
+    if (on < 0)
+    {
+        const UNICODE_STRING *image = &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName;
+        static const WCHAR heroes[] = L"\\heroes3.exe";
+        const unsigned int len = ARRAY_SIZE(heroes) - 1, have = image->Length / sizeof(WCHAR);
+        UNICODE_STRING nm, val;
+        WCHAR buf[8];
+
+        RtlInitUnicodeString( &nm, L"MADEIRA_GOG_XDD" );
+        val.Buffer = buf; val.Length = 0; val.MaximumLength = sizeof(buf);
+        if (!RtlQueryEnvironmentVariable_U( NULL, &nm, &val ) && val.Length) on = (buf[0] == '1');
+        else on = have >= len && !wcsnicmp( image->Buffer + have - len, heroes, len );
+        ERR( "[gog-xdd] xdd.dll (DDrawCompat): %s\n",
+             on ? "Madeira's ddraw.dll is used instead (env.MADEIRA_GOG_XDD = 0 loads the game's own)" : "the game's own is loaded" );
+    }
+    return on;
+}
+#endif
+
 /***********************************************************************
  *	load_dll  (internal)
  *
@@ -4884,6 +4916,9 @@ static NTSTATUS load_dll( const WCHAR *load_path, const WCHAR *libname, DWORD fl
     BOOL redirected;
     void *prev;
 
+#ifndef _WIN64
+    if (madeira_gog_xdd( libname )) libname = L"ddraw.dll";
+#endif
     TRACE( "looking for %s in %s\n", debugstr_w(libname), debugstr_w(load_path) );
 
     if (system && system_dll_path.Buffer)
@@ -7343,6 +7378,50 @@ NTSTATUS WINAPI ApiSetQueryApiSetPresence( const UNICODE_STRING *name, BOOLEAN *
 }
 
 
+/* apiset older revisions. From the BCD fork by thebcd69 (tools/patch-wine-apiset-memory-1-1-7.py, GPL-3.0; see LICENSE-BCD.md), changed for Madeira 2026-12-24.
+ * IsApiSetImplemented says yes for the revision in the schema and for every older one, as on Windows. */
+static BOOL apiset_name_matches( const WCHAR *schema, ULONG schema_bytes,
+                                 const WCHAR *req, ULONG req_len )
+{
+    static int older = -1;
+    ULONG schema_len = schema_bytes / sizeof(WCHAR);
+    ULONG schema_dash, req_dash, i;
+    ULONG schema_rev = 0, req_rev = 0;
+
+    if (schema_len == req_len && !wcsnicmp( schema, req, req_len )) return TRUE;
+    /* 0: only the exact revision, as before */
+    if (older < 0)
+    {
+        UNICODE_STRING nm, val;
+        WCHAR buf[4] = {0};
+
+        RtlInitUnicodeString( &nm, L"MADEIRA_APISET_OLDER" );
+        val.Buffer = buf;
+        val.Length = 0;
+        val.MaximumLength = sizeof(buf);
+        older = !(!RtlQueryEnvironmentVariable_U( NULL, &nm, &val ) && val.Length == sizeof(WCHAR) && buf[0] == '0');
+    }
+    if (!older) return FALSE;
+    schema_dash = schema_len;
+    while (schema_dash > 0 && schema[schema_dash - 1] != '-') schema_dash--;
+    req_dash = req_len;
+    while (req_dash > 0 && req[req_dash - 1] != '-') req_dash--;
+    if (!schema_dash || schema_dash != req_dash) return FALSE;
+    if (schema_dash == schema_len || req_dash == req_len) return FALSE;
+    if (wcsnicmp( schema, req, schema_dash )) return FALSE;
+    for (i = schema_dash; i < schema_len; i++)
+    {
+        if (schema[i] < '0' || schema[i] > '9') return FALSE;
+        schema_rev = schema_rev * 10 + (schema[i] - '0');
+    }
+    for (i = req_dash; i < req_len; i++)
+    {
+        if (req[i] < '0' || req[i] > '9') return FALSE;
+        req_rev = req_rev * 10 + (req[i] - '0');
+    }
+    return req_rev <= schema_rev;
+}
+
 /*********************************************************************
  *           ApiSetQueryApiSetPresenceEx   (NTDLL.@)
  */
@@ -7365,9 +7444,8 @@ NTSTATUS WINAPI ApiSetQueryApiSetPresenceEx( const UNICODE_STRING *name, BOOLEAN
     }
     if (status) return status;
 
-    /* the name must match exactly */
-    *in_schema = (entry->NameLength == name->Length &&
-                  !wcsnicmp( (WCHAR *)((char *)map + entry->NameOffset), name->Buffer, len ));
+    *in_schema = apiset_name_matches( (WCHAR *)((char *)map + entry->NameOffset), entry->NameLength,
+                                      name->Buffer, len );
     *present = *in_schema && !get_apiset_target( map, entry, NULL, &str );
     return STATUS_SUCCESS;
 }

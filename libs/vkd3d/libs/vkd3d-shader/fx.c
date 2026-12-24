@@ -1943,6 +1943,81 @@ static uint32_t write_fx_2_default_value(struct hlsl_type *value_type, struct hl
     return offset;
 }
 
+/* (fx-fresh-shaders) Every shader of an effect is compiled in the one hlsl_ctx the effect was
+ * parsed in, and hlsl_emit_vsir() expects a context no other shader used. What a compile leaves
+ * behind reached the next one: the literal constants and sin/cos constants of shader model 1 to 3
+ * (an earlier shader's "def c1" written over a later shader's matrix), the registers, bind counts
+ * and use flags of the variables, the temp counters, the samplers and textures the lowering adds
+ * to the globals, and the constant buffers' layout. This gives the context back what a freshly
+ * parsed one has. The compile lays the buffers out again from offset 0 in the same order, so the
+ * effect's own layout is the same afterwards.
+ * In fx_4_0 and fx_5_0 effects it reached the first shader too, through the buffers the writer lays out.
+ * On unless env.MADEIRA_FX_FRESH_SHADERS = 0.
+ * From BCD's Wine branch (https://github.com/thebcd69/bcd-games), commits 03acdc9e and aa2f6897, copyright
+ * 2026 thebcd69 (BCD), LGPL-2.1-or-later like this file; modified for Madeira 2026-12-24. */
+static bool fx_fresh_shaders_enabled(void)
+{
+    static int enabled = -1;
+
+    if (enabled < 0)
+    {
+        const char *value = getenv("MADEIRA_FX_FRESH_SHADERS");
+
+        enabled = !(value && value[0] == '0' && !value[1]);
+    }
+    return enabled;
+}
+
+static void reset_effect_compile_state(struct hlsl_ctx *ctx)
+{
+    struct hlsl_ir_var *var, *next;
+    struct hlsl_buffer *buffer;
+    struct hlsl_scope *scope;
+    unsigned int k;
+
+    /* Variables an earlier compile added to the globals. Nothing refers to them once that compile
+     * is done; the dummy scope keeps them until the context is freed. */
+    LIST_FOR_EACH_ENTRY_SAFE(var, next, &ctx->globals->vars, struct hlsl_ir_var, scope_entry)
+    {
+        if (!var->is_synthetic)
+            continue;
+        list_remove(&var->scope_entry);
+        list_add_tail(&ctx->dummy_scope->vars, &var->scope_entry);
+    }
+
+    ctx->constant_defs.count = 0;
+    memset(&ctx->d3dsincosconst1, 0, sizeof(ctx->d3dsincosconst1));
+    memset(&ctx->d3dsincosconst2, 0, sizeof(ctx->d3dsincosconst2));
+    ctx->ssa_count = 0;
+    ctx->temp_count = 0;
+    ctx->indexable_temp_count = 0;
+
+    LIST_FOR_EACH_ENTRY(scope, &ctx->scopes, struct hlsl_scope, entry)
+    {
+        LIST_FOR_EACH_ENTRY(var, &scope->vars, struct hlsl_ir_var, scope_entry)
+        {
+            memset(var->regs, 0, sizeof(var->regs));
+            memset(var->bind_count, 0, sizeof(var->bind_count));
+            var->is_read = false;
+            /* hlsl_new_var() sized each array by the type's register count. */
+            for (k = 0; k <= HLSL_REGSET_LAST_OBJECT; ++k)
+            {
+                if (var->objects_usage[k])
+                    memset(var->objects_usage[k], 0, var->data_type->reg_size[k] * sizeof(*var->objects_usage[k]));
+            }
+        }
+    }
+
+    LIST_FOR_EACH_ENTRY(buffer, &ctx->buffers, struct hlsl_buffer, entry)
+    {
+        buffer->size = 0;
+        buffer->used_size = 0;
+        memset(&buffer->reg, 0, sizeof(buffer->reg));
+        buffer->manually_packed_elements = false;
+        buffer->automatically_packed_elements = false;
+    }
+}
+
 static bool compile_shader(const struct hlsl_ir_compile *compile, struct fx_write_context *fx,
         struct vkd3d_shader_code *code)
 {
@@ -1980,6 +2055,8 @@ static bool compile_shader(const struct hlsl_ir_compile *compile, struct fx_writ
         return false;
     }
 
+    if (fx_fresh_shaders_enabled())
+        reset_effect_compile_state(ctx);
     profile = ctx->profile;
     ctx->profile = compile->profile;
     ret = hlsl_emit_vsir(ctx, &compile_info, compile->decl, &compile->initializers, &program, &reflection);

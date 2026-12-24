@@ -2023,12 +2023,28 @@ static HRESULT session_append_node(struct media_session *session, IMFTopologyNod
                         if (FAILED(hr = IMFVideoSampleAllocator_InitializeSampleAllocator(topo_node->u.sink.allocator,
                                 2, media_type)))
                         {
-                            WARN("Failed to initialize sample allocator for the stream, hr %#lx.\n", hr);
+                            /* mf session keep node. Copyright 2026 wenze-allen, willfaust/wine pull request 78
+                             * (LGPL-2.1-or-later), by way of the BCD fork; changed for Madeira 2026-12-24. Keep the
+                             * node and give the upstream node system memory samples: failing here dropped this node
+                             * and every node after it, and the session started without requesting a sample.
+                             * Off: env.MADEIRA_MF_KEEP_NODE = 0. */
+                            char v[4];
+
+                            ERR("Failed to initialize sample allocator for the stream, hr %#lx.\n", hr);
+                            if (!(GetEnvironmentVariableA("MADEIRA_MF_KEEP_NODE", v, sizeof(v)) == 1 && v[0] == '0'))
+                            {
+                                IMFVideoSampleAllocator_Release(topo_node->u.sink.allocator);
+                                topo_node->u.sink.allocator = NULL;
+                                hr = S_OK;
+                            }
                         }
-                        IMFVideoSampleAllocator_QueryInterface(topo_node->u.sink.allocator,
-                                &IID_IMFVideoSampleAllocatorCallback, (void **)&topo_node->u.sink.allocator_cb);
-                        IMFVideoSampleAllocatorCallback_SetCallback(topo_node->u.sink.allocator_cb,
-                                &topo_node->u.sink.notify_cb);
+                        if (topo_node->u.sink.allocator)
+                        {
+                            IMFVideoSampleAllocator_QueryInterface(topo_node->u.sink.allocator,
+                                    &IID_IMFVideoSampleAllocatorCallback, (void **)&topo_node->u.sink.allocator_cb);
+                            IMFVideoSampleAllocatorCallback_SetCallback(topo_node->u.sink.allocator_cb,
+                                    &topo_node->u.sink.notify_cb);
+                        }
                     }
                     IMFMediaType_Release(media_type);
                 }

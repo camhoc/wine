@@ -4175,6 +4175,17 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
     /* Make sure that coordinates are valid for WM_WINDOWPOSCHANGING */
     if (!(winpos->flags & SWP_NOMOVE))
     {
+#ifdef WINE_IOS
+        /* iOS-Madeira: what a program asked for when it is no place on any screen; the clamp below hides the number. */
+        if (winpos->x < -32768 || winpos->x > 32767 || winpos->y < -32768 || winpos->y > 32767)
+        {
+            static unsigned int said;
+            if (__atomic_fetch_add( &said, 1, __ATOMIC_RELAXED ) < 8)
+                dprintf( 2, "[pos-clamp] hwnd=%p asked for x=%d (0x%08x) y=%d (0x%08x) cx=%d cy=%d flags=%#x: outside a "
+                         "window position's range, clamped\n", winpos->hwnd, winpos->x, (unsigned int)winpos->x,
+                         winpos->y, (unsigned int)winpos->y, winpos->cx, winpos->cy, winpos->flags );
+        }
+#endif
         if (winpos->x < -32768) winpos->x = -32768;
         else if (winpos->x > 32767) winpos->x = 32767;
         if (winpos->y < -32768) winpos->y = -32768;

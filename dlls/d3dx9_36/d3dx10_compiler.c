@@ -87,6 +87,27 @@ static HRESULT create_effect(const void *data, SIZE_T datasize, const char *file
     return hr;
 }
 
+/* d3dx hresult. From the BCD fork by thebcd69 (tools/patch-wine-d3dx-hresult.py, GPL-3.0; see LICENSE-BCD.md), changed for Madeira 2026-12-24.
+ * pHResult gets the same result the function returns, as Microsoft documents. Off: env.MADEIRA_D3DX_HRESULT = 0. */
+static BOOL madeira_d3dx_hresult(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        char v[4];
+        DWORD n = GetEnvironmentVariableA("MADEIRA_D3DX_HRESULT", v, sizeof(v));
+        on = !(n == 1 && v[0] == '0');
+    }
+    return on;
+}
+
+static HRESULT d3dx_store_hresult(HRESULT hr, HRESULT *hresult)
+{
+    if (hresult && madeira_d3dx_hresult())
+        *hresult = hr;
+    return hr;
+}
+
 HRESULT WINAPI D3DX10CreateEffectFromMemory(const void *data, SIZE_T datasize, const char *filename,
         const D3D10_SHADER_MACRO *defines, ID3D10Include *include, const char *profile,
         UINT shader_flags, UINT effect_flags, ID3D10Device *device, ID3D10EffectPool *effect_pool,
@@ -103,8 +124,8 @@ HRESULT WINAPI D3DX10CreateEffectFromMemory(const void *data, SIZE_T datasize, c
     if (!include)
         include = D3D_COMPILE_STANDARD_FILE_INCLUDE;
 
-    return create_effect(data, datasize, filename, defines, include, profile,
-            shader_flags, effect_flags, device, effect_pool, effect, errors);
+    return d3dx_store_hresult(create_effect(data, datasize, filename, defines, include, profile,
+            shader_flags, effect_flags, device, effect_pool, effect, errors), hresult);
 }
 
 HRESULT WINAPI D3DX10CreateEffectFromFileW(const WCHAR *filename, const D3D10_SHADER_MACRO *defines,
@@ -140,6 +161,7 @@ HRESULT WINAPI D3DX10CreateEffectFromFileW(const WCHAR *filename, const D3D10_SH
         hr = create_effect(buffer, size, filename_a, defines, include, profile,
                 shader_flags, effect_flags, device, effect_pool, effect, errors);
         free(buffer);
+        d3dx_store_hresult(hr, hresult);
     }
 
     return hr;
@@ -194,8 +216,8 @@ HRESULT WINAPI D3DX10CreateEffectFromResourceA(HMODULE module, const char *resou
     if (FAILED(hr))
         return hr;
 
-    return create_effect(data, size, filename, defines, include, profile,
-            shader_flags, effect_flags, device, effect_pool, effect, errors);
+    return d3dx_store_hresult(create_effect(data, size, filename, defines, include, profile,
+            shader_flags, effect_flags, device, effect_pool, effect, errors), hresult);
 }
 
 HRESULT WINAPI D3DX10CreateEffectFromResourceW(HMODULE module, const WCHAR *resource_name,
@@ -231,7 +253,7 @@ HRESULT WINAPI D3DX10CreateEffectFromResourceW(HMODULE module, const WCHAR *reso
     hr = create_effect(data, size, filename, defines, include, profile,
             shader_flags, effect_flags, device, effect_pool, effect, errors);
     free(filename);
-    return hr;
+    return d3dx_store_hresult(hr, hresult);
 }
 
 HRESULT WINAPI D3DX10PreprocessShaderFromMemory(const char *data, SIZE_T data_size, const char *filename,
@@ -279,11 +301,11 @@ HRESULT WINAPI D3DX10CompileFromMemory(const char *data, SIZE_T data_size, const
         FIXME("Unimplemented ID3DX10ThreadPump handling.\n");
 
 #if D3DX10_SDK_VERSION < 40
-    return D3DCompileFromMemory(data, data_size, NULL, (D3D_SHADER_MACRO *)defines, (ID3DInclude *)include,
-            entry_point, target, sflags, eflags, (ID3DBlob **)shader, (ID3DBlob **)error_messages);
+    return d3dx_store_hresult(D3DCompileFromMemory(data, data_size, NULL, (D3D_SHADER_MACRO *)defines, (ID3DInclude *)include,
+            entry_point, target, sflags, eflags, (ID3DBlob **)shader, (ID3DBlob **)error_messages), hresult);
 #else
-    return D3DCompile(data, data_size, NULL, (D3D_SHADER_MACRO *)defines, (ID3DInclude *)include,
-            entry_point, target, sflags, eflags, (ID3DBlob **)shader, (ID3DBlob **)error_messages);
+    return d3dx_store_hresult(D3DCompile(data, data_size, NULL, (D3D_SHADER_MACRO *)defines, (ID3DInclude *)include,
+            entry_point, target, sflags, eflags, (ID3DBlob **)shader, (ID3DBlob **)error_messages), hresult);
 #endif
 }
 

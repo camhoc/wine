@@ -107,13 +107,48 @@ static HRESULT WINAPI image_presenter_StopPresenting(IVMRImagePresenter *iface, 
     return E_NOTIMPL;
 }
 
+/* Madeira: ddraw refuses a blit whose destination leaves the primary surface (DDERR_INVALIDRECT), so a video stood
+ * still as soon as any part of its window was off the screen. Windows shows the part that is on it. Cuts dst to the
+ * width by height of the screen and src (the whole picture on entry) by the same share. Nothing left: FALSE. */
+static BOOL clip_video_rects(RECT *dst, RECT *src, LONG width, LONG height)
+{
+    LONG dst_width = dst->right - dst->left, dst_height = dst->bottom - dst->top;
+    LONG src_width = src->right - src->left, src_height = src->bottom - src->top;
+    RECT full = *dst;
+
+    if (dst_width <= 0 || dst_height <= 0) return FALSE;
+    if (dst->left < 0) dst->left = 0;
+    if (dst->top < 0) dst->top = 0;
+    if (dst->right > width) dst->right = width;
+    if (dst->bottom > height) dst->bottom = height;
+    if (dst->left >= dst->right || dst->top >= dst->bottom) return FALSE;
+
+    src->right = src->left + MulDiv(dst->right - full.left, src_width, dst_width);
+    src->bottom = src->top + MulDiv(dst->bottom - full.top, src_height, dst_height);
+    src->left += MulDiv(dst->left - full.left, src_width, dst_width);
+    src->top += MulDiv(dst->top - full.top, src_height, dst_height);
+    return src->left < src->right && src->top < src->bottom;
+}
+
+/* env.MADEIRA_VIDEO_WINDOW_CLIP = 0: as before. */
+static BOOL video_window_clip_enabled(void)
+{
+    static int on = -1;
+    char value[4];
+
+    if (on < 0)
+        on = !(GetEnvironmentVariableA("MADEIRA_VIDEO_WINDOW_CLIP", value, sizeof(value)) == 1 && value[0] == '0');
+    return on;
+}
+
 static HRESULT WINAPI image_presenter_PresentImage(IVMRImagePresenter *iface,
         DWORD_PTR cookie, VMRPRESENTATIONINFO *info)
 {
     struct vmr7_presenter *presenter = impl_from_IVMRImagePresenter(iface);
     POINT point;
     HRESULT hr;
-    RECT rect;
+    RECT rect, src, *src_rect = NULL;
+    DDSURFACEDESC2 screen_desc = {.dwSize = sizeof(screen_desc)}, video_desc = {.dwSize = sizeof(video_desc)};
 
     TRACE("iface %p, cookie %#Ix, info %p.\n", iface, cookie, info);
 
@@ -131,7 +166,20 @@ static HRESULT WINAPI image_presenter_PresentImage(IVMRImagePresenter *iface,
     point.x = point.y = 0;
     ClientToScreen(presenter->window, &point);
     OffsetRect(&rect, point.x, point.y);
-    if (FAILED(hr = IDirectDrawSurface7_Blt(presenter->primary, &rect, info->lpSurf, NULL, DDBLT_WAIT, NULL)))
+
+    if (video_window_clip_enabled()
+            && SUCCEEDED(IDirectDrawSurface7_GetSurfaceDesc(presenter->primary, &screen_desc))
+            && (rect.left < 0 || rect.top < 0 || rect.right > (LONG)screen_desc.dwWidth
+            || rect.bottom > (LONG)screen_desc.dwHeight)
+            && SUCCEEDED(IDirectDrawSurface7_GetSurfaceDesc(info->lpSurf, &video_desc)))
+    {
+        SetRect(&src, 0, 0, video_desc.dwWidth, video_desc.dwHeight);
+        if (!clip_video_rects(&rect, &src, screen_desc.dwWidth, screen_desc.dwHeight))
+            return S_OK;
+        src_rect = &src;
+    }
+
+    if (FAILED(hr = IDirectDrawSurface7_Blt(presenter->primary, &rect, info->lpSurf, src_rect, DDBLT_WAIT, NULL)))
         ERR("Failed to blit, hr %#lx.\n", hr);
 
     return S_OK;
