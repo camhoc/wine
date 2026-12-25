@@ -295,10 +295,27 @@ static D3DCOLOR video_processor_get_background_color(const DXVA2_AYUVSample16 *a
     return D3DCOLOR_XRGB(r, g, b);
 }
 
+/* dxva2 render target. Opt-in, env.MADEIRA_DXVA2_RENDER_TARGET = 1. VideoProcessBlt() stretches the samples
+ * into the target with StretchRect(), which native d3d9, and DXMT's, refuses for a destination that is not a
+ * render target. The EVR mixer's targets are the size of the video window, not of the video, so only the
+ * background fill was left: a black window with sound. wined3d is lenient and does not need this. */
+static BOOL madeira_dxva2_render_target(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        char v[4];
+        on = GetEnvironmentVariableA("MADEIRA_DXVA2_RENDER_TARGET", v, sizeof(v)) == 1 && v[0] == '1';
+        if (on) ERR("DXVA2 video targets are render targets (MADEIRA_DXVA2_RENDER_TARGET=1).\n");
+    }
+    return on;
+}
+
 static HRESULT WINAPI video_processor_VideoProcessBlt(IDirectXVideoProcessor *iface, IDirect3DSurface9 *rt,
         const DXVA2_VideoProcessBltParams *params, const DXVA2_VideoSample *samples, UINT sample_count,
         HANDLE *complete_handle)
 {
+    D3DTEXTUREFILTERTYPE filter;
     IDirect3DDevice9 *device;
     unsigned int i;
     RECT dst_rect;
@@ -327,8 +344,15 @@ static HRESULT WINAPI video_processor_VideoProcessBlt(IDirectXVideoProcessor *if
         if (!intersect_rect(&dst_rect, &dst_rect, &samples[i].DstRect))
             continue;
 
+        /* A scaled picture is filtered, as a video processor does; a 1:1 copy stays exact. */
+        filter = D3DTEXF_POINT;
+        if (madeira_dxva2_render_target()
+                && (samples[i].SrcRect.right - samples[i].SrcRect.left != dst_rect.right - dst_rect.left
+                || samples[i].SrcRect.bottom - samples[i].SrcRect.top != dst_rect.bottom - dst_rect.top))
+            filter = D3DTEXF_LINEAR;
+
         if (FAILED(hr = IDirect3DDevice9_StretchRect(device, samples[i].SrcSurface, &samples[i].SrcRect,
-                rt, &dst_rect, D3DTEXF_POINT)))
+                rt, &dst_rect, filter)))
         {
             WARN("Failed to copy sample %u, hr %#lx.\n", i, hr);
         }
@@ -408,8 +432,14 @@ static HRESULT WINAPI device_manager_processor_service_CreateSurface(IDirectXVid
 
     for (i = 0; i < backbuffers + 1; ++i)
     {
-        if (FAILED(hr = IDirect3DDevice9_CreateOffscreenPlainSurface(manager->device, width, height, format,
-                pool, &surfaces[i], NULL)))
+        /* Lockable: the sample copier writes frames into these surfaces. */
+        if (dxvaType == DXVA2_VideoProcessorRenderTarget && pool == D3DPOOL_DEFAULT && madeira_dxva2_render_target())
+            hr = IDirect3DDevice9_CreateRenderTarget(manager->device, width, height, format,
+                    D3DMULTISAMPLE_NONE, 0, TRUE, &surfaces[i], NULL);
+        else
+            hr = IDirect3DDevice9_CreateOffscreenPlainSurface(manager->device, width, height, format,
+                    pool, &surfaces[i], NULL);
+        if (FAILED(hr))
             break;
     }
 
