@@ -2620,6 +2620,13 @@ static HRESULT WINAPI reader_SetReadStreamSamples(IWMSyncReader2 *iface, WORD st
         return E_INVALIDARG;
     }
 
+    /* Close() keeps the stream array, but there is no file left to read. */
+    if (!reader->file && !reader->source_stream)
+    {
+        LeaveCriticalSection(&reader->cs);
+        return NS_E_INVALID_REQUEST;
+    }
+
     old_compressed = stream->read_compressed;
     stream->read_compressed = compressed;
     if (FAILED(hr = reinit_stream(reader)))
@@ -2633,7 +2640,11 @@ static HRESULT WINAPI reader_SetReadStreamSamples(IWMSyncReader2 *iface, WORD st
                 stream_number, compressed, hr);
         stream->read_compressed = old_compressed;
         if (FAILED(reinit_stream(reader)))
+        {
+            /* IWMSyncReader2::Close() does nothing without a parser. */
             ERR("Failed to restore the previous parser.\n");
+            release_stream_allocators(reader);
+        }
         /* Off: env.MADEIRA_WMREADER_STREAMS = 0 says S_OK as before. */
         if (GetEnvironmentVariableA("MADEIRA_WMREADER_STREAMS", v, sizeof(v)) == 1 && v[0] == '0')
             hr = S_OK;
