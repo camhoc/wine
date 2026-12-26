@@ -2024,6 +2024,9 @@ typedef enum _PROCESSINFOCLASS {
      * the WoW64 emulator, 0/0 when there is none, it is off, or the emulator's
      * own bands can hold it. */
     ProcessWineIosFexArena = 1011,
+    /* madeira [arena-lend]: ULONG_PTR = the address from which the FEX arena was
+     * given back to the game, 0 when none was. */
+    ProcessWineIosArenaLent = 1012,
 #endif
 } PROCESSINFOCLASS;
 

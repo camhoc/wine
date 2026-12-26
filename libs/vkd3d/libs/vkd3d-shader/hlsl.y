@@ -4753,6 +4753,52 @@ static bool intrinsic_refract(struct hlsl_ctx *ctx,
     return !!add_user_call(ctx, func, params, loc);
 }
 
+/* madeira [hlsl-reversebits]: bit reversal from shifts, so it compiles for every
+ * profile with integer instructions. ANGLE's shaders call it (Funkin on 236: "E5005:
+ * Function "reversebits" is not defined."). env.MADEIRA_HLSL_REVERSEBITS = 0: that error again. */
+static bool intrinsic_reversebits(struct hlsl_ctx *ctx,
+        const struct parse_initializer *params, const struct vkd3d_shader_location *loc)
+{
+    struct hlsl_ir_function_decl *func;
+    struct hlsl_type *type;
+    char *body;
+
+    static const char template[] =
+            "%s reversebits(%s v)\n"
+            "{\n"
+            "    v = ((v >> 1) & 0x55555555u) | ((v & 0x55555555u) << 1);\n"
+            "    v = ((v >> 2) & 0x33333333u) | ((v & 0x33333333u) << 2);\n"
+            "    v = ((v >> 4) & 0x0f0f0f0fu) | ((v & 0x0f0f0f0fu) << 4);\n"
+            "    v = ((v >> 8) & 0x00ff00ffu) | ((v & 0x00ff00ffu) << 8);\n"
+            "    return (v >> 16) | (v << 16);\n"
+            "}\n";
+
+    const char *e = getenv("MADEIRA_HLSL_REVERSEBITS");
+
+    if (e && e[0] == '0' && !e[1])
+    {
+        hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_NOT_DEFINED, "Function \"reversebits\" is not defined.");
+        return false;
+    }
+
+    if (hlsl_version_lt(ctx, 4, 0))
+        hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_INCOMPATIBLE_PROFILE,
+                "The 'reversebits' intrinsic requires shader model 4.0 or higher.");
+
+    if (!elementwise_intrinsic_uint_convert_args(ctx, params, loc))
+        return false;
+    type = params->args[0]->data_type;
+
+    if (!(body = hlsl_sprintf_alloc(ctx, template, type->name, type->name)))
+        return false;
+    func = hlsl_compile_internal_function(ctx, "reversebits", body);
+    vkd3d_free(body);
+    if (!func)
+        return false;
+
+    return !!add_user_call(ctx, func, params, loc);
+}
+
 static bool intrinsic_round(struct hlsl_ctx *ctx,
         const struct parse_initializer *params, const struct vkd3d_shader_location *loc)
 {
@@ -5719,6 +5765,7 @@ intrinsic_functions[] =
     {"rcp",                                 1, true,  intrinsic_rcp},
     {"reflect",                             2, true,  intrinsic_reflect},
     {"refract",                             3, true,  intrinsic_refract},
+    {"reversebits",                         1, true,  intrinsic_reversebits},
     {"round",                               1, true,  intrinsic_round},
     {"rsqrt",                               1, true,  intrinsic_rsqrt},
     {"saturate",                            1, true,  intrinsic_saturate},

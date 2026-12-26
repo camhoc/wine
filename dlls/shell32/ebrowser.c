@@ -671,6 +671,9 @@ static LRESULT navpane_on_wm_destroy(ExplorerBrowserImpl *This)
 {
     /* madeira-bcd: navpane null (tools/patch-wine-shell32-navpane-null.py, night round 2026-11-11, A4 S5): when explorerframe.dll is missing the tree control
      * was never created (navpane_on_wm_create failed and left pnstc2 NULL); closing the window must not call through it. */
+    if (!This->navpane.pnstc2 && !madeira_navpane_null())   /* off-fix-signs (log only): the call below ends the program */
+        ERR( "[off-fix] a file window closes without its folder list and the program is stopped for it "
+             "(env.MADEIRA_SHELL32_NAVPANE = 1 skips it)\n" );
     if (!This->navpane.pnstc2 && madeira_navpane_null()) return TRUE;   /* env.MADEIRA_SHELL32_NAVPANE = 1 */
     INameSpaceTreeControl2_TreeUnadvise(This->navpane.pnstc2, This->navpane.nstc_cookie);
     INameSpaceTreeControl2_Release(This->navpane.pnstc2);

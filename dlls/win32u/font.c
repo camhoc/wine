@@ -5203,6 +5203,9 @@ BOOL WINAPI NtGdiEnumFonts( HDC hdc, ULONG type, ULONG win32_compat, ULONG face_
      * (Qt 4 copies qMin(length + 1, 32) characters of a family name of 32 or more) makes that 33, and the copy overran the 32-WCHAR
      * field of `lf`: the iOS SDK fortifies memcpy, so the host aborted in __chk_fail_overflow and the program ended with c0000026.
      * A name that does not fit is cut to 31 characters (the field keeps its terminator); 32 or fewer are copied as before. */
+    if (face_name_len > LF_FACESIZE && !madeira_enumfonts_facename())   /* off-fix-signs (log only): the copy below ends the program */
+        ERR( "[off-fix] a font name of %u letters is too long and the program is stopped for it "
+             "(env.MADEIRA_ENUMFONTS_FACENAME = 1 shortens it)\n", (unsigned int)face_name_len );
     if (face_name_len > LF_FACESIZE && madeira_enumfonts_facename()) face_name_len = LF_FACESIZE - 1;   /* env.MADEIRA_ENUMFONTS_FACENAME = 1 */
     if (face_name_len) memcpy( lf.lfFaceName, face_name, face_name_len * sizeof(WCHAR) );
 

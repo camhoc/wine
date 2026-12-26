@@ -1657,7 +1657,8 @@ static void ios_woa_split_note( LONG n, struct futex_queue *queue, struct futex_
  * waker ended THAT wait and was used up, so the 32-bit wait that followed never
  * returned: a thread asleep forever on a free lock.
  *
- * With env.MADEIRA_WOW_KEEP_ALERT = 1 a 64-bit wait on such a thread only ends
+ * On for every 32-bit program since wow-keep-alert-all (OMORI on 0.3.6 showed it at work);
+ * env.MADEIRA_WOW_KEEP_ALERT = 0 turns it off.  A 64-bit wait on such a thread only ends
  * when a waker really took its entry out of the queue.  Any other alert belongs
  * to the 32-bit code: keep waiting, and set the flag again on the way out.  The
  * flag is also set again after a normal wake-up, because two alerts that arrive
@@ -1673,10 +1674,10 @@ static LONG wow_keep_alert_n;
 
 static BOOL wow_keep_alert(void)
 {
-    static const WCHAR name[] = L"MADEIRA_WOW_KEEP_ALERT=1";
+    static const WCHAR name[] = L"MADEIRA_WOW_KEEP_ALERT=0";
     const RTL_USER_PROCESS_PARAMETERS *pp;
     const WCHAR *env;
-    int on = 0;
+    int on = 1;
 
     if (!NtCurrentTeb()->WowTebOffset) return FALSE;
     if (__atomic_load_n( &wow_keep_alert_state, __ATOMIC_RELAXED ) >= 0) return wow_keep_alert_state;
@@ -1686,7 +1687,7 @@ static BOOL wow_keep_alert(void)
     {
         const WCHAR *p = env, *q = name;
         while (*q && *p == *q) { p++; q++; }
-        if (!*q && !*p) { on = 1; break; }
+        if (!*q && !*p) { on = 0; break; }
         while (*env) env++;
         env++;
     }

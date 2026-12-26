@@ -936,6 +936,7 @@ void msvcrt_destroy_heap(void)
  * ARM64 malloc() and free(), keep the original functions.
  */
 static void * (CDECL *give_malloc)(size_t);
+extern IMAGE_DOS_HEADER __ImageBase;
 
 extern char * CDECL _Getdays(void);
 extern char * CDECL _Getmonths(void);
@@ -1065,7 +1066,8 @@ void msvcrt_check_give_alloc(void)
 {
     static LONG state;  /* 0 not known yet, 1 off or done */
     static const DWORD len = sizeof(entry_sequence) + sizeof(LONG);
-    unsigned int i, count = 0;
+    unsigned int i, count = 0, taken = 0, reach = 0, locked = 0;
+    INT_PTR image_size;
     HMODULE module;
     BYTE *entry;
     WCHAR sw[4];
@@ -1084,25 +1086,38 @@ void msvcrt_check_give_alloc(void)
     if (!memcmp(entry, entry_sequence, sizeof(entry_sequence))) goto done;  /* not redirected (yet) */
     if (InterlockedCompareExchange(&state, 1, 0)) goto done;
 
+    image_size = ((IMAGE_NT_HEADERS *)((BYTE *)module + ((IMAGE_DOS_HEADER *)module)->e_lfanew))->OptionalHeader.SizeOfImage;
     give_malloc = (void *)entry;
     for (i = 0; i < ARRAY_SIZE(give_funcs); i++)
     {
+        BYTE *func = give_funcs[i].func;
         INT_PTR offset;
 
         if (!(entry = (BYTE *)GetProcAddress(module, give_funcs[i].name))) continue;
-        offset = (BYTE *)give_funcs[i].func - (entry + len);
+        /* This code runs from a copy of the DLL in the JIT pool, and the pointers
+         * in its table lead into that copy, out of reach of a rel32. The jump has
+         * to name the DLL's own address, as the original one does. */
+        if (func < (BYTE *)module || func >= (BYTE *)module + image_size)
+        {
+            offset = func - (BYTE *)&__ImageBase;
+            if (offset < 0 || offset >= image_size) { reach++; continue; }
+            func = (BYTE *)module + offset;
+        }
+        offset = func - (entry + len);
         /* leave it alone if the program redirected this one as well */
-        if (memcmp(entry, entry_sequence, sizeof(entry_sequence)) || offset != (LONG)offset) continue;
-        if (!VirtualProtect(entry, len, PAGE_EXECUTE_READWRITE, &old)) continue;
+        if (memcmp(entry, entry_sequence, sizeof(entry_sequence))) { taken++; continue; }
+        if (offset != (LONG)offset) { reach++; continue; }
+        if (!VirtualProtect(entry, len, PAGE_EXECUTE_READWRITE, &old)) { locked++; continue; }
         *(LONG UNALIGNED *)(entry + sizeof(entry_sequence)) = offset;
         VirtualProtect(entry, len, old, &old);
         FlushInstructionCache(GetCurrentProcess(), entry, len);
         count++;
     }
-    ERR("[crt-give] rev=1 malloc is redirected (first bytes %02x %02x %02x %02x %02x): %u of %u functions that give "
-        "memory away now use it (MADEIRA_UCRT_GIVE_ALLOC=0 disables)\n", ((BYTE *)give_malloc)[0],
+    ERR("[crt-give] rev=2 malloc is redirected (first bytes %02x %02x %02x %02x %02x): %u of %u functions that give "
+        "memory away now use it (skipped: %u already changed, %u out of reach, %u not writable) "
+        "(MADEIRA_UCRT_GIVE_ALLOC=0 disables)\n", ((BYTE *)give_malloc)[0],
         ((BYTE *)give_malloc)[1], ((BYTE *)give_malloc)[2], ((BYTE *)give_malloc)[3], ((BYTE *)give_malloc)[4],
-        count, (unsigned int)ARRAY_SIZE(give_funcs));
+        count, (unsigned int)ARRAY_SIZE(give_funcs), taken, reach, locked);
 done:
     SetLastError(err);
 }

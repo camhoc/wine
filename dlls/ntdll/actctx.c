@@ -3433,6 +3433,27 @@ done:
     return status;
 }
 
+/* madeira [sxs-private-dlls]: a Steam session leaves the 64-bit Common-Controls 6.0 entry out of windows/winsxs
+ * (madeira_seed_winsxs_arm64_comctl), and one missing assembly threw the program's whole activation context away, so
+ * the DLLs it keeps in a private assembly folder were not found either: Blender 0.3.6 through Steam, 34 DLLs from its
+ * blender.shared folder "[dll-missing]", then c0000135. When a manifest names other assemblies too, go on without
+ * Common-Controls 6.0 (the program gets 5.82, as before). env.MADEIRA_SXS_PRIVATE_DLLS = 0 turns it off. */
+static BOOL sxs_go_on_without( const struct actctx_loader *acl, const struct assembly_identity *ai )
+{
+    WCHAR buf[4];
+    UNICODE_STRING nm, val;
+
+    if (acl->num_dependencies < 2 || !ai->name || wcsicmp( ai->name, L"Microsoft.Windows.Common-Controls" )) return FALSE;
+    val.Length = 0;
+    val.MaximumLength = sizeof(buf);
+    val.Buffer = buf;
+    RtlInitUnicodeString( &nm, L"MADEIRA_SXS_PRIVATE_DLLS" );
+    if (!RtlQueryEnvironmentVariable_U( NULL, &nm, &val ) && val.Length == sizeof(WCHAR) && buf[0] == '0') return FALSE;
+    ERR( "[sxs-private-dlls] Common-Controls 6.0 is not in winsxs: the program's other %u assemblies are kept\n",
+         acl->num_dependencies - 1 );
+    return TRUE;
+}
+
 static NTSTATUS parse_depend_manifests(struct actctx_loader* acl)
 {
     NTSTATUS status = STATUS_SUCCESS;
@@ -3442,7 +3463,8 @@ static NTSTATUS parse_depend_manifests(struct actctx_loader* acl)
     {
         if (lookup_assembly(acl, &acl->dependencies[i]) != STATUS_SUCCESS)
         {
-            if (!acl->dependencies[i].optional && !acl->dependencies[i].delayed)
+            if (!acl->dependencies[i].optional && !acl->dependencies[i].delayed &&
+                !sxs_go_on_without( acl, &acl->dependencies[i] ))
             {
                 FIXME( "Could not find dependent assembly %s (%s)\n",
                     debugstr_w(acl->dependencies[i].name),

@@ -4537,7 +4537,26 @@ static BOOL madeira_force_builtin_dll( const WCHAR *name )
     };
     static int native = -1;
     static int native_ucrt = -1;
+    static int system_msvcrt = -1;
     unsigned int i;
+
+    /* Madeira [system-msvcrt] (env MADEIRA_SYSTEM_MSVCRT = 1, off by default, on for Splinter Cell: Chaos Theory).
+     * msvcrt.dll is a KnownDLL: Windows, and Wine through its \\KnownDlls directory, always load the system copy.
+     * Madeira runs no wineboot, so that directory is missing and a copy in the game's folder wins. The Windows XP
+     * one (base 0x77c10000) refuses to start: "msvcrt.dll" failed to initialize, c0000142. */
+    if (!wcsicmp( name, L"msvcrt.dll" ) || !wcsicmp( name, L"msvcrt" ))
+    {
+        if (system_msvcrt < 0)
+        {
+            UNICODE_STRING nm, val;
+            WCHAR buf[8];
+            RtlInitUnicodeString( &nm, L"MADEIRA_SYSTEM_MSVCRT" );
+            val.Buffer = buf; val.Length = 0; val.MaximumLength = sizeof(buf);
+            system_msvcrt = (!RtlQueryEnvironmentVariable_U( NULL, &nm, &val ) && val.Length && buf[0] == '1');
+            if (system_msvcrt) ERR( "[system-msvcrt] Madeira's own msvcrt.dll is used, not a copy in the game's folder (off: env.MADEIRA_SYSTEM_MSVCRT = 0)\n" );
+        }
+        return system_msvcrt;
+    }
 
     /* The system UCRT is ARM64EC; an app-local x64 copy cannot serve its imports. */
     if (!wcsicmp( name, L"ucrtbase.dll" ) || !wcsicmp( name, L"ucrtbase" ) ||
@@ -7116,6 +7135,53 @@ static BOOL madeira_pch_on(void)
 }
 #endif
 
+#if defined(__aarch64__) || defined(__arm64ec__)
+/* [pc-header-pool-1] Madeira: ARM64 and ARM64EC builtins run from their JIT pool copy, so an address
+ * they compute themselves (the C++ throw descriptors Wine emits into .text) is a pool address, and
+ * no loader entry covers it. _CxxThrowException then stores image base 0 and the catch handler
+ * reads 0 + RVA (CloverPit: read of 0x152c4). virtual_ios.c patched the prebuilt ntdll for
+ * this ([pc2fh]), but it looks for the first instructions this function had before
+ * pc-header-dyntable (198) and has refused every ntdll since. Here the lookup is repeated with the
+ * image's own address, only when the first one found nothing. Off: MADEIRA_PC_HEADER_POOL=0. */
+extern void *xlate_ios_jit_rev( void *ptr );
+static LONG madeira_pcp_mode;   /* 0 unread, 1 off, 2 on */
+static LONG madeira_pcp_hits;
+
+static BOOL madeira_pcp_on(void)
+{
+    LONG mode = *(volatile LONG *)&madeira_pcp_mode;
+
+    if (!mode)
+    {
+        WCHAR buffer[4];
+        UNICODE_STRING name = RTL_CONSTANT_STRING( L"MADEIRA_PC_HEADER_POOL" ), value;
+
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        mode = (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) &&
+                value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 1 : 2;
+        InterlockedCompareExchange( &madeira_pcp_mode, mode, 0 );
+    }
+    return mode == 2;
+}
+
+static PVOID madeira_pool_image_base( PVOID pc )
+{
+    LDR_DATA_TABLE_ENTRY *module;
+    PVOID ret = NULL, pe;
+
+    if (!madeira_pcp_on() || (pe = xlate_ios_jit_rev( pc )) == pc || !pe) return NULL;
+    RtlEnterCriticalSection( &loader_section );
+    if (!LdrFindEntryForAddress( pe, &module )) ret = module->DllBase;
+    RtlLeaveCriticalSection( &loader_section );
+    if (ret && InterlockedIncrement( &madeira_pcp_hits ) <= 8)
+        ERR( "[pc-header-pool] pool address %p is %p in image %p (MADEIRA_PC_HEADER_POOL=0 turns this off)\n",
+             pc, pe, ret );
+    return ret;
+}
+#endif
+
 /***********************************************************************
  *           RtlPcToFileHeader   (NTDLL.@)
  */
@@ -7127,6 +7193,9 @@ PVOID WINAPI RtlPcToFileHeader( PVOID pc, PVOID *address )
     RtlEnterCriticalSection( &loader_section );
     if (!LdrFindEntryForAddress( pc, &module )) ret = module->DllBase;
     RtlLeaveCriticalSection( &loader_section );
+#if defined(__aarch64__) || defined(__arm64ec__)
+    if (!ret && pc) ret = madeira_pool_image_base( pc );
+#endif
 #ifndef __i386__
     if (!ret && pc && madeira_pch_on())
     {

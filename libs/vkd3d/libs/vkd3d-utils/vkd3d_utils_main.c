@@ -389,6 +389,32 @@ static enum vkd3d_shader_target_type get_target_for_profile(const char *profile)
     return VKD3D_SHADER_TARGET_DXBC_TPF;
 }
 
+/* off-fix-signs (log only): a shader that uses one of the words below as a name is refused; the switch that allows it is named. */
+static void vkd3d_utils_name_sign(const char *messages)
+{
+    static const char *const words[] =
+    {
+        "unexpected KW_POINT", "unexpected KW_CENTROID", "unexpected KW_LINE", "unexpected KW_LINEADJ",
+        "unexpected KW_LINEAR", "unexpected KW_TRIANGLE", "unexpected KW_TRIANGLEADJ",
+    };
+    static uint32_t said;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(words); ++i)
+    {
+        const char *name = i ? "MADEIRA_HLSL_KEYWORD_NAMES" : "MADEIRA_HLSL_POINT_NAME", *e, *p = messages;
+        size_t len = strlen(words[i]);
+
+        while ((p = strstr(p, words[i])) && ((p[len] >= 'A' && p[len] <= 'Z') || p[len] == '_'))
+            p += len;   /* KW_POINTSTREAM and the like */
+        if (!p || ((e = getenv(name)) && e[0] == '1'))
+            continue;
+        if (vkd3d_atomic_increment_u32(&said) <= 2)
+            ERR("[off-fix] the shader compiler refuses a shader that uses a keyword as a name (env.%s = 1 allows it)\n", name);
+        return;
+    }
+}
+
 /* wine-hlsl-sm1-texld: ported from BCD 0.1.1023 tools/patch-wine-vkd3d-sm1-texld.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
 /* madeira-bcd: hlsl sm1 texld fallback (tools/patch-wine-vkd3d-sm1-texld.py, build 1006, S.T.A.L.K.E.R. Clear Sky 11PC6B):
  * retry the E7002 failure of ps_1_1..ps_1_3 or the texld source-count E7008 of ps_1_4 (ECJY1H).
@@ -397,7 +423,7 @@ static int madeira_hlsl_sm1_texld_fallback(struct vkd3d_shader_compile_info *com
         struct vkd3d_shader_hlsl_source_info *hlsl_info, const char *profile,
         struct vkd3d_shader_code *byte_code, char **messages, int ret)
 {
-    static uint32_t reported;
+    static uint32_t reported, off_said;
     static int on = -1;
     struct vkd3d_shader_code retry_code = {0};
     char *retry_messages = NULL;
@@ -409,8 +435,9 @@ static int madeira_hlsl_sm1_texld_fallback(struct vkd3d_shader_compile_info *com
         const char *e = getenv("MADEIRA_HLSL_SM1_TEXLD");
         on = (e && e[0] == '1' && !e[1]);
     }
-    if (!on || ret >= 0 || !profile || !messages || !*messages)
+    if (ret >= 0 || !profile || !messages || !*messages)
         return ret;
+    vkd3d_utils_name_sign(*messages);
     if ((profile[0] != 'p' && profile[0] != 'P') || (profile[1] != 's' && profile[1] != 'S') ||
             profile[2] != '_' || profile[3] != '1' || profile[4] != '_' ||
             profile[5] < '1' || profile[5] > '4' || profile[6] != '\0')
@@ -421,6 +448,13 @@ static int madeira_hlsl_sm1_texld_fallback(struct vkd3d_shader_compile_info *com
     if (!strstr(*messages, diagnostic) || !strstr(*messages, "\"texld\"") ||
             (profile[5] == '4' && !strstr(*messages, "); expected 1.")))
         return ret;
+    if (!on)   /* off-fix-signs (log only) */
+    {
+        if (vkd3d_atomic_increment_u32(&off_said) <= 2)
+            ERR("[off-fix] the shader compiler refuses a %s shader with texld "
+                    "(env.MADEIRA_HLSL_SM1_TEXLD = 1 compiles it as ps_2_0)\n", profile);
+        return ret;
+    }
 
     hlsl_info->profile = "ps_2_0";
     retry_ret = vkd3d_shader_compile(compile_info, &retry_code, &retry_messages);

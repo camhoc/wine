@@ -1121,7 +1121,7 @@ static void madeira_codesign_root_pin(PCCERT_CHAIN_CONTEXT chain)
         DWORD n = GetEnvironmentVariableW(L"MADEIRA_CODESIGN_ROOTS", value, ARRAY_SIZE(value));
         on = n == 1 && value[0] == '1';
     }
-    if (!on || !chain || chain->cChain < 1 || !chain->rgpChain[0]->cElement) return;
+    if (!chain || chain->cChain < 1 || !chain->rgpChain[0]->cElement) return;
     simple = chain->rgpChain[0];
     root = simple->rgpElement[simple->cElement - 1];
     if (root->TrustStatus.dwErrorStatus != CERT_TRUST_IS_UNTRUSTED_ROOT || !(root->TrustStatus.dwInfoStatus & CERT_TRUST_IS_SELF_SIGNED)
@@ -1130,6 +1130,14 @@ static void madeira_codesign_root_pin(PCCERT_CHAIN_CONTEXT chain)
     if (!CryptHashCertificate2(L"SHA256", 0, NULL, root->pCertContext->pbCertEncoded, root->pCertContext->cbCertEncoded, hash, &size)
         || size != sizeof(hash) || memcmp(hash, madeira_codesign_pin, sizeof(hash)))
         return;
+    if (!on)
+    {   /* off-fix-signs (log only): the refused signature names its switch */
+        static LONG off_told;
+        if (InterlockedIncrement(&off_told) <= 2)
+            ERR("[off-fix] a program's signature is refused because its VeriSign G5 root is not in the list "
+                "(env.MADEIRA_CODESIGN_ROOTS = 1 trusts it)\n");
+        return;
+    }
     root->TrustStatus.dwErrorStatus &= ~CERT_TRUST_IS_UNTRUSTED_ROOT;
     simple->TrustStatus.dwErrorStatus &= ~CERT_TRUST_IS_UNTRUSTED_ROOT;
     ((CERT_CHAIN_CONTEXT *)chain)->TrustStatus.dwErrorStatus &= ~CERT_TRUST_IS_UNTRUSTED_ROOT;

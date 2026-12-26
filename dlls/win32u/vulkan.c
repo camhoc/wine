@@ -514,7 +514,19 @@ static VkResult init_physical_device( struct vulkan_physical_device *physical_de
             VkPhysicalDeviceMapMemoryPlacedPropertiesEXT map_placed_props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT};
             VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,.pNext = &map_placed_props};
 
-            instance->p_vkGetPhysicalDeviceProperties2( host_physical_device, &props );
+            /* MADEIRA (vk10-props2): win32u's own d3dkmt instance asks for Vulkan 1.0 plus
+             * VK_KHR_get_physical_device_properties2. A driver loaded without the Vulkan loader (KosmicKrisp) then
+             * returns NULL for the 1.1 name, and every 32-bit program that asks for a D3DKMT adapter jumped to 0. */
+            PFN_vkGetPhysicalDeviceProperties2 get_props2 = instance->p_vkGetPhysicalDeviceProperties2;
+            if (!get_props2)
+            {
+                const char *env = getenv( "MADEIRA_VK10_PROPS2" );
+                static int logged;
+
+                if (!env || strcmp( env, "0" )) get_props2 = instance->p_vkGetPhysicalDeviceProperties2KHR;
+                if (!logged++) ERR( "[vk10-props2] rev=1 no vkGetPhysicalDeviceProperties2 on a Vulkan 1.0 instance, using the KHR name %p\n", get_props2 );
+            }
+            get_props2( host_physical_device, &props );
             physical_device->map_placed_align = map_placed_props.minPlacedMemoryMapAlignment;
             TRACE( "Using placed map with alignment %u\n", physical_device->map_placed_align );
         }

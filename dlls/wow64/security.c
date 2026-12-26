@@ -491,6 +491,9 @@ NTSTATUS WINAPI wow64_NtQueryInformationToken( UINT *args )
         status = NtQueryInformationToken( handle, class, &buffer, sizeof(buffer), &ret_size );
         if (status) return status;
         sid = owner->Owner;
+        if (!sid && !madeira_token_null_sid())   /* off-fix-signs (log only): the read below ends the program */
+            ERR( "[off-fix] this 32-bit program asks for a token's owner that is not there and is stopped for it "
+                 "(env.MADEIRA_WOW64_TOKEN_NULL_SID = 1 answers none)\n" );
         if (!sid && madeira_token_null_sid())   /* NULL SID: TokenAppContainerSid of a token that is not an AppContainer's */
         {
             if (len >= sizeof(*owner32)) owner32->Owner = 0;

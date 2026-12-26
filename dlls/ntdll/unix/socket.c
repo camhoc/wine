@@ -2120,6 +2120,78 @@ static NTSTATUS sock_transmit( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc,
 }
 
 
+/* madeira [dualstack-ipv4]: Windows applies an IPv4 option set on an IPv6 socket to its IPv4 traffic. macOS refuses
+ * IP_DONTFRAG, IP_TTL, IP_MULTICAST_TTL and IP_MULTICAST_LOOP there with EINVAL, and a game that checks (Forza
+ * Horizon 6, before matchmaking) closes its socket. The IPv6 option with the same meaning is used instead; on macOS it
+ * reaches the IPv4-mapped traffic too. Only after a refusal, so a host that takes the IPv4 option never gets here.
+ * env.MADEIRA_DUALSTACK_IPV4 = 0: the refusal goes back to the game, as before.
+ * After highball-engine patches-arm64/0059 by prsloan (gauthierpiarrette/highball-engine, LGPL-2.1-or-later). */
+static int dualstack_ipv6_option( int fd, int level, int option )
+{
+    struct sockaddr_storage addr;
+    socklen_t len = sizeof(addr);
+    static int logged;
+    const char *e;
+    int ret = -1;
+
+    if (level != IPPROTO_IP) return -1;
+#if defined(IP_DONTFRAG) && defined(IPV6_DONTFRAG)
+    if (option == IP_DONTFRAG) ret = IPV6_DONTFRAG;
+#endif
+    if (option == IP_TTL) ret = IPV6_UNICAST_HOPS;
+    if (option == IP_MULTICAST_TTL) ret = IPV6_MULTICAST_HOPS;
+    if (option == IP_MULTICAST_LOOP) ret = IPV6_MULTICAST_LOOP;
+    if (ret == -1 || getsockname( fd, (struct sockaddr *)&addr, &len ) || addr.ss_family != AF_INET6) return -1;
+    if ((e = getenv( "MADEIRA_DUALSTACK_IPV4" )) && e[0] == '0' && !e[1]) return -1;
+    if (!logged++) fprintf( stderr, "[dualstack-ipv4] an IPv4 option on an IPv6 socket goes to its IPv6 option (%d)\n", option );
+    return ret;
+}
+
+
+static int host_setsockopt( int fd, int level, int option, const void *optval, socklen_t optlen )
+{
+    int option6, value, ret = setsockopt( fd, level, option, optval, optlen );
+
+    if (!ret || errno != EINVAL || !optlen) return ret;
+    if ((option6 = dualstack_ipv6_option( fd, level, option )) == -1)
+    {
+        errno = EINVAL;
+        return ret;
+    }
+    if (optlen >= sizeof(value)) memcpy( &value, optval, sizeof(value) );
+    else value = *(const unsigned char *)optval;
+    return setsockopt( fd, IPPROTO_IPV6, option6, &value, sizeof(value) );
+}
+
+
+static int host_getsockopt( int fd, int level, int option, void *optval, socklen_t *optlen )
+{
+    int option6, value = 0, ret = getsockopt( fd, level, option, optval, optlen );
+    socklen_t len = sizeof(value);
+
+    if (!ret || errno != EINVAL || !*optlen) return ret;
+    if ((option6 = dualstack_ipv6_option( fd, level, option )) == -1)
+    {
+        errno = EINVAL;
+        return ret;
+    }
+    if ((ret = getsockopt( fd, IPPROTO_IPV6, option6, &value, &len ))) return ret;
+    /* never set: Windows gives the value in use */
+    if (value < 0) value = option6 == IPV6_MULTICAST_HOPS ? 1 : 64;
+    if (*optlen >= sizeof(value))
+    {
+        memcpy( optval, &value, sizeof(value) );
+        *optlen = sizeof(value);
+    }
+    else
+    {
+        *(unsigned char *)optval = value;
+        *optlen = 1;
+    }
+    return 0;
+}
+
+
 static NTSTATUS do_getsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int level,
                                int option, void *out_buffer, ULONG out_size )
 {
@@ -2139,7 +2211,7 @@ static NTSTATUS do_getsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int level,
         return status;
     }
 
-    ret = getsockopt( fd, level, option, tmp, &len );
+    ret = host_getsockopt( fd, level, option, tmp, &len );
     if (needs_close) close( fd );
     if (!ret) memcpy( out_buffer, tmp, min( len, out_size ) );
     if (tmp != local) free( tmp );
@@ -2221,7 +2293,7 @@ static NTSTATUS do_setsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int level,
         return status;
 
     /* madeira [bsd-sockets] Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine patch 0152 (LGPL-2.1) */
-    ret = setsockopt( fd, level, option, optval, host_optlen( level, option, optlen ) );
+    ret = host_setsockopt( fd, level, option, optval, host_optlen( level, option, optlen ) );
     if (needs_close) close( fd );
     if (ret) return sock_errno_to_status( errno );
     if (io) io->Status = STATUS_SUCCESS;
@@ -2868,7 +2940,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
                 char value[sizeof(DWORD)];
 
                 if (len > sizeof(value)) len = sizeof(value);
-                ret = getsockopt( fd, IPPROTO_IP, IP_DONTFRAG, value, &len );
+                ret = host_getsockopt( fd, IPPROTO_IP, IP_DONTFRAG, value, &len );
                 if (!ret) memcpy( out_buffer, value, len );
             }
 #elif defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_DONT)

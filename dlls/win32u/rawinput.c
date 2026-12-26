@@ -79,6 +79,7 @@ struct rawinput_state
     struct list devices;
     HKEY device_classes_key;
     HANDLE device_classes_changed_event;
+    BOOL mouse_reported;
 };
 
 static struct rawinput_state *rawinput_states;
@@ -132,6 +133,7 @@ static struct rawinput_state *rawinput_state(void)
         rawinput_states = state;
     }
     list_init( &state->devices );
+    state->mouse_reported = FALSE;
     state->pid = pid;
     return state;
 }
@@ -354,7 +356,7 @@ static void enumerate_devices( DWORD type, const WCHAR *class )
     NtClose( class_key );
 }
 
-static void rawinput_update_device_list(void)
+static void rawinput_read_device_classes(void)
 {
     static const LARGE_INTEGER zero = { 0 };
     struct device *device, *next;
@@ -389,7 +391,7 @@ static void rawinput_update_device_list(void)
     LIST_FOR_EACH_ENTRY_SAFE( device, next, &rawinput_state()->devices, struct device, entry )
     {
         list_remove( &device->entry );
-        NtClose( device->file );
+        if (device->file) NtClose( device->file );
         free( device->data );
         free( device );
     }
@@ -397,6 +399,50 @@ static void rawinput_update_device_list(void)
     enumerate_devices( RIM_TYPEMOUSE, guid_devinterface_mouseW );
     enumerate_devices( RIM_TYPEKEYBOARD, guid_devinterface_keyboardW );
     enumerate_devices( RIM_TYPEHID, guid_devinterface_hidW );
+}
+
+/* Madeira raw-mouse-listed: on a desktop Wine winebus.sys and hidclass.sys make
+ * the virtual mouse that the raw input list shows. iOS runs no driver process, so
+ * the mouse's registry keys (prefix template) lead to a device that is not there,
+ * add_device() cannot open it and a program is told the PC has no mouse, while the
+ * wineserver sends it raw mouse packets from WINE_MOUSE_HANDLE. Unreal Engine then
+ * gives its game no mouse position, so objects in a level can't be clicked.
+ * env.MADEIRA_RAW_MOUSE_LISTED = 1: list that mouse, under the name it has in the
+ * prefix. Unset or 0: as before. Called with rawinput_mutex held. */
+static void rawinput_list_mouse(void)
+{
+    static const char mouse_path[] = "\\\\?\\HID#VID_845E&PID_0001#0&0000&0&0&0#"
+                                     "{378DE44C-56EF-11D1-BC8C-00A0C91405DD}";
+    static const RID_DEVICE_INFO_MOUSE mouse_info = {1, 5, 0, FALSE};
+    struct rawinput_state *state = rawinput_state();
+    const char *e = getenv( "MADEIRA_RAW_MOUSE_LISTED" );
+    BOOL on = e && e[0] == '1';
+    struct device *device;
+    unsigned int i;
+
+    LIST_FOR_EACH_ENTRY( device, &state->devices, struct device, entry )
+        if (device->info.dwType == RIM_TYPEMOUSE) return;
+
+    if (!state->mouse_reported)
+    {
+        state->mouse_reported = TRUE;
+        ERR( "[raw-mouse] this program asked for the raw input devices and Wine has no mouse in the list: %s "
+             "(env.MADEIRA_RAW_MOUSE_LISTED = %d)\n", on ? "Madeira's is listed" : "it is told there is none", on );
+    }
+    if (!on || !(device = calloc( 1, sizeof(*device) ))) return;
+
+    for (i = 0; mouse_path[i]; i++) device->path[i] = mouse_path[i];
+    device->handle = WINE_MOUSE_HANDLE;
+    device->info.cbSize = sizeof(device->info);
+    device->info.dwType = RIM_TYPEMOUSE;
+    device->info.mouse = mouse_info;
+    list_add_head( &state->devices, &device->entry );
+}
+
+static void rawinput_update_device_list(void)
+{
+    rawinput_read_device_classes();
+    rawinput_list_mouse();
 }
 
 static struct device *find_device_from_handle( HANDLE handle, BOOL refresh )

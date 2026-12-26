@@ -4865,6 +4865,20 @@ static int enum_tcp_connections( struct process *process, struct object *obj, vo
         return 0;
     }
 
+    /* madeira [tcp-table-room]: a socket's state comes from the host, so more sockets can match now than the counting
+     * pass saw. The assert ended the server, and here that is the whole app. The extra ones are left out.
+     * env.MADEIRA_TCP_TABLE_ROOM = 0: the assert, as before.
+     * After highball-engine patches-arm64/0067 (gauthierpiarrette/highball-engine, LGPL-2.1-or-later). */
+    if (!info->count)
+    {
+        const char *e = getenv( "MADEIRA_TCP_TABLE_ROOM" );
+
+        if (!(e && e[0] == '0' && !e[1]))
+        {
+            fprintf( stderr, "[tcp-table-room] a socket changed state during a table query and was left out\n" );
+            return 0;
+        }
+    }
     assert( info->count );
     conn = info->conn++;
     memset( conn, 0, sizeof(*conn) );
@@ -4919,6 +4933,9 @@ DECL_HANDLER(get_tcp_connections)
     {
         info.conn = conn;
         enum_handles_of_type( &sock_ops, enum_tcp_connections, &info );
+        /* fewer can match as well: only the filled entries are reported */
+        reply->count -= info.count;
+        memset( info.conn, 0, info.count * sizeof(*conn) );
     }
 }
 

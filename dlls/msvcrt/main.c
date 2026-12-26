@@ -62,6 +62,21 @@ static inline BOOL msvcrt_free_tls(void)
   return TRUE;
 }
 
+/* Madeira [crt-detach-reuse] (on; env MADEIRA_CRT_DETACH_REUSE = 0 turns it off): the thread data is freed at
+ * DLL_THREAD_DETACH, but FEX (xtajit64) runs on the same thread after that and calls getenv(), and other DLLs'
+ * detach code can too. With the freed pointer left in the slot, _strnicmp_l() inside getenv() read a freed locinfo:
+ * it faulted with the environment lock held, and the game froze (or the data was freed twice). With the slot
+ * cleared, a late call gets fresh data. That block is not freed again: a few hundred bytes per such thread. */
+static int msvcrt_detach_reuse = 1;
+
+static void msvcrt_init_detach_reuse(void)
+{
+    WCHAR buf[4];
+    DWORD err = GetLastError();
+    msvcrt_detach_reuse = !(GetEnvironmentVariableW( L"MADEIRA_CRT_DETACH_REUSE", buf, ARRAY_SIZE(buf) ) == 1 && buf[0] == '0');
+    SetLastError( err );
+}
+
 static inline void msvcrt_free_tls_mem(void)
 {
   thread_data_t *tls = TlsGetValue(msvcrt_tls_index);
@@ -81,6 +96,7 @@ static inline void msvcrt_free_tls_mem(void)
         free_mbcinfo(tls->mbcinfo);
     }
   }
+  if (tls && msvcrt_detach_reuse) TlsSetValue(msvcrt_tls_index, NULL);
   HeapFree(GetProcessHeap(), 0, tls);
 }
 
@@ -140,6 +156,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
   {
   case DLL_PROCESS_ATTACH:
     msvcrt_init_exception(hinstDLL);
+    msvcrt_init_detach_reuse();
     if(!msvcrt_init_core(FALSE))
         return FALSE;
 #if defined(__x86_64__) && _MSVCR_VER>=140

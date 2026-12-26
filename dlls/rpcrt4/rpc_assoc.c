@@ -443,6 +443,13 @@ RPC_STATUS RpcAssoc_GetClientConnection(RpcAssoc *assoc,
             break;
 
         EnterCriticalSection(&assoc->cs);
+        if (status == RPC_S_CALL_FAILED_DNE && assoc->assoc_group_id != 0 && !madeira_rpc_assoc_rebind())
+        {
+            static LONG said;   /* off-fix-signs (log only) */
+            if (InterlockedIncrement(&said) <= 2)
+                ERR("[off-fix] a service that was started again refuses the program's old connection "
+                    "(env.MADEIRA_RPC_ASSOC_REBIND = 1 connects anew)\n");
+        }
         if (status == RPC_S_CALL_FAILED_DNE && assoc->assoc_group_id != 0 && madeira_rpc_assoc_rebind())
         {
             assoc->assoc_group_id = 0;

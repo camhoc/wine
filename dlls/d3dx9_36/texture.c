@@ -2250,6 +2250,17 @@ static BOOL volume_resource_enabled(void)
     return GetEnvironmentVariableA("MADEIRA_D3DX9_VOLUME_RESOURCE", v, sizeof(v)) == 1 && v[0] == '1';
 }
 
+/* off-fix-signs (log only): the refused call names its switch */
+static HRESULT volume_resource_off(void)
+{
+    static LONG said;
+
+    if (InterlockedIncrement(&said) <= 2)
+        ERR("[off-fix] a volume texture from the program's own file is refused "
+                "(env.MADEIRA_D3DX9_VOLUME_RESOURCE = 1 loads it).\n");
+    return D3DERR_NOTAVAILABLE;
+}
+
 HRESULT WINAPI D3DXCreateVolumeTextureFromResourceExW(struct IDirect3DDevice9 *device, HMODULE srcmodule,
         const WCHAR *resource, UINT width, UINT height, UINT depth, UINT miplevels, DWORD usage,
         D3DFORMAT format, D3DPOOL pool, DWORD filter, DWORD mipfilter, D3DCOLOR colorkey,
@@ -2265,7 +2276,7 @@ HRESULT WINAPI D3DXCreateVolumeTextureFromResourceExW(struct IDirect3DDevice9 *d
     if (!device || !volume_texture)
         return D3DERR_INVALIDCALL;
     if (!volume_resource_enabled())
-        return D3DERR_NOTAVAILABLE;
+        return volume_resource_off();
     if (!(resinfo = FindResourceW(srcmodule, resource, (const WCHAR *)RT_RCDATA)))
         return D3DXERR_INVALIDDATA;
     if (FAILED(load_resource_into_memory(srcmodule, resinfo, &buffer, &size)))
@@ -2289,7 +2300,7 @@ HRESULT WINAPI D3DXCreateVolumeTextureFromResourceExA(struct IDirect3DDevice9 *d
     if (!device || !volume_texture)
         return D3DERR_INVALIDCALL;
     if (!volume_resource_enabled())
-        return D3DERR_NOTAVAILABLE;
+        return volume_resource_off();
     if (!(resinfo = FindResourceA(srcmodule, resource, (const char *)RT_RCDATA)))
         return D3DXERR_INVALIDDATA;
     if (FAILED(load_resource_into_memory(srcmodule, resinfo, &buffer, &size)))

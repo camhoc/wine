@@ -21,6 +21,19 @@
 #include "libswscale/swscale_internal.h"
 #include "libavutil/aarch64/cpu.h"
 
+#ifdef __arm64ec__
+#include <stdlib.h>
+/* madeira [yuv-blue]: env.MADEIRA_YUV_RGB_NEON = 0 turns YUV into RGB with FFmpeg's plain C code instead of
+ * yuv2rgb_neon.S */
+static int madeira_yuv_rgb_c(void)
+{
+    const char *s = getenv("MADEIRA_YUV_RGB_NEON");
+    return s && s[0] == '0' && !s[1];
+}
+#else
+#define madeira_yuv_rgb_c() 0
+#endif
+
 #define YUV_TO_RGB_TABLE                                                                    \
         c->yuv2rgb_v2r_coeff,                                                               \
         c->yuv2rgb_u2g_coeff,                                                               \
@@ -243,6 +256,7 @@ DECLARE_FF_NVX_TO_ALL_RGBX_FUNCS(nv21)
 static void get_unscaled_swscale_neon(SwsInternal *c) {
     int accurate_rnd = c->opts.flags & SWS_ACCURATE_RND;
 
+    if (!madeira_yuv_rgb_c()) {
     SET_FF_NVX_TO_ALL_RGBX_FUNC(nv12, NV12, accurate_rnd);
     SET_FF_NVX_TO_ALL_RGBX_FUNC(nv21, NV21, accurate_rnd);
     SET_FF_NVX_TO_ALL_RGBX_FUNC(yuv420p, YUV420P, accurate_rnd);
@@ -254,6 +268,7 @@ static void get_unscaled_swscale_neon(SwsInternal *c) {
     SET_FF_NVX_TO_RGBX_FUNC(yuv420p, YUVA420P, rgb24, RGB24, accurate_rnd);
     SET_FF_NVX_TO_RGBX_FUNC(yuv420p, YUVA420P, bgr24, BGR24, accurate_rnd);
     SET_FF_NVX_TO_RGBX_FUNC(yuv420p, YUVA420P, gbrp,  GBRP,  accurate_rnd);
+    }
 
     if (c->opts.dst_format == AV_PIX_FMT_YUV420P &&
         (c->opts.src_format == AV_PIX_FMT_NV24 || c->opts.src_format == AV_PIX_FMT_NV42) &&
@@ -271,7 +286,7 @@ void ff_get_unscaled_swscale_aarch64(SwsInternal *c)
 av_cold SwsFunc ff_yuv2rgb_init_aarch64(SwsInternal *c)
 {
     int cpu_flags = av_get_cpu_flags();
-    if (!have_neon(cpu_flags) ||
+    if (!have_neon(cpu_flags) || madeira_yuv_rgb_c() ||
         (c->opts.src_h & 1) || (c->opts.src_w & 15) ||
         (c->opts.flags & SWS_ACCURATE_RND))
         return NULL;

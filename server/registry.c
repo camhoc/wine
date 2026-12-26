@@ -2094,15 +2094,30 @@ done:
     return ret;
 }
 
+/* Madeira [reg-save-slow]: the server has one thread, so every program waits while a periodic save runs.
+ * Says so when one takes 20 ms or more, at most 8 lines a session. Only a log line.
+ * (Macron measured 63 to 152 ms on a MacBook Air M3, heard as a gap in the game's sound.) */
+static void log_slow_save( timeout_t ticks )
+{
+    static int lines;
+
+    if (ticks < 20 * (TICKS_PER_SEC / 1000) || lines >= 8) return;
+    lines++;
+    fprintf( stderr, "[reg-save-slow] the periodic registry save held the server for %d ms\n",
+             (int)(ticks / (TICKS_PER_SEC / 1000)) );
+}
+
 /* periodic saving of the registry */
 static void periodic_save( void *arg )
 {
     int i;
+    timeout_t start = monotonic_counter();
 
     if (fchdir( config_dir_fd ) == -1) return;
     save_timeout_user = NULL;
     for (i = 0; i < save_branch_count; i++)
         save_branch( save_branch_info[i].key, save_branch_info[i].filename );
+    log_slow_save( monotonic_counter() - start );
     if (fchdir( server_dir_fd ) == -1) fatal_error( "chdir to server dir: %s\n", strerror( errno ));
     set_periodic_save_timer();
 }
