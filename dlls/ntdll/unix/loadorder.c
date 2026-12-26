@@ -489,6 +489,46 @@ void set_load_order_app_name( const WCHAR *app_name )
 
 
 /***************************************************************************
+ *	dll_off_for_program
+ *
+ * Madeira (ow2-screen): env.MADEIRA_DLL_OFF = "Overwatch.exe:d3d12;other.exe:name" keeps one DLL from one program of the
+ * session, as WINEDLLOVERRIDES=name= does for all of them. Names without ".dll". Unset: nothing changes.
+ */
+static BOOL dll_off_for_program( const char *list, const WCHAR *path, unsigned int len, const WCHAR *dll )
+{
+    unsigned int base = 0, i, k;
+
+    for (i = 0; i < len; i++) if (path[i] == '\\' || path[i] == '/') base = i + 1;
+    if (base == len) return FALSE;
+    while (*list)
+    {
+        for (k = 0; base + k < len && list[k]; k++)
+        {
+            WCHAR a = (unsigned char)list[k], b = path[base + k];
+            if (a >= 'A' && a <= 'Z') a += 32;
+            if (b >= 'A' && b <= 'Z') b += 32;
+            if (a != b) break;
+        }
+        if (base + k == len && list[k] == ':')
+        {
+            const char *want = list + k + 1;
+            for (k = 0; dll[k]; k++)
+            {
+                WCHAR a = (unsigned char)want[k], b = dll[k];
+                if (a >= 'A' && a <= 'Z') a += 32;
+                if (b >= 'A' && b <= 'Z') b += 32;
+                if (a != b) break;
+            }
+            if (!dll[k] && (!want[k] || want[k] == ';')) return TRUE;
+        }
+        while (*list && *list != ';') list++;
+        while (*list == ';' || *list == ' ') list++;
+    }
+    return FALSE;
+}
+
+
+/***************************************************************************
  *	get_load_order   (internal)
  *
  * Return the loadorder of a module.
@@ -516,6 +556,22 @@ enum loadorder get_load_order( const UNICODE_STRING *nt_name, BOOL is_system_dir
     module[len + 1] = 0;
     remove_dll_ext( module + 1 );
     basename = get_basename( module + 1 );
+
+    /* Madeira (ow2-screen): this program does not get this DLL */
+    {
+        const char *off = getenv( "MADEIRA_DLL_OFF" );
+        RTL_USER_PROCESS_PARAMETERS *pp = off && off[0] && NtCurrentTeb()->Peb ? NtCurrentTeb()->Peb->ProcessParameters : NULL;
+
+        if (pp && pp->ImagePathName.Buffer &&
+            dll_off_for_program( off, pp->ImagePathName.Buffer, pp->ImagePathName.Length / sizeof(WCHAR), basename ))
+        {
+            static LONG said;
+            if (InterlockedIncrement( &said ) <= 8)
+                dprintf( 2, "[dll-off] %s kept from this program (env.MADEIRA_DLL_OFF)\n", debugstr_w( basename ) );
+            ret = LO_DISABLED;
+            goto done;
+        }
+    }
 
     /* first explicit module name */
     if ((ret = get_load_order_value( std_key, app_key, is_system_dir ? basename : module+1 )) != LO_INVALID)

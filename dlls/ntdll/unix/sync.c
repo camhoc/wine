@@ -3424,6 +3424,11 @@ NTSTATUS WINAPI NtQueryTimer( HANDLE handle, TIMER_INFORMATION_CLASS class,
 }
 
 
+#ifdef WINE_IOS
+/* yield-work: set by every wait call a program makes on this thread, taken by its next NtYieldExecution */
+static __thread BOOL ios_waited_since_yield;
+#endif
+
 /******************************************************************
  *		NtWaitForMultipleObjects (NTDLL.@)
  */
@@ -3438,6 +3443,9 @@ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WA
 #endif
 
     IOS_ECO_POLL();   /* ml1133 */
+#ifdef WINE_IOS
+    ios_waited_since_yield = TRUE;   /* yield-work */
+#endif
 
     if (!count || count > MAXIMUM_WAIT_OBJECTS) return STATUS_INVALID_PARAMETER_1;
     if (type != WaitAll && type != WaitAny) FIXME( "Unsupported wait type %u\n", type );
@@ -3516,6 +3524,9 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
 #endif
 
     IOS_ECO_POLL();   /* ml1133 */
+#ifdef WINE_IOS
+    ios_waited_since_yield = TRUE;   /* yield-work */
+#endif
 
     TRACE( "handle %p, alertable %u, timeout %s\n", handle, alertable, debugstr_timeout(timeout) );
 
@@ -3617,6 +3628,34 @@ static void ios_yield_system_apcs(void)
 /* overlapped-system-apc:end */
 #endif
 
+#ifdef WINE_IOS
+/* yield-work:begin -- Star Wars Battlefront II (2005) loads a level on one thread and gives up its turn after every small
+ * piece, about 1.15 million times a level, with one to three waits on a handle in each piece. The nap below took each of
+ * those for an empty spin, so the thread slept about two minutes of a load that takes 2 min 40 s. With MADEIRA_YIELD_WORK=1
+ * a yield that follows a wait call of the same thread gives up the core without the nap. Yields with nothing in between
+ * (the game's menus and its frame limit) still nap. Off by default: a program that polls a handle with a zero timeout
+ * between its yields would keep a core busy. */
+static BOOL ios_yield_after_work(void)
+{
+    static int enabled = -1, said;
+    int on = __atomic_load_n( &enabled, __ATOMIC_RELAXED );
+    BOOL waited = ios_waited_since_yield;
+
+    ios_waited_since_yield = FALSE;
+    if (on == -1)
+    {
+        const char *value = getenv( "MADEIRA_YIELD_WORK" );
+        on = value && value[0] == '1' && !value[1];
+        __atomic_store_n( &enabled, on, __ATOMIC_RELAXED );
+    }
+    if (!on || !waited) return FALSE;
+    if (!__atomic_load_n( &said, __ATOMIC_RELAXED ) && !__atomic_exchange_n( &said, 1, __ATOMIC_RELAXED ))
+        fprintf( stderr, "[yield-work] on: a thread that waited on a handle since its last yield is not put to sleep\n" );
+    return TRUE;
+}
+/* yield-work:end */
+#endif
+
 /******************************************************************
  *		NtYieldExecution (NTDLL.@)
  */
@@ -3667,6 +3706,11 @@ NTSTATUS WINAPI NtYieldExecution(void)
         if (ios_yafter && now - ios_last_yield_ns > 50000ull) ios_yield_began_ns = now;
         ios_last_yield_ns = now;
         __sync_fetch_and_add( &ios_xp_yield, 1 );   /* ml1131 */
+        if (ios_yield_after_work())   /* yield-work: no nap, and no priority depression (see yield-depress below) */
+        {
+            thread_switch( MACH_PORT_NULL, SWITCH_OPTION_NONE, 0 );
+            return STATUS_SUCCESS;
+        }
         if (ios_ysleep && (ios_yafter ? now - ios_yield_began_ns > (unsigned long long)ios_yafter * 1000
                                       : ios_yield_streak > ios_ystreak))
         {

@@ -628,6 +628,23 @@ WND *get_win_ptr( HWND hwnd )
     {
         if (is_desktop_window( hwnd )) win = WND_DESKTOP;
     }
+#ifdef WINE_IOS
+    /* desktop-own-window, from DroidDeck-iOS (GPL-3.0, github.com/Droid-Deck/DroidDeck-iOS, wine/changes.py, ef0edb2): the server
+     * counts the desktop window as the window of the program that asked for it first. That program has no object for it, so the
+     * desktop looked like an invalid handle there: no window had a top-level parent, and clicks on its buttons were thrown away. */
+    else if (!win && hwnd && is_desktop_window( hwnd ))
+    {
+        static int on = -1;
+        if (on < 0)
+        {
+            const char *e = getenv( "MADEIRA_DESKTOP_OWN_WINDOW" );
+            on = !(e && e[0] == '0');
+            if (on) fprintf( stderr, "[desktop-own] this program's own desktop window %p is taken as the desktop "
+                             "(off: env.MADEIRA_DESKTOP_OWN_WINDOW = 0)\n", hwnd );
+        }
+        if (on) win = WND_DESKTOP;
+    }
+#endif
     return win;
 }
 

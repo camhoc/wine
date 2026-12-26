@@ -901,18 +901,29 @@ BOOL WINAPI CredEnumerateA(LPCSTR Filter, DWORD Flags, DWORD *Count,
 #define CRED_DATA_SIZE  2048
 /* The iOS Wine prefix has a registry credential store but can lack the
  * host mount manager. Never convert a registry or access error to success. */
-#ifdef __arm64ec__
-static BOOL mcd_registry_fallback(void)
+/* [cred-registry] iOS has no mount manager, so its host credential store can't be asked. The registry
+ * credentials are then all there is, as with ERROR_NOT_SUPPORTED on Linux. The Xbox sign-in library looks its
+ * saved sign-in up with CredEnumerateW(L"Xbl|...*") and asks the player to sign in again when that fails.
+ * Others found the same fault on macOS: gauthierpiarrette/highball-engine, MathiasKowoll/MacGameFix.
+ * On for all; off: env.MADEIRA_CRED_REGISTRY = 0 (Minecraft Dungeons also: env.MADEIRA_MCD_REGISTRY = 0). */
+static BOOL cred_registry_fallback(void)
 {
-    /* [mcd-guards] opt-in: env.MADEIRA_MCD_FIXES = 1 in the game's own config; MADEIRA_MCD_REGISTRY = 0 turns this piece off */
-    WCHAR exe[MAX_PATH], flag[4];
-    DWORD n = GetModuleFileNameW(NULL, exe, ARRAY_SIZE(exe));
-    return n && n < ARRAY_SIZE(exe) && wcsrchr(exe, '\\') &&
-        !wcsicmp(wcsrchr(exe, '\\') + 1, L"Dungeons-Win64-Shipping.exe") &&
-        GetEnvironmentVariableW(L"MADEIRA_MCD_FIXES", flag, ARRAY_SIZE(flag)) == 1 && flag[0] == '1' &&
-        !(GetEnvironmentVariableW(L"MADEIRA_MCD_REGISTRY", flag, ARRAY_SIZE(flag)) == 1 && flag[0] == '0');
+    WCHAR flag[4];
+
+    return !(GetEnvironmentVariableW(L"MADEIRA_CRED_REGISTRY", flag, ARRAY_SIZE(flag)) == 1 && flag[0] == '0') &&
+           !(GetEnvironmentVariableW(L"MADEIRA_MCD_REGISTRY", flag, ARRAY_SIZE(flag)) == 1 && flag[0] == '0');
 }
-#endif
+
+/* [cred-registry] log only, the first 24 of a program: whether a saved sign-in is written and found again.
+ * Never a name or a value, only whether the name starts with "Xbl". */
+static void cred_registry_log(const char *what, const WCHAR *name, DWORD count, DWORD persist, DWORD ret)
+{
+    static LONG lines;
+
+    if (InterlockedIncrement(&lines) > 24) return;
+    ERR("[cred-registry] %s %s count=%lu persist=%lu err=%lu\n", what,
+        name && !wcsncmp(name, L"Xbl", 3) ? "Xbl" : "other", count, persist, ret);
+}
 
 static DWORD host_enumerate_credentials( const WCHAR *filter, CREDENTIALW **credentials, char *buf, DWORD *len, DWORD *count, BOOL *missing )
 {
@@ -932,13 +943,11 @@ static DWORD host_enumerate_credentials( const WCHAR *filter, CREDENTIALW **cred
     if (mgr == INVALID_HANDLE_VALUE)
     {
         ret = GetLastError();
-#ifdef __arm64ec__
-        if (missing && ret == ERROR_FILE_NOT_FOUND && mcd_registry_fallback())
+        if (missing && (ret == ERROR_FILE_NOT_FOUND || ret == ERROR_PATH_NOT_FOUND) && cred_registry_fallback())
         {
             *missing = TRUE;
             return ERROR_NOT_SUPPORTED;
         }
-#endif
         return ret;
     }
 
@@ -1090,6 +1099,7 @@ BOOL WINAPI CredEnumerateW(LPCWSTR Filter, DWORD Flags, DWORD *Count, PCREDENTIA
     }
     if (ret == ERROR_SUCCESS && *Count == 0)
         ret = ERROR_NOT_FOUND;
+    cred_registry_log("find", Filter, *Count, 0, ret);
     if (ret != ERROR_SUCCESS)
     {
         free(target_name);
@@ -1331,6 +1341,7 @@ BOOL WINAPI CredReadW(LPCWSTR TargetName, DWORD Type, DWORD Flags, PCREDENTIALW 
     if (ret != ERROR_SUCCESS)
     {
         TRACE("credentials for target name %s not found\n", debugstr_w(TargetName));
+        cred_registry_log("read", TargetName, 0, 0, ERROR_NOT_FOUND);
         SetLastError(ERROR_NOT_FOUND);
         return FALSE;
     }
@@ -1352,6 +1363,7 @@ BOOL WINAPI CredReadW(LPCWSTR TargetName, DWORD Type, DWORD Flags, PCREDENTIALW 
 
     RegCloseKey(hkeyCred);
     RegCloseKey(hkeyMgr);
+    cred_registry_log("read", TargetName, ret == ERROR_SUCCESS, 0, ret);
 
     if (ret != ERROR_SUCCESS)
     {
@@ -1659,6 +1671,7 @@ BOOL WINAPI CredWriteW(PCREDENTIALW Credential, DWORD Flags)
 
     ret = registry_write_credential(hkeyCred, Credential, key_data,
                                     Flags & CRED_PRESERVE_CREDENTIAL_BLOB);
+    cred_registry_log("save", Credential->TargetName, 1, Credential->Persist, ret);
 
     RegCloseKey(hkeyCred);
     RegCloseKey(hkeyMgr);

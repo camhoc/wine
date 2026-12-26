@@ -2531,11 +2531,16 @@ NTSTATUS SYSCALL_API NtOpenSection( HANDLE *handle, ACCESS_MASK access, const OB
     return status;
 }
 
+static LONG ios_xp_wait_on;   /* madeira [ow2-quit-trace] rev=ow2-quit-trace-4, see ios_xp_wait_note */
+static void ios_xp_wait_note( HANDLE handle, const LARGE_INTEGER *timeout, NTSTATUS status, ULONG start );
+static void ios_xp_set_note( HANDLE handle );
+
 NTSTATUS SYSCALL_API NtSetEvent( HANDLE handle, LONG *prev_state )
 {
     NTSTATUS status = syscall_NtSetEvent( handle, prev_state );
     const char *tag = ios_chrome_lookup( handle );
     static LONG n;
+    if (ios_xp_wait_on) ios_xp_set_note( handle );   /* [ow2-quit-trace] */
     if (tag && n < 200) { InterlockedIncrement( &n );
         ERR( "[chrome-ipc] SetEvent %s -> %lx\n", tag, (ULONG)status ); }
     if (tag && ios_strstr( tag, "_written" )) ios_chrome_dump_views( "set-written" );
@@ -2556,11 +2561,13 @@ NTSTATUS SYSCALL_API NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, co
 {
     const char *tag = ios_chrome_lookup( handle );
     NTSTATUS status;
+    ULONG start = ios_xp_wait_on ? NtGetTickCount() : 0;   /* [ow2-quit-trace] */
     static LONG n;
     if (tag && n < 200) { InterlockedIncrement( &n );
         ERR( "[chrome-ipc] Wait1 %s timeout=%s...\n", tag,
              timeout ? wine_dbgstr_longlong( timeout->QuadPart ) : "INF" ); }
     status = syscall_NtWaitForSingleObject( handle, alertable, timeout );
+    if (ios_xp_wait_on) ios_xp_wait_note( handle, timeout, status, start );   /* [ow2-quit-trace] */
     if (tag && n < 200) { InterlockedIncrement( &n );
         ERR( "[chrome-ipc] Wait1 %s -> %lx\n", tag, (ULONG)status ); }
     if (tag && status == STATUS_SUCCESS && ios_strstr( tag, "Stream_Event" ))
@@ -5212,7 +5219,8 @@ static void ios_xp_read_switch( WCHAR *env )
     if (!RtlQueryEnvironmentVariable_U( env, &var, &value ) && value.Length == sizeof(WCHAR) && buffer[0] == '1')
     {
         ios_xp_hint_trace = 1;
-        ERR( "[ow2-quit-trace] rev=ow2-quit-trace-2 on (MADEIRA_EC_EXIT_HINT_TRACE=0 turns it off)\n" );
+        InterlockedExchange( &ios_xp_wait_on, 1 );
+        ERR( "[ow2-quit-trace] rev=ow2-quit-trace-6 on (MADEIRA_EC_EXIT_HINT_TRACE=0 turns it off)\n" );
     }
     RtlInitUnicodeString( &var, L"MADEIRA_EC_EXIT_PROBE_AV" );
     value.Length = 0;
@@ -5277,6 +5285,8 @@ static ULONG ios_xp_trim( ULONG n, ULONG64 limit, const char *skip )
     return dropped;
 }
 
+static ULONG64 ios_xp_blocks_end;   /* [ow2-quit-trace] rev 6: end the next block list at this ring index instead of now */
+
 /* the block snapshot of the thread whose TEB is teb; limit: only that many of the newest entries (0 = all) */
 static void ios_xp_blocks_since( const char *why, TEB *teb, ULONG64 limit )
 {
@@ -5289,7 +5299,8 @@ static void ios_xp_blocks_since( const char *why, TEB *teb, ULONG64 limit )
     int o = 0, tokens = 0;
 
     if (!ios_xp_snap || !teb || ios_cmd_read( (ULONG_PTR)teb + 0x1710, &ring, sizeof(ring) ) != sizeof(ring) || !ring ||
-        ios_cmd_read( ring, &idx, 8 ) != 8 || !ios_xp_ring_last( ring, idx, ios_xp_snap, n ))
+        ios_cmd_read( ring, &idx, 8 ) != 8 ||
+        !ios_xp_ring_last( ring, ios_xp_blocks_end ? ios_xp_blocks_end : idx, ios_xp_snap, n ))
     {
         ERR( "[crashmailer-exit-probe] blocks (%s): no block ring on thread %04lx\n", why,
              teb ? HandleToULong( teb->ClientId.UniqueThread ) : 0 );
@@ -5417,6 +5428,37 @@ static void ios_xp_quit_arm( NTSTATUS status )
     InterlockedExchange( &ios_xp_q2_tid, ios_cmd_tid() );
 }
 
+/* madeira [ow2-quit-trace] rev=ow2-quit-trace-3 (LOG ONLY, same switch): the x86 bytes of the main program's own blocks
+ * in the snapshot ios_xp_blocks_since() has just printed, each block once, so the compare that chose the way out can be
+ * read from the log. The block list alone names addresses, and the program's code is unpacked only in memory. */
+#define IOS_XP_CODE_MAX 512
+static void ios_xp_quit_code(void)
+{
+    static ULONG_PTR seen[IOS_XP_CODE_MAX];
+    static ULONG nseen;
+    ULONG_PTR base = (ULONG_PTR)NtCurrentTeb()->Peb->ImageBaseAddress;
+    struct ios_cmd_mod *m = ios_cmd_module( base );
+    ULONG i, j, len, before = nseen;
+
+    if (!ios_xp_snap || !m) return;
+    for (i = 0; i < IOS_XP_SNAP_N && nseen < IOS_XP_CODE_MAX; i++)
+    {
+        ULONG64 ent = ios_xp_snap[i];
+        ULONG_PTR rip;
+
+        if (!ent) continue;
+        rip = (ULONG_PTR)xlate_ios_jit_rev( (void *)(ULONG_PTR)(ent & 0xffffffffffffULL) );
+        if (rip < m->base || rip - m->base >= m->size) continue;
+        for (j = nseen; j && seen[j - 1] != rip; j--) ;
+        if (j) continue;
+        seen[nseen++] = rip;
+        if (!(len = (ULONG)(ent >> 48))) len = 16;
+        ios_cmd_hexline( "[ow2-quit-trace] code", rip, len );
+    }
+    ERR( "[ow2-quit-trace] rev=ow2-quit-trace-3: %lu new code blocks printed%s\n", nseen - before,
+         nseen == IOS_XP_CODE_MAX ? ", the list is full" : "" );
+}
+
 static void ios_xp_quit_step( const char *why, const EXCEPTION_RECORD *rec, const CONTEXT *c )
 {
     char w[96], hex[32 * 3 + 1];
@@ -5475,7 +5517,11 @@ static void ios_xp_quit_step( const char *why, const EXCEPTION_RECORD *rec, cons
              debugstr_wn( f->name, f->len ) );
     }
     ios_xp_q2_f = n;
-    if (delta) ios_xp_blocks_since( why, NtCurrentTeb(), delta );
+    if (delta)
+    {
+        ios_xp_blocks_since( why, NtCurrentTeb(), delta );
+        ios_xp_quit_code();
+    }
     ios_xp_q2_mark = ios_xp_ring_index();
     ios_xp_leave();
 }
@@ -5670,6 +5716,218 @@ static void ios_xp_av_check( const EXCEPTION_RECORD *rec, const CONTEXT *c )
     }
 }
 
+/* madeira [ow2-quit-trace] rev=ow2-quit-trace-4 (LOG ONLY, same switch, MADEIRA_EC_EXIT_HINT_TRACE = 1).
+ * In the 0.3.13 log of Dec 26 a thread of Overwatch waits with WaitForSingleObject 251 times in a row, then raises
+ * c00000e5 (E1D05105, 304). The log doesn't say on what, for how long, or how the last wait ended. This keeps, per
+ * thread, the last few runs of equal waits (same handle, timeout and result) and the last thread that set each event,
+ * and prints the raising thread's at the raise. Nothing is printed before that. */
+#define IOS_XP_W_T 128   /* threads */
+#define IOS_XP_W_N 8     /* runs of waits kept for each */
+#define IOS_XP_S_N 256   /* handles whose last SetEvent is kept */
+struct ios_xp_wait { ULONG_PTR handle; LONGLONG timeout; NTSTATUS status; ULONG count, first, last, longest; };
+static struct { LONG tid; ULONG next; struct ios_xp_wait w[IOS_XP_W_N]; } ios_xp_waits[IOS_XP_W_T];
+static struct { ULONG_PTR handle; ULONG tid, tick, count; } ios_xp_sets[IOS_XP_S_N];
+
+static void ios_xp_wait_note( HANDLE handle, const LARGE_INTEGER *timeout, NTSTATUS status, ULONG start )
+{
+    const ULONG tid = ios_cmd_tid(), now = NtGetTickCount();
+    LONGLONG t = timeout ? timeout->QuadPart : MAXLONGLONG;
+    struct ios_xp_wait *w;
+    ULONG i, k, h = (tid >> 2) % IOS_XP_W_T;
+
+    for (k = 0; k < 8; k++)
+    {
+        i = (h + k) % IOS_XP_W_T;
+        if (ios_xp_waits[i].tid == (LONG)tid) break;
+        if (!ios_xp_waits[i].tid && !InterlockedCompareExchange( &ios_xp_waits[i].tid, tid, 0 )) break;
+    }
+    if (k == 8) return;   /* full around here: this thread isn't kept */
+    /* only this thread writes its own row */
+    if (ios_xp_waits[i].next)
+    {
+        w = &ios_xp_waits[i].w[(ios_xp_waits[i].next - 1) % IOS_XP_W_N];
+        if (w->handle == (ULONG_PTR)handle && w->timeout == t && w->status == status)
+        {
+            w->count++;
+            w->last = now;
+            if (now - start > w->longest) w->longest = now - start;
+            return;
+        }
+    }
+    w = &ios_xp_waits[i].w[ios_xp_waits[i].next % IOS_XP_W_N];
+    w->handle = (ULONG_PTR)handle;
+    w->timeout = t;
+    w->status = status;
+    w->count = 1;
+    w->first = start;
+    w->last = now;
+    w->longest = now - start;
+    ios_xp_waits[i].next++;
+}
+
+/* rev=ow2-quit-trace-6 (LOG ONLY, same switch). In the 0.3.16 log of Dec 26 11:36 AM MT that thread looked at its event
+ * every 100 ms, 305 times, and raised 10 ms after another thread of the game (0520) set it. So the reason is in what
+ * the setting thread did. When an event is set that a thread has looked at 50 times or more with a short timeout, this
+ * keeps who set it, the place in that thread's block history and the top of its stack. Printed at the raise only. */
+#define IOS_XP_SETTER_N 8
+static struct { LONG seq; ULONG tid, tick; ULONG_PTR handle; TEB *teb; ULONG64 idx; ULONG_PTR sp; ULONG64 stack[256]; }
+    ios_xp_setters[IOS_XP_SETTER_N];
+static LONG ios_xp_setter_next;
+
+static void ios_xp_setter_note( HANDLE handle )
+{
+    ULONG_PTR ring = 0, sp = (ULONG_PTR)__builtin_frame_address( 0 );
+    ULONG64 idx = 0;
+    LONG n;
+    ULONG i;
+
+    for (i = 0; i < IOS_XP_W_T; i++)
+    {
+        const ULONG next = ios_xp_waits[i].next;
+        const struct ios_xp_wait *w = &ios_xp_waits[i].w[(next - 1) % IOS_XP_W_N];
+
+        if (next && w->handle == (ULONG_PTR)handle && w->status == STATUS_TIMEOUT && w->count >= 50 &&
+            w->timeout < 0 && w->timeout >= -10000000) break;
+    }
+    if (i == IOS_XP_W_T) return;
+    n = InterlockedIncrement( &ios_xp_setter_next );
+    i = (ULONG)(n - 1) % IOS_XP_SETTER_N;
+    ios_xp_setters[i].seq = 0;
+    if (ios_cmd_read( (ULONG_PTR)NtCurrentTeb() + 0x1710, &ring, sizeof(ring) ) != sizeof(ring) || !ring ||
+        ios_cmd_read( ring, &idx, sizeof(idx) ) != sizeof(idx)) idx = 0;
+    ios_xp_setters[i].tid = ios_cmd_tid();
+    ios_xp_setters[i].tick = NtGetTickCount();
+    ios_xp_setters[i].handle = (ULONG_PTR)handle;
+    ios_xp_setters[i].teb = NtCurrentTeb();
+    ios_xp_setters[i].idx = idx;
+    ios_xp_setters[i].sp = sp;
+    memset( ios_xp_setters[i].stack, 0, sizeof(ios_xp_setters[i].stack) );
+    ios_cmd_read( sp, ios_xp_setters[i].stack,
+                  min( sizeof(ios_xp_setters[i].stack), (ULONG_PTR)NtCurrentTeb()->Tib.StackBase - sp ));
+    InterlockedExchange( &ios_xp_setters[i].seq, n );
+}
+
+/* at the raise: what the last thread that set `handle` ran before it, with the code bytes */
+static void ios_xp_setter_dump( ULONG_PTR handle )
+{
+    ULONG i, k = IOS_XP_SETTER_N, shown = 0;
+    ULONG_PTR ring = 0, seen[96];
+    ULONG64 idx = 0;
+    TEB *teb;
+    LONG best = 0;
+    char w[96], what[64];
+
+    for (i = 0; i < IOS_XP_SETTER_N; i++)
+        if (ios_xp_setters[i].handle == handle && ios_xp_setters[i].seq > best) best = ios_xp_setters[k = i].seq;
+    if (k == IOS_XP_SETTER_N)
+    {
+        ERR( "[ow2-quit-trace] setter: none kept for handle %p\n", (void *)handle );
+        return;
+    }
+    ERR( "[ow2-quit-trace] setter: thread %04lx set handle %p -%lums, block index %I64u, sp=%p; code addresses on its stack then:\n",
+         ios_xp_setters[k].tid, (void *)handle, NtGetTickCount() - ios_xp_setters[k].tick, ios_xp_setters[k].idx,
+         (void *)ios_xp_setters[k].sp );
+    for (i = 0; i < ARRAY_SIZE(ios_xp_setters[k].stack) && shown < 32; i++)
+    {
+        const ULONG64 v = ios_xp_setters[k].stack[i];
+        const ULONG_PTR pe = (ULONG_PTR)xlate_ios_jit_rev( (void *)(ULONG_PTR)v );
+        struct ios_cmd_mod *m = v ? ios_cmd_module( pe ) : NULL;
+
+        if (!m || !ios_cmd_in_exec( m, pe )) continue;
+        ERR( "[ow2-quit-trace] setter [sp+%#lx]=%I64x %s\n", i * 8, v, ios_cmd_where( (ULONG_PTR)v, w, sizeof(w) ) );
+        if (strstr( m->name, "verwatch" )) ios_cmd_hexline( "[ow2-quit-trace] setter code ret-64", pe - 64, 64 );
+        shown++;
+    }
+    /* the thread may have ended since: its TEB is only read if a thread with that id still has it */
+    teb = ios_xp_setters[k].teb;
+    if (!ios_xp_snap || !ios_xp_setters[k].idx ||
+        ios_cmd_read( (ULONG_PTR)&teb->ClientId.UniqueThread, &idx, sizeof(idx) ) != sizeof(idx) ||
+        (ULONG)idx != ios_xp_setters[k].tid ||
+        ios_cmd_read( (ULONG_PTR)teb + 0x1710, &ring, sizeof(ring) ) != sizeof(ring) || !ring ||
+        ios_cmd_read( ring, &idx, sizeof(idx) ) != sizeof(idx))
+    {
+        ERR( "[ow2-quit-trace] setter: no block history left\n" );
+        return;
+    }
+    ERR( "[ow2-quit-trace] setter: %I64u blocks run since it set the event (that many of the oldest below are newer ones)\n",
+         idx - ios_xp_setters[k].idx );
+    ios_xp_blocks_end = ios_xp_setters[k].idx;
+    ios_xp_blocks( "the thread that set the event, up to the set", teb );
+    ios_xp_blocks_end = 0;
+    if (!ios_xp_ring_last( ring, ios_xp_setters[k].idx, ios_xp_snap, IOS_XP_SNAP_N )) return;
+    for (i = IOS_XP_SNAP_N, shown = 0; i && shown < ARRAY_SIZE(seen); i--)   /* newest first, each block once */
+    {
+        const ULONG64 ent = ios_xp_snap[i - 1];
+        const ULONG_PTR rip = (ULONG_PTR)xlate_ios_jit_rev( (void *)(ULONG_PTR)(ent & 0xffffffffffffULL) );
+        struct ios_cmd_mod *m;
+        ULONG j;
+
+        if (!ent) continue;
+        for (j = 0; j < shown; j++) if (seen[j] == rip) break;
+        if (j < shown || !(m = ios_cmd_module( rip )) || !strstr( m->name, "verwatch" )) continue;
+        seen[shown++] = rip;
+        snprintf( what, sizeof(what), "[ow2-quit-trace] setter block -%lu", IOS_XP_SNAP_N - i + 1 );
+        ios_cmd_hexline( what, rip, (ULONG)(ent >> 48) ? (ULONG)(ent >> 48) : 16 );
+    }
+}
+
+static void ios_xp_set_note( HANDLE handle )
+{
+    ULONG i = ((ULONG_PTR)handle >> 2) % IOS_XP_S_N;
+
+    ios_xp_setter_note( handle );
+
+    /* a newer handle of the same slot takes it; a torn entry only spoils one log line */
+    if (ios_xp_sets[i].handle != (ULONG_PTR)handle) ios_xp_sets[i].count = 0;
+    ios_xp_sets[i].handle = (ULONG_PTR)handle;
+    ios_xp_sets[i].tid = ios_cmd_tid();
+    ios_xp_sets[i].tick = NtGetTickCount();
+    ios_xp_sets[i].count++;
+}
+
+static void ios_xp_wait_dump(void)
+{
+    const ULONG tid = ios_cmd_tid(), now = NtGetTickCount();
+    ULONG i, j, k, s;
+
+    if (!ios_xp_wait_on) return;
+    for (k = 0; k < 8; k++) if (ios_xp_waits[i = ((tid >> 2) + k) % IOS_XP_W_T].tid == (LONG)tid) break;
+    if (k == 8)
+    {
+        ERR( "[ow2-quit-trace] waits: none kept for thread %04lx\n", tid );
+        return;
+    }
+    for (j = ios_xp_waits[i].next > IOS_XP_W_N ? ios_xp_waits[i].next - IOS_XP_W_N : 0; j < ios_xp_waits[i].next; j++)
+    {
+        const struct ios_xp_wait *w = &ios_xp_waits[i].w[j % IOS_XP_W_N];
+        ULONG64 buf[64];
+        OBJECT_TYPE_INFORMATION *type = (OBJECT_TYPE_INFORMATION *)buf;
+        OBJECT_NAME_INFORMATION *name = (OBJECT_NAME_INFORMATION *)buf;
+        THREAD_BASIC_INFORMATION tbi;
+        EVENT_BASIC_INFORMATION ebi;
+
+        ERR( "[ow2-quit-trace] wait #%lu handle=%p timeout=%I64d x100ns status=%08lx, %lu times, first -%lums last -%lums, "
+             "longest %lums\n", j, (void *)w->handle, w->timeout, w->status, w->count, now - w->first, now - w->last,
+             w->longest );
+        memset( buf, 0, sizeof(buf) );
+        if (!NtQueryObject( (HANDLE)w->handle, ObjectTypeInformation, buf, sizeof(buf), NULL ) && type->TypeName.Buffer)
+            ERR( "[ow2-quit-trace]   type %s\n", debugstr_us( &type->TypeName ) );
+        memset( buf, 0, sizeof(buf) );
+        if (!NtQueryObject( (HANDLE)w->handle, ObjectNameInformation, buf, sizeof(buf), NULL ) && name->Name.Buffer)
+            ERR( "[ow2-quit-trace]   name %s\n", debugstr_us( &name->Name ) );
+        if (!NtQueryEvent( (HANDLE)w->handle, EventBasicInformation, &ebi, sizeof(ebi), NULL ))
+            ERR( "[ow2-quit-trace]   event type %d state %ld\n", (int)ebi.EventType, (long)ebi.EventState );
+        if (!NtQueryInformationThread( (HANDLE)w->handle, ThreadBasicInformation, &tbi, sizeof(tbi), NULL ))
+            ERR( "[ow2-quit-trace]   it is thread %04lx, exit status %08lx\n",
+                 HandleToULong( tbi.ClientId.UniqueThread ), tbi.ExitStatus );
+        s = (w->handle >> 2) % IOS_XP_S_N;
+        if (ios_xp_sets[s].handle == w->handle)
+            ERR( "[ow2-quit-trace]   SetEvent %lu times, last by %04lx -%lums\n", ios_xp_sets[s].count,
+                 ios_xp_sets[s].tid, now - ios_xp_sets[s].tick );
+        else ERR( "[ow2-quit-trace]   no SetEvent on it kept\n" );
+    }
+}
+
 /* The first noncontinuable raise (0.2.95 tso log: Overwatch_loader+0x1c1643b raises 0xC00000E5 noncontinuable
  * through kernelbase RaiseException): who raised it, what this thread asked the system just before, and the
  * blocks of this thread and of the main thread. */
@@ -5682,6 +5940,16 @@ static void ios_xp_noncontinuable( const EXCEPTION_RECORD *rec, const CONTEXT *c
 
     ERR( "[crashmailer-exit-probe] noncontinuable raise %08lx on thread %04lx; the caller's context (unwound from "
          "RtlRaiseException) and the code addresses on its stack:\n", rec->ExceptionCode, tid );
+    ios_xp_wait_dump();   /* [ow2-quit-trace] rev 4: first, before the long block lists */
+    if (ios_xp_wait_on)   /* rev 6: who ended this thread's last wait, before its history is overwritten */
+    {
+        for (i = 0; i < IOS_XP_W_T; i++)
+            if (ios_xp_waits[i].tid == (LONG)tid && ios_xp_waits[i].next)
+            {
+                ios_xp_setter_dump( ios_xp_waits[i].w[(ios_xp_waits[i].next - 1) % IOS_XP_W_N].handle );
+                break;
+            }
+    }
     memcpy( g, &c->Rax, sizeof(g) );
     ios_cmd_regs( "probe-nc", g );
     ERR( IOS_CMD "probe-nc rip=%p %s eflags=%08lx\n", (void *)c->Rip, ios_cmd_where( c->Rip, w, sizeof(w) ), c->EFlags );
@@ -7150,6 +7418,78 @@ static int ios_wild_exec_slot( const unsigned char *b, const CONTEXT *ctx, ULONG
     return 0;
 }
 
+/* madeira [ow2-quit-trace] rev=ow2-quit-trace-5 (LOG ONLY, same switch, MADEIRA_EC_EXIT_HINT_TRACE = 1).
+ * In the 0.3.13 log of Dec 26, 8:09 AM, Overwatch's main thread jumped to 20A7C129A: its own base (in Rdi) plus a wrong
+ * 32-bit value, the shape of a switch whose table entry was read wrong. The log has neither the jumping code nor the
+ * table. This prints the program's last blocks before the jump with their bytes, the code after the last call it made
+ * (its return address is still just below Rsp), and what the 32-bit offsets in that code point at. */
+static void ios_xp_wild_offsets( struct ios_cmd_mod *m, ULONG_PTR rip, SIZE_T len )
+{
+    BYTE code[192];
+    ULONG v, shown = 0;
+    SIZE_T i, got;
+
+    if (len > sizeof(code)) len = sizeof(code);
+    got = ios_cmd_read( rip, code, len );
+    for (i = 0; i + 4 <= got && shown < 12; i++)
+    {
+        MEMORY_BASIC_INFORMATION mbi;
+        char what[80];
+
+        memcpy( &v, code + i, sizeof(v) );
+        if (v < 0x10000 || v >= m->size) continue;
+        if (NtQueryVirtualMemory( GetCurrentProcess(), (void *)(m->base + v), MemoryBasicInformation, &mbi, sizeof(mbi), NULL ))
+            mbi.Protect = 0;
+        snprintf( what, sizeof(what), "[ow2-quit-trace] table? code+%x off=%x prot=%x", (UINT)i, (UINT)v, (UINT)mbi.Protect );
+        ios_cmd_hexline( what, m->base + v, 48 );
+        shown++;
+    }
+}
+
+static void ios_xp_wild_from( const CONTEXT *ctx )
+{
+    static LONG done;
+    struct ios_cmd_mod *m;
+    ULONG_PTR ring = 0, last = 0, rip;
+    ULONG64 idx = 0, ret = 0;
+    ULONG i, len, shown = 0;
+
+    if (ios_xp_mode != 2 || !ios_xp_hint_trace || !ios_xp_snap || done) return;
+    if (!ios_xp_enter()) return;
+    if (InterlockedExchange( &done, 1 )) { ios_xp_leave(); return; }
+    if (!(m = ios_cmd_module( (ULONG_PTR)NtCurrentTeb()->Peb->ImageBaseAddress ))) { ios_xp_leave(); return; }
+    ERR( "[ow2-quit-trace] rev=ow2-quit-trace-5: wild jump to %p, which is the program's base + %I64x\n",
+         (void *)ctx->Rip, ctx->Rip - m->base );
+    if (ios_cmd_read( (ULONG_PTR)ctx->Rsp - 8, &ret, sizeof(ret) ) == sizeof(ret) && ret >= m->base && ret - m->base < m->size)
+    {
+        ERR( "[ow2-quit-trace] the last call at this depth returned to %p\n", (void *)(ULONG_PTR)ret );
+        ios_cmd_hexline( "[ow2-quit-trace] code before", (ULONG_PTR)ret - 64, 64 );
+        ios_cmd_hexline( "[ow2-quit-trace] code after", (ULONG_PTR)ret, 64 );
+        ios_cmd_hexline( "[ow2-quit-trace] code after+40", (ULONG_PTR)ret + 64, 64 );
+        ios_cmd_hexline( "[ow2-quit-trace] code after+80", (ULONG_PTR)ret + 128, 64 );
+        ios_xp_wild_offsets( m, (ULONG_PTR)ret, 192 );
+    }
+    if (ios_cmd_read( (ULONG_PTR)NtCurrentTeb() + 0x1710, &ring, sizeof(ring) ) == sizeof(ring) && ring &&
+        ios_cmd_read( ring, &idx, sizeof(idx) ) == sizeof(idx) && ios_xp_ring_last( ring, idx, ios_xp_snap, IOS_XP_SNAP_N ))
+    {
+        for (i = IOS_XP_SNAP_N; i && shown < 48; i--)   /* oldest first in the snapshot: newest here */
+        {
+            ULONG64 ent = ios_xp_snap[i - 1];
+            char what[64];
+
+            if (!ent) continue;
+            rip = (ULONG_PTR)xlate_ios_jit_rev( (void *)(ULONG_PTR)(ent & 0xffffffffffffULL) );
+            if (rip < m->base || rip - m->base >= m->size) continue;
+            if (!(len = (ULONG)(ent >> 48))) len = 16;
+            snprintf( what, sizeof(what), "[ow2-quit-trace] block -%u of the program", ++shown );
+            ios_cmd_hexline( what, rip, len );
+            if (!last) ios_xp_wild_offsets( m, last = rip, len );
+        }
+    }
+    if (!shown) ERR( "[ow2-quit-trace] none of the program's own blocks are left in the ring\n" );
+    ios_xp_leave();
+}
+
 static void ios_wild_exec_probe( const EXCEPTION_RECORD *rec, const CONTEXT *ctx )
 {
     static LONG mode, reports;
@@ -7222,6 +7562,7 @@ static void ios_wild_exec_probe( const EXCEPTION_RECORD *rec, const CONTEXT *ctx
         ios_wild_exec_hex( "[ret-0x50]", stk[0] - 0x50, 0x60 );
         ios_wild_exec_hex( "[rcx]", (ULONG_PTR)ctx->Rcx, 0x40 );
     }
+    if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION) ios_xp_wild_from( ctx );   /* [ow2-quit-trace] */
     /* from Rsp-0x10: after a ret the popped target sits at rsp-8 (if the dispatch frame left it) */
     from = (ULONG_PTR)ctx->Rsp - 0x10;
     if (NtReadVirtualMemory( GetCurrentProcess(), (void *)from, stk, sizeof(stk), &got ) || got < 8)

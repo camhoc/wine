@@ -8183,6 +8183,20 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
             goto done;
         }
 
+        if (async_read && length && !apc)
+        {
+            /* read-delay, from DroidDeck-iOS (GPL-3.0, github.com/Droid-Deck/DroidDeck-iOS, wine/changes.py, f17ba4c), as Proton's
+             * WINE_SIMULATE_ASYNC_READ: an overlapped read takes about as long as one from a disk. */
+            static int delay = -1;
+            if (delay < 0)
+            {
+                const char *e = getenv( "WINE_SIMULATE_ASYNC_READ" );
+                delay = e && atoi( e ) > 0;
+                if (delay) fprintf( stderr, "[read-delay] overlapped file reads take 1 ms (WINE_SIMULATE_ASYNC_READ=1)\n" );
+            }
+            if (delay) usleep( 1000 );
+        }
+
         if (offset && offset->QuadPart != FILE_USE_FILE_POINTER_POSITION)
         {
             /* async I/O doesn't make sense on regular files */

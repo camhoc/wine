@@ -43,6 +43,7 @@ typedef struct
     ULONG_PTR                   *count;
     void                        *unknown;
     PVECTORED_EXCEPTION_HANDLER *func;
+    DWORD                        owner;  /* iOS-Madeira veh-own-first: the thread that added it */
 } VECTORED_HANDLER;
 
 static LIST_ENTRY vectored_exception_handlers = { &vectored_exception_handlers, &vectored_exception_handlers };
@@ -108,6 +109,7 @@ static VECTORED_HANDLER *add_vectored_handler( LIST_ENTRY *handler_list, ULONG f
         handler->func = RtlEncodePointer( func );
         handler->count = (ULONG_PTR *)(handler + 1);
         *handler->count = 1;
+        handler->owner = GetCurrentThreadId();
         RtlEnterCriticalSection( &vectored_handlers_section );
         if (first) InsertHeadList( handler_list, &handler->entry );
         else InsertTailList( handler_list, &handler->entry );
@@ -190,6 +192,64 @@ extern LONG ios_cmd_handler( const EXCEPTION_RECORD *rec, ULONG kind, const void
 extern void ios_cmd_internal_leave( LONG old );
 #endif
 
+/* iOS-Madeira veh-own-first: env.MADEIRA_VEH_OWN_FIRST = 1.
+ *
+ * Vectored handlers are one list for the process, newest first.  Some games
+ * add a handler, raise an exception on purpose and remove the handler again.
+ * When two threads do that at once, the newer handler gets the other thread's
+ * exception too, answers "continue", and the older one is never called: the
+ * game then takes the exception for lost.  Windows has the same order, but
+ * raising one takes it microseconds; here it takes far longer, so the two
+ * overlap much more often.  Seen in Black Ops III (build 313).
+ *
+ * With the switch on, an exception that a thread raises on purpose goes to the
+ * newest handler that this thread added itself, then down the list as always.
+ * Every handler is still called, and none of them is told anything untrue. */
+static BOOL veh_own_first_on(void)
+{
+    static int on = -1;
+
+    if (on < 0)
+    {
+        UNICODE_STRING name, value;
+        WCHAR buffer[8];
+
+        RtlInitUnicodeString( &name, L"MADEIRA_VEH_OWN_FIRST" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        on = !RtlQueryEnvironmentVariable_U( NULL, &name, &value ) && value.Length && buffer[0] == '1';
+    }
+    return on;
+}
+
+static BOOL veh_raised_on_purpose( DWORD code )
+{
+    return code == STATUS_BREAKPOINT || code == STATUS_SINGLE_STEP ||
+           code == STATUS_ILLEGAL_INSTRUCTION || code == STATUS_PRIVILEGED_INSTRUCTION ||
+           code == STATUS_INVALID_HANDLE;
+}
+
+/* The newest handler of the calling thread, if another thread's handler stands
+ * before it; NULL when the list's own order is already right.  Called with
+ * vectored_handlers_section held. */
+static VECTORED_HANDLER *veh_find_own( DWORD *ahead )
+{
+    PLIST_ENTRY mark = &vectored_exception_handlers, entry;
+    DWORD tid = GetCurrentThreadId();
+
+    for (entry = mark->Flink; entry != mark; entry = entry->Flink)
+    {
+        VECTORED_HANDLER *handler = CONTAINING_RECORD( entry, VECTORED_HANDLER, entry );
+        if (handler->owner != tid) continue;
+        if (entry == mark->Flink) return NULL;
+        *ahead = CONTAINING_RECORD( mark->Flink, VECTORED_HANDLER, entry )->owner;
+        return handler;
+    }
+    return NULL;
+}
+
+
 /**********************************************************************
  *           call_vectored_handlers
  *
@@ -200,8 +260,10 @@ static LONG call_vectored_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
     LONG ret = EXCEPTION_CONTINUE_SEARCH;
     EXCEPTION_POINTERS except_ptrs;
     PVECTORED_EXCEPTION_HANDLER func;
-    VECTORED_HANDLER *handler, *to_free = NULL;
+    VECTORED_HANDLER *handler, *own = NULL, *own_done = NULL, *to_free = NULL;
     PLIST_ENTRY mark, entry;
+    DWORD ahead = 0;
+    LONG own_n = 0;
 
     except_ptrs.ExceptionRecord = rec;
     except_ptrs.ContextRecord = context;
@@ -210,12 +272,30 @@ static LONG call_vectored_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
 
     mark = &vectored_exception_handlers;
     entry = mark->Flink;
+    if (veh_raised_on_purpose( rec->ExceptionCode ) && (own = veh_find_own( &ahead )))
+    {
+        static LONG veh_own_n;
+        own_n = InterlockedIncrement( &veh_own_n );
+        if (veh_own_first_on()) entry = &own->entry;
+        else own = NULL;
+    }
     while (entry != mark)
     {
         handler = CONTAINING_RECORD( entry, VECTORED_HANDLER, entry );
+        if (handler == own_done)  /* had its turn before the others */
+        {
+            own_done = NULL;
+            entry = entry->Flink;
+            continue;
+        }
         ++*handler->count;
         func = RtlDecodePointer( handler->func );
         RtlLeaveCriticalSection( &vectored_handlers_section );
+        if (own_n && own_n <= 40)
+            ERR( "[veh-own] #%d code=%08x addr=%p: a newer handler of thread %04x stands before this thread's; "
+                 "%s rev=veh-own-first-1\n", (int)own_n, (unsigned int)rec->ExceptionCode, rec->ExceptionAddress,
+                 (unsigned int)ahead, own ? "this thread's goes first" : "it goes first (MADEIRA_VEH_OWN_FIRST off)" );
+        own_n = 0;
         RtlFreeHeap( GetProcessHeap(), 0, to_free );
         to_free = NULL;
 
@@ -318,12 +398,20 @@ static LONG call_vectored_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
         TRACE( "handler at %p returned %lx\n", func, ret );
 
         RtlEnterCriticalSection( &vectored_handlers_section );
-        entry = entry->Flink;
+        if (handler == own)  /* the others follow, from the top of the list */
+        {
+            own = NULL;
+            own_done = handler;
+            entry = NULL;
+        }
+        else entry = entry->Flink;
         if (!--*handler->count)  /* removed during execution */
         {
             RemoveEntryList( &handler->entry );
             to_free = handler;
+            if (own_done == handler) own_done = NULL;
         }
+        if (!entry) entry = mark->Flink;
         if (ret == EXCEPTION_CONTINUE_EXECUTION) break;
     }
     RtlLeaveCriticalSection( &vectored_handlers_section );
