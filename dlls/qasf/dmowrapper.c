@@ -750,13 +750,16 @@ static HRESULT dmo_wrapper_cleanup_stream(struct strmbase_filter *iface)
 
     IUnknown_QueryInterface(filter->dmo, &IID_IMediaObject, (void **)&dmo);
 
-    EnterCriticalSection(&filter->filter.stream_cs);
+    /* Decommit before taking the streaming lock. A streaming thread holds that
+     * lock while it waits in GetBuffer(), and only this wakes it if a stopped
+     * downstream filter still has the last buffer. */
     for (i = 0; i < filter->source_count; ++i)
     {
         if (filter->sources[i].pin.pin.peer)
             IMemAllocator_Decommit(filter->sources[i].pin.pAllocator);
     }
 
+    EnterCriticalSection(&filter->filter.stream_cs);
     IMediaObject_Flush(dmo);
     IMediaObject_FreeStreamingResources(dmo);
 
