@@ -64,6 +64,7 @@ static unsigned int (WINAPI *pBTCpu64IosReleaseThreadHolds)(void*, unsigned long
 static void     (WINAPI *pBTCpu64NotifyMemoryDirty)(void*,SIZE_T);
 static unsigned int (WINAPI *pBTCpu64IosDebugRegs)(unsigned int,ULONG64*);  /* madeira [dr-pass]; iOS-only */
 static unsigned int (WINAPI *pBTCpu64IosGuestContext)(void*,ARM64_NT_CONTEXT*,unsigned int);  /* madeira [getctx-guest]; iOS-only */
+static unsigned int (WINAPI *pBTCpu64IosGuestProtect)(ULONG64,unsigned int,ULONG64*);  /* madeira [vq-guest-prot]; iOS-only */
 static unsigned int (WINAPI *pBTCpu64IosRaisePfAf)(ULONG64,ULONG64);  /* madeira [pfaf-int3]; iOS-only */
 static unsigned int (WINAPI *pBTCpu64IosCrashMailerData)(unsigned int,void*,unsigned int);  /* madeira [crashmailer-dump]; iOS-only */
 static void     (WINAPI *pBTCpu64NotifyReadFile)(HANDLE,void*,SIZE_T,BOOL,NTSTATUS);
@@ -898,6 +899,7 @@ NTSTATUS arm64ec_process_init_dispatchers( HMODULE module )
     GET_PTR( BTCpu64IosCrashMailerData );  /* madeira [crashmailer-dump]; iOS-only, NULL elsewhere. */
     GET_PTR( BTCpu64IosDebugRegs );  /* madeira [dr-pass]; iOS-only, NULL elsewhere. */
     GET_PTR( BTCpu64IosGuestContext );  /* madeira [getctx-guest]; iOS-only, NULL elsewhere. */
+    GET_PTR( BTCpu64IosGuestProtect );  /* madeira [vq-guest-prot]; iOS-only, NULL elsewhere. */
     GET_PTR( BTCpu64IosRaisePfAf );  /* madeira [pfaf-int3]; iOS-only, NULL elsewhere. */
     GET_PTR( BTCpu64IosReleaseThreadHolds );  /* iOS-only; ml618 leaked-hold release. */
     GET_PTR( BTCpu64IosSetMonoBridge );  /* iOS-only; ml648 Mono backpatcher bridge. */
@@ -1440,7 +1442,7 @@ DEFINE_SYSCALL(NtWorkerFactoryWorkerReady, (HANDLE handle))
 DEFINE_SYSCALL(NtWriteFile, (HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user, IO_STATUS_BLOCK *io, const void *buffer, ULONG length, LARGE_INTEGER *offset, ULONG *key))
 DEFINE_SYSCALL(NtWriteFileGather, (HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user, IO_STATUS_BLOCK *io, FILE_SEGMENT_ELEMENT *segments, ULONG length, LARGE_INTEGER *offset, ULONG *key))
 DEFINE_SYSCALL(NtWriteRequestData, (HANDLE handle, LPC_MESSAGE *request, ULONG id, void *buffer, ULONG len, ULONG *retlen))
-DEFINE_SYSCALL(NtWriteVirtualMemory, (HANDLE process, void *addr, const void *buffer, SIZE_T size, SIZE_T *bytes_written))
+DEFINE_WRAPPED_SYSCALL(NtWriteVirtualMemory, (HANDLE process, void *addr, const void *buffer, SIZE_T size, SIZE_T *bytes_written))
 DEFINE_WRAPPED_SYSCALL(NtYieldExecution, (void))
 
 /* madeira [crashmailer-dump]: defined after [exc-ring] */
@@ -2537,10 +2539,12 @@ static void ios_xp_set_note( HANDLE handle );
 
 NTSTATUS SYSCALL_API NtSetEvent( HANDLE handle, LONG *prev_state )
 {
-    NTSTATUS status = syscall_NtSetEvent( handle, prev_state );
+    NTSTATUS status;
     const char *tag = ios_chrome_lookup( handle );
     static LONG n;
-    if (ios_xp_wait_on) ios_xp_set_note( handle );   /* [ow2-quit-trace] */
+    /* [ow2-quit-trace] rev 7: before the call, or the woken thread can end its run of waits first and nothing is kept */
+    if (ios_xp_wait_on) ios_xp_set_note( handle );
+    status = syscall_NtSetEvent( handle, prev_state );
     if (tag && n < 200) { InterlockedIncrement( &n );
         ERR( "[chrome-ipc] SetEvent %s -> %lx\n", tag, (ULONG)status ); }
     if (tag && ios_strstr( tag, "_written" )) ios_chrome_dump_views( "set-written" );
@@ -4468,6 +4472,45 @@ static struct ios_cmd_vm
 } ios_cmd_vm[IOS_CMD_VM_N];
 static LONG ios_cmd_vm_next;
 
+/* madeira [vq-guest-prot] (env MADEIRA_VQ_GUEST_PROT = program names, or 1 for all; unset or 0 = off; FEX reads it).
+ * rev=vq-guest-prot-1.
+ *
+ * FEX write-protects a page the program made PAGE_EXECUTE_READWRITE once it has translated code from it, to see
+ * later writes. Windows' VirtualQuery would still say PAGE_EXECUTE_READWRITE; ours gave the program FEX's
+ * PAGE_EXECUTE_READ. With the switch on the program is told its own protection, and a write through
+ * NtWriteVirtualMemory first lifts the write protection, because WriteProcessMemory no longer does (it skips its
+ * VirtualProtect for a page it is told is writable). The behaviour follows Alexander Theissen's FEX commit
+ * 883827d (MIT, github.com/athei/FEX); code written for Madeira. Left out: two regions that Windows would report
+ * as one stay two. With the switch off, a run that records ([crashmailer-dump]) only counts such answers. */
+static LONG ios_vqgp_mode;    /* 0 not known yet, 1 off, 2 on; FEX's answer for address 0 */
+static LONG ios_vqgp_count;   /* queries answered with FEX's protection instead of the program's */
+static ULONG_PTR ios_vqgp_addr;
+static ULONG ios_vqgp_tick, ios_vqgp_tid;
+
+static void ios_vqgp_fix( HANDLE process, ULONG cls, NTSTATUS status, void *buffer, SIZE_T len )
+{
+    MEMORY_BASIC_INFORMATION *mbi = buffer;
+    ULONG64 size = 0;
+    ULONG prot;
+
+    if (status || cls != MemoryBasicInformation || len < sizeof(*mbi) || process != GetCurrentProcess()) return;
+    if (mbi->State != MEM_COMMIT || (mbi->Protect != PAGE_EXECUTE_READ && mbi->Protect != PAGE_READONLY)) return;
+    if (ios_vqgp_mode == 1 && !ios_cmd_rec()) return;
+    if (!pBTCpu64IosGuestProtect || !enter_syscall_callback()) return;   /* FEX's own queries see the real state */
+    if (!ios_vqgp_mode) ios_vqgp_mode = pBTCpu64IosGuestProtect( 0, 0, &size );
+    prot = ios_vqgp_mode != 2 && !ios_cmd_rec() ? 0 :
+        pBTCpu64IosGuestProtect( (ULONG_PTR)mbi->BaseAddress, mbi->Protect, &size );
+    leave_syscall_callback();
+    if (!prot) return;
+    InterlockedIncrement( &ios_vqgp_count );
+    ios_vqgp_addr = (ULONG_PTR)mbi->BaseAddress;
+    ios_vqgp_tick = NtGetTickCount();
+    ios_vqgp_tid = ios_cmd_tid();
+    if (ios_vqgp_mode != 2) return;
+    mbi->Protect = prot;
+    if (size && size < mbi->RegionSize) mbi->RegionSize = size;
+}
+
 static void ios_cmd_vm_record( HANDLE process, const void *addr, ULONG cls, NTSTATUS status, const void *buffer )
 {
     struct ios_cmd_vm *v;
@@ -5220,7 +5263,7 @@ static void ios_xp_read_switch( WCHAR *env )
     {
         ios_xp_hint_trace = 1;
         InterlockedExchange( &ios_xp_wait_on, 1 );
-        ERR( "[ow2-quit-trace] rev=ow2-quit-trace-6 on (MADEIRA_EC_EXIT_HINT_TRACE=0 turns it off)\n" );
+        ERR( "[ow2-quit-trace] rev=ow2-quit-trace-8 on (MADEIRA_EC_EXIT_HINT_TRACE=0 turns it off)\n" );
     }
     RtlInitUnicodeString( &var, L"MADEIRA_EC_EXIT_PROBE_AV" );
     value.Length = 0;
@@ -5728,6 +5771,121 @@ struct ios_xp_wait { ULONG_PTR handle; LONGLONG timeout; NTSTATUS status; ULONG 
 static struct { LONG tid; ULONG next; struct ios_xp_wait w[IOS_XP_W_N]; } ios_xp_waits[IOS_XP_W_T];
 static struct { ULONG_PTR handle; ULONG tid, tick, count; } ios_xp_sets[IOS_XP_S_N];
 
+/* rev=ow2-quit-trace-8 (LOG ONLY, same switch). In the 0.3.21 log of Dec 26 5:39 PM MT the thread that set the event had just
+ * compared the tick count with a saved time and found more than 30000 ms between them; 13 earlier faults took the same path up to
+ * that compare and passed. The log doesn't say who saves that time, or whether it is ever saved again. This finds the compare
+ * once, in the code view the polling thread runs from, then only reads: a line each time the saved time changes, and at the raise
+ * its age and the places in that view that use the same key. Nothing is written to the program. */
+static struct { ULONG_PTR view, end, slot; ULONG64 key; ULONG key32, last, changes; } ios_xp_clk;
+static LONG ios_xp_clk_state;   /* 0 not looked for, 1 looked, 2 found */
+
+static BOOL ios_xp_clk_read( ULONG *saved )
+{
+    ULONG64 obj = 0;
+    ULONG v = 0;
+
+    if (ios_cmd_read( ios_xp_clk.slot, &obj, sizeof(obj) ) != sizeof(obj)) return FALSE;
+    obj ^= ios_xp_clk.key;
+    if (obj < 0x10000 || obj >> 47 || ios_cmd_read( (ULONG_PTR)obj + 0x3c, &v, sizeof(v) ) != sizeof(v)) return FALSE;
+    *saved = v ^ ios_xp_clk.key32;
+    return TRUE;
+}
+
+/* pass 0: find the compare. pass 1: list the uses of its key */
+static ULONG ios_xp_clk_scan( int pass )
+{
+    static UCHAR buf[0x10000 + 64];   /* pass 0 runs once, pass 1 under ios_xp_busy */
+    static const UCHAR cmp[7] = { 0x29, 0xc8, 0x3d, 0x30, 0x75, 0x00, 0x00 };   /* sub eax,ecx; cmp eax,30000 */
+    ULONG_PTR a;
+    ULONG found = 0;
+    SIZE_T i, got;
+
+    for (a = ios_xp_clk.view; a < ios_xp_clk.end; a += 0x10000)
+    {
+        got = ios_cmd_read( a, buf, min( (SIZE_T)sizeof(buf), ios_xp_clk.end - a ));
+        if (got < 64) continue;
+        for (i = 0; i + 60 <= got && i < 0x10000; i++)
+        {
+            const UCHAR *q = buf + i;
+            LONG rel;
+
+            if (pass)
+            {
+                if (memcmp( q, &ios_xp_clk.key32, 4 )) continue;
+                if (++found <= 16)
+                    ios_cmd_hexline( "[ow2-quit-trace] clock key", a + i >= ios_xp_clk.view + 32 ? a + i - 32 : a + i, 64 );
+                continue;
+            }
+            /* mov rcx,[rip+rel]; mov rdx,key; xor rcx,rdx ... mov ecx,[rcx+3c]; xor ecx,key32; sub; cmp */
+            if (q[0] != 0x48 || q[1] != 0x8b || q[2] != 0x0d || q[7] != 0x48 || q[8] != 0xba ||
+                q[33] != 0x8b || q[34] != 0x49 || q[35] != 0x3c || q[36] != 0x81 || q[37] != 0xf1 ||
+                memcmp( q + 42, cmp, sizeof(cmp) )) continue;
+            memcpy( &rel, q + 3, sizeof(rel) );
+            memcpy( &ios_xp_clk.key, q + 9, sizeof(ios_xp_clk.key) );
+            memcpy( &ios_xp_clk.key32, q + 38, sizeof(ios_xp_clk.key32) );
+            ios_xp_clk.slot = a + i + 7 + (LONG_PTR)rel;
+            return 1;
+        }
+    }
+    return found;
+}
+
+static void ios_xp_clk_poll( ULONG now )
+{
+    ULONG saved = 0;
+
+    if (!ios_xp_clk_state && !InterlockedExchange( &ios_xp_clk_state, 1 ))
+    {
+        ULONG_PTR ring = 0;
+        ULONG64 idx = 0, ents[64];
+        MEMORY_BASIC_INFORMATION mbi;
+        ULONG i, ok = 0;
+
+        if (ios_cmd_read( (ULONG_PTR)NtCurrentTeb() + 0x1710, &ring, sizeof(ring) ) == sizeof(ring) && ring &&
+            ios_cmd_read( ring, &idx, sizeof(idx) ) == sizeof(idx) && ios_xp_ring_last( ring, idx, ents, ARRAY_SIZE(ents) ))
+            for (i = ARRAY_SIZE(ents); i && !ok; i--)   /* the newest block that no module holds */
+            {
+                ULONG_PTR rip = (ULONG_PTR)xlate_ios_jit_rev( (void *)(ULONG_PTR)(ents[i - 1] & 0xffffffffffffULL) );
+                ULONG_PTR base;
+
+                if (!ents[i - 1] || ios_cmd_module( rip )) continue;
+                if (NtQueryVirtualMemory( NtCurrentProcess(), (void *)rip, MemoryBasicInformation, &mbi, sizeof(mbi), NULL )) continue;
+                base = (ULONG_PTR)mbi.AllocationBase;
+                ios_xp_clk.view = ios_xp_clk.end = base;
+                while (ios_xp_clk.end - base < 0x8000000 &&
+                       !NtQueryVirtualMemory( NtCurrentProcess(), (void *)ios_xp_clk.end, MemoryBasicInformation, &mbi, sizeof(mbi), NULL ) &&
+                       (ULONG_PTR)mbi.AllocationBase == base && mbi.RegionSize) ios_xp_clk.end += mbi.RegionSize;
+                if (ios_xp_clk.end - base < 0x100000) continue;   /* a small stub, not the program's own code */
+                ok = ios_xp_clk_scan( 0 );
+            }
+        ERR( "[ow2-quit-trace] clock: the 30000 ms compare %s in %p-%p, %lums to look\n", ok ? "found" : "not found",
+             (void *)ios_xp_clk.view, (void *)ios_xp_clk.end, NtGetTickCount() - now );
+        if (ok) InterlockedExchange( &ios_xp_clk_state, 2 );
+    }
+    if (ios_xp_clk_state != 2 || !ios_xp_clk_read( &saved ) || saved == ios_xp_clk.last) return;
+    ios_xp_clk.last = saved;
+    if (++ios_xp_clk.changes <= 64)
+        ERR( "[ow2-quit-trace] clock: saved time change #%lu, %lums old now\n", ios_xp_clk.changes, now - saved );
+}
+
+static void ios_xp_clk_dump(void)
+{
+    ULONG saved = 0, i, now = NtGetTickCount();
+
+    if (ios_xp_clk_state != 2) return;
+    if (ios_xp_clk_read( &saved ))
+        ERR( "[ow2-quit-trace] clock: at the raise the saved time is %lums old, %lu changes seen\n", now - saved, ios_xp_clk.changes );
+    ERR( "[ow2-quit-trace] clock: %lu uses of its key\n", ios_xp_clk_scan( 1 ));
+    for (i = 0; i < IOS_XP_W_T; i++)   /* what every other thread waited on last */
+    {
+        const ULONG next = ios_xp_waits[i].next;
+        const struct ios_xp_wait *w = &ios_xp_waits[i].w[(next - 1) % IOS_XP_W_N];
+
+        if (next) ERR( "[ow2-quit-trace] thread %04lx last wait done: handle=%p timeout=%I64d status=%08lx, %lu times, -%lums to -%lums\n",
+                       ios_xp_waits[i].tid, (void *)w->handle, w->timeout, w->status, w->count, now - w->first, now - w->last );
+    }
+}
+
 static void ios_xp_wait_note( HANDLE handle, const LARGE_INTEGER *timeout, NTSTATUS status, ULONG start )
 {
     const ULONG tid = ios_cmd_tid(), now = NtGetTickCount();
@@ -5751,6 +5909,7 @@ static void ios_xp_wait_note( HANDLE handle, const LARGE_INTEGER *timeout, NTSTA
             w->count++;
             w->last = now;
             if (now - start > w->longest) w->longest = now - start;
+            if (w->count >= 3 && t == -1000000 && status == STATUS_TIMEOUT) ios_xp_clk_poll( now );   /* rev 8 */
             return;
         }
     }
@@ -5811,12 +5970,15 @@ static void ios_xp_setter_note( HANDLE handle )
 static void ios_xp_setter_dump( ULONG_PTR handle )
 {
     ULONG i, k = IOS_XP_SETTER_N, shown = 0;
-    ULONG_PTR ring = 0, seen[96];
+    static ULONG_PTR seen[256];   /* the dump holds ios_xp_busy */
+    ULONG_PTR ring = 0;
     ULONG64 idx = 0;
     TEB *teb;
     LONG best = 0;
     char w[96], what[64];
 
+    ERR( "[ow2-quit-trace] [vq-guest-prot] mode %ld, %ld page queries met a page FEX had write-protected up to the raise\n",
+         ios_vqgp_mode, ios_vqgp_count );
     for (i = 0; i < IOS_XP_SETTER_N; i++)
         if (ios_xp_setters[i].handle == handle && ios_xp_setters[i].seq > best) best = ios_xp_setters[k = i].seq;
     if (k == IOS_XP_SETTER_N)
@@ -5864,9 +6026,10 @@ static void ios_xp_setter_dump( ULONG_PTR handle )
 
         if (!ent) continue;
         for (j = 0; j < shown; j++) if (seen[j] == rip) break;
-        if (j < shown || !(m = ios_cmd_module( rip )) || !strstr( m->name, "verwatch" )) continue;
+        /* rev 7: Overwatch_loader runs from a view of its own that no module name covers, so keep the nameless ones too */
+        if (j < shown || ((m = ios_cmd_module( rip )) && !strstr( m->name, "verwatch" ))) continue;
         seen[shown++] = rip;
-        snprintf( what, sizeof(what), "[ow2-quit-trace] setter block -%lu", IOS_XP_SNAP_N - i + 1 );
+        snprintf( what, sizeof(what), "[ow2-quit-trace] setter block -%lu%s", IOS_XP_SNAP_N - i + 1, m ? "" : " (no module)" );
         ios_cmd_hexline( what, rip, (ULONG)(ent >> 48) ? (ULONG)(ent >> 48) : 16 );
     }
 }
@@ -5941,6 +6104,7 @@ static void ios_xp_noncontinuable( const EXCEPTION_RECORD *rec, const CONTEXT *c
     ERR( "[crashmailer-exit-probe] noncontinuable raise %08lx on thread %04lx; the caller's context (unwound from "
          "RtlRaiseException) and the code addresses on its stack:\n", rec->ExceptionCode, tid );
     ios_xp_wait_dump();   /* [ow2-quit-trace] rev 4: first, before the long block lists */
+    ios_xp_clk_dump();    /* rev 8 */
     if (ios_xp_wait_on)   /* rev 6: who ended this thread's last wait, before its history is overwritten */
     {
         for (i = 0; i < IOS_XP_W_T; i++)
@@ -6279,6 +6443,9 @@ static void ios_cmd_dump( const RTL_USER_PROCESS_PARAMETERS *params, const WCHAR
          ios_cmd_vm_count[3], ios_cmd_vm_count[4], ios_cmd_vm_count[5], ios_cmd_vm_count[6], ios_cmd_vm_count[7],
          ios_cmd_vm_count[8], ios_cmd_vm_count[9], ios_cmd_vm_count[10], ios_cmd_vm_count[11], ios_cmd_vm_count[12],
          ios_cmd_vm_count[13], ios_cmd_vm_count[14], ios_cmd_vm_count[15] );
+    ERR( IOS_CMD "[vq-guest-prot] %ld of them met a page FEX had write-protected (%s); newest %p -%lums tid=%04lx\n",
+         ios_vqgp_count, ios_vqgp_mode == 2 ? "the program was told its own protection" : "the program was told FEX's",
+         (void *)ios_vqgp_addr, ios_vqgp_count ? now - ios_vqgp_tick : 0, ios_vqgp_tid );
     n = (ULONG)ios_cmd_vm_next;
     first = n > IOS_CMD_VM_N ? n - IOS_CMD_VM_N : 0;
     for (i = first; i < n; i++)
@@ -6532,7 +6699,29 @@ NTSTATUS SYSCALL_API NtQueryVirtualMemory( HANDLE process, LPCVOID addr, MEMORY_
                                            PVOID buffer, SIZE_T len, SIZE_T *res_len )
 {
     NTSTATUS status = syscall_NtQueryVirtualMemory( process, addr, info_class, buffer, len, res_len );
+    ios_vqgp_fix( process, info_class, status, buffer, len );   /* madeira [vq-guest-prot] */
     if (ios_cmd_rec()) ios_cmd_vm_record( process, addr, info_class, status, len >= sizeof(MEMORY_BASIC_INFORMATION) ? buffer : NULL );
+    return status;
+}
+
+/* madeira [vq-guest-prot]: see ios_vqgp_fix(); the same notification NtReadFile gives FEX */
+NTSTATUS SYSCALL_API NtWriteVirtualMemory( HANDLE process, void *addr, const void *buffer, SIZE_T size,
+                                           SIZE_T *bytes_written )
+{
+    BOOL notify = ios_vqgp_mode == 2 && size && process == GetCurrentProcess() && pBTCpu64NotifyReadFile;
+    NTSTATUS status;
+
+    if (notify && (notify = enter_syscall_callback()))
+    {
+        pBTCpu64NotifyReadFile( process, addr, size, FALSE, 0 );
+        leave_syscall_callback();
+    }
+    status = syscall_NtWriteVirtualMemory( process, addr, buffer, size, bytes_written );
+    if (notify && enter_syscall_callback())
+    {
+        pBTCpu64NotifyReadFile( process, addr, size, TRUE, status );
+        leave_syscall_callback();
+    }
     return status;
 }
 
