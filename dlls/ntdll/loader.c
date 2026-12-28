@@ -1001,6 +1001,15 @@ static NTSTATUS walk_node_dependencies( LDR_DDAG_NODE *node, void *context,
     return status;
 }
 
+static NTSTATUS import_extra( const WCHAR *libname, LPCWSTR load_path, WINE_MODREF **pwm, BOOL system );
+
+/* import-extra: the module came from the folder of hidden DLLs, see import_extra() */
+static BOOL is_import_extra( const WINE_MODREF *wm )
+{
+    static const WCHAR dir[] = L"C:\\windows\\extradll\\";
+    return wm->ldr.FullDllName.Length > sizeof(dir) && !wcsnicmp( wm->ldr.FullDllName.Buffer, dir, ARRAY_SIZE(dir) - 1 );
+}
+
 /*************************************************************************
  *		find_forwarded_export
  *
@@ -1025,7 +1034,8 @@ static NTSTATUS find_forwarded_export( const struct import_context *imp_context,
     {
         WINE_MODREF *imp = get_modref( imp_context->module );
         TRACE( "delay loading %s for '%s'\n", debugstr_w(mod_name), forward );
-        if (load_dll( context.load_path, mod_name, 0, &wm, imp->system ) != STATUS_SUCCESS)
+        if (load_dll( context.load_path, mod_name, 0, &wm, imp->system ) != STATUS_SUCCESS &&
+            (!is_import_extra( imp ) || import_extra( mod_name, context.load_path, &wm, imp->system ) != STATUS_SUCCESS))
         {
             ERR( "module not found for forward '%s' used by %s\n",
                  forward, debugstr_w(imp->ldr.FullDllName.Buffer) );
@@ -1444,6 +1454,31 @@ static NTSTATUS ios_import_miss( WINE_MODREF *wm, const WCHAR *libname, const ch
     return status;
 }
 
+/* import-extra (Madeira, 2026-12-26): the build ships about 200 more Wine DLLs than a game sees (the extra-modules folder); LoadLibrary keeps
+ * answering "not found" for them, because games take another path when one of them exists. A program that names one in its import table cannot
+ * start at all without it: Qt 6.12's Qt6Core.dll imports icuuc.dll, which every Windows 10 has. So an import that was found nowhere, and the target
+ * of a forward from such a DLL (icuuc.dll forwards all of its functions to icu.dll), is looked for once more in C:\windows\extradll, where the app
+ * links those DLLs (madeira_link_import_extra). MADEIRA_IMPORT_EXTRA = 0: the app links nothing there and nothing is found. */
+static NTSTATUS import_extra( const WCHAR *libname, LPCWSTR load_path, WINE_MODREF **pwm, BOOL system )
+{
+#if defined(__x86_64__) || defined(__arm64ec__)
+    static const WCHAR dir[] = L"C:\\windows\\extradll;";
+    const WCHAR *rest = load_path ? load_path : default_load_path ? default_load_path : L"";   /* NULL: the program's own imports */
+    NTSTATUS status;
+    WCHAR *path;
+
+    if (!(path = RtlAllocateHeap( GetProcessHeap(), 0, sizeof(dir) + wcslen( rest ) * sizeof(WCHAR) ))) return STATUS_DLL_NOT_FOUND;
+    wcscpy( path, dir );
+    wcscat( path, rest );
+    status = load_dll( path, libname, 0, pwm, system );
+    if (!status) ERR( "[import-extra] rev=1 %s loaded for an import: %s\n", debugstr_w( libname ), debugstr_w( (*pwm)->ldr.FullDllName.Buffer ) );
+    RtlFreeHeap( GetProcessHeap(), 0, path );
+    return status;
+#else
+    return STATUS_DLL_NOT_FOUND;
+#endif
+}
+
 static BOOL import_dll( WINE_MODREF *wm, const IMAGE_IMPORT_DESCRIPTOR *descr, LPCWSTR load_path, WINE_MODREF **pwm )
 {
     HMODULE module = wm->ldr.DllBase;
@@ -1477,6 +1512,7 @@ static BOOL import_dll( WINE_MODREF *wm, const IMAGE_IMPORT_DESCRIPTOR *descr, L
     if (!status) status = load_dll( load_path, buffer, 0, &wmImp, system );
     if (status == STATUS_DLL_NOT_FOUND)   /* madeira-bcd: [import-miss] (tools/patch-wine-loader-import-appdir.py) */
         status = ios_import_miss( wm, buffer, name, load_path, &wmImp, system );
+    if (status == STATUS_DLL_NOT_FOUND) status = import_extra( buffer, load_path, &wmImp, system );
 
     if (status)
     {

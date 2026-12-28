@@ -18,6 +18,7 @@
  */
 
 #include "reg.h"
+#include <psapi.h>
 #include <wine/debug.h>
 
 WINE_DEFAULT_DEBUG_CHANNEL(reg);
@@ -319,6 +320,40 @@ static enum operations get_operation(const WCHAR *str, int *op_help)
     return REG_INVALID;
 }
 
+/* madeira [reg-system32-view] (env MADEIRA_REG_SYSTEM32_VIEW = 0 turns it off).
+ * On Windows system32\reg.exe is a 64-bit program and shows the 64-bit registry. Madeira's
+ * system32\reg.exe is the i386 one ([x86-tools] in app/Madeira/WineProcessBridge.m), and WoW64
+ * sent HKLM\SOFTWARE to Wow6432Node: "reg query HKLM\SOFTWARE\Microsoft\Cryptography /v MachineGuid"
+ * found nothing. The file that is mapped tells the two apart: a 32-bit caller's system32 path is
+ * redirected to syswow64 and keeps the 32-bit registry. Only without /reg:32 or /reg:64. */
+static BOOL started_from_system32(void)
+{
+    WCHAR file[MAX_PATH + 32], off[4];
+    BOOL wow64 = FALSE;
+    DWORD len;
+
+    if (!IsWow64Process(GetCurrentProcess(), &wow64) || !wow64) return FALSE;
+    if (GetEnvironmentVariableW(L"MADEIRA_REG_SYSTEM32_VIEW", off, ARRAY_SIZE(off)) == 1 && off[0] == '0') return FALSE;
+    len = K32GetMappedFileNameW(GetCurrentProcess(), GetModuleHandleW(NULL), file, ARRAY_SIZE(file));
+    if (!len || len >= ARRAY_SIZE(file)) return FALSE;
+    return len > 17 && !wcsicmp(file + len - 17, L"\\system32\\reg.exe");
+}
+
+static WCHAR **add_system32_view(int *argc, WCHAR *argvW[])
+{
+    static WCHAR view[] = L"/reg:64";
+    WCHAR **args;
+    int i;
+
+    for (i = 2; i < *argc; i++)
+        if ((argvW[i][0] == '/' || argvW[i][0] == '-') && !wcsnicmp(argvW[i] + 1, L"reg:", 4)) return argvW;
+    if (!started_from_system32() || !(args = malloc((*argc + 2) * sizeof(*args)))) return argvW;
+    memcpy(args, argvW, *argc * sizeof(*args));
+    args[(*argc)++] = view;
+    args[*argc] = NULL;
+    return args;
+}
+
 int __cdecl wmain(int argc, WCHAR *argvW[])
 {
     int op, op_help;
@@ -355,6 +390,9 @@ int __cdecl wmain(int argc, WCHAR *argvW[])
         output_message(STRING_REG_VIEW_USAGE);
         return 0;
     }
+
+    /* reg import takes no view here; a .reg file names its keys itself */
+    if (op != REG_IMPORT) argvW = add_system32_view(&argc, argvW);
 
     if (op == REG_ADD)
         return reg_add(argc, argvW);

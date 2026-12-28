@@ -466,6 +466,51 @@ static BOOL parse_win_version( HANDLE hkey )
 }
 
 
+/* iOS-Madeira [exe-winver] (exe-winver-1): env MADEIRA_EXE_WINVER = "<program>=<version>[;<program>=<version>]" tells one
+ * program of a game another Windows version (the names winecfg uses: win7, win8, win10), as the registry key
+ * AppDefaults\\<program> does, but only while that game runs. Unset or 0: nothing changes.
+ * Why: Chromium 90 (Unreal's EpicWebHelper.exe) reserves 32 GB twice on Windows 8.1 or newer and stops when it can't.
+ * On Windows 8 it asks for none of that, by its own check (VerifyVersionInfoW against 6.3). An iPhone app has no such
+ * room for a helper beside the game: Minecraft Dungeons II's helper died with 777006 at every start. */
+static BOOL parse_program_version( const WCHAR *appname )
+{
+    UNICODE_STRING nm, val;
+    WCHAR buf[256], *entry, *next, *ver, *end;
+    DWORD i;
+
+    RtlInitUnicodeString( &nm, L"MADEIRA_EXE_WINVER" );
+    val.Buffer = buf;
+    val.Length = 0;
+    val.MaximumLength = sizeof(buf) - sizeof(WCHAR);
+    if (RtlQueryEnvironmentVariable_U( NULL, &nm, &val )) return FALSE;
+    buf[val.Length / sizeof(WCHAR)] = 0;
+
+    for (entry = buf; entry; entry = next)
+    {
+        if ((next = wcschr( entry, ';' ))) *next++ = 0;
+        if (!(ver = wcschr( entry, '=' ))) continue;
+        for (end = ver++; end > entry && end[-1] == ' '; end--) {}
+        *end = 0;
+        while (*entry == ' ') entry++;
+        while (*ver == ' ') ver++;
+        for (end = ver + wcslen( ver ); end > ver && end[-1] == ' '; end--) {}
+        *end = 0;
+        if (wcsicmp( entry, appname )) continue;
+        for (i = 0; i < ARRAY_SIZE(version_names); i++)
+        {
+            if (wcsicmp( version_names[i].name, ver )) continue;
+            current_version = &VersionData[version_names[i].ver];
+            ERR( "[exe-winver] %s is told it runs on %s (env.MADEIRA_EXE_WINVER = 0 turns this off)\n",
+                 debugstr_w(appname), debugstr_w(version_names[i].name) );
+            return TRUE;
+        }
+        ERR( "[exe-winver] %s: no Windows version is called %s\n", debugstr_w(appname), debugstr_w(ver) );
+        return FALSE;
+    }
+    return FALSE;
+}
+
+
 /**********************************************************************
  *         version_init
  */
@@ -482,6 +527,11 @@ void version_init(void)
 
     current_version = &VersionData[WIN10];
 
+    if ((p = wcsrchr( appname, '/' ))) appname = p + 1;
+    if ((p = wcsrchr( appname, '\\' ))) appname = p + 1;
+
+    if ((got_win_ver = parse_program_version( appname ))) goto done;
+
     RtlOpenCurrentUser( KEY_ALL_ACCESS, &root );
     InitializeObjectAttributes( &attr, &nameW, OBJ_CASE_INSENSITIVE, root, NULL );
     RtlInitUnicodeString( &nameW, L"Software\\Wine" );
@@ -492,9 +542,6 @@ void version_init(void)
     if (!config_key) goto done;
 
     /* open AppDefaults\\appname key */
-
-    if ((p = wcsrchr( appname, '/' ))) appname = p + 1;
-    if ((p = wcsrchr( appname, '\\' ))) appname = p + 1;
 
     wcscpy( appversion, L"AppDefaults\\" );
     wcscat( appversion, appname );
