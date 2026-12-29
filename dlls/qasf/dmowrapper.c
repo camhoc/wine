@@ -743,6 +743,8 @@ static HRESULT dmo_wrapper_cleanup_stream(struct strmbase_filter *iface)
 {
     struct dmo_wrapper *filter = impl_from_strmbase_filter(iface);
     IMediaObject *dmo;
+    BOOL lock_first;
+    char value[4];
     DWORD i;
 
     if (!filter->dmo)
@@ -750,13 +752,21 @@ static HRESULT dmo_wrapper_cleanup_stream(struct strmbase_filter *iface)
 
     IUnknown_QueryInterface(filter->dmo, &IID_IMediaObject, (void **)&dmo);
 
-    EnterCriticalSection(&filter->filter.stream_cs);
+    /* movie-skip-hang (Dec 27 2026), by allen (https://github.com/wenze-allen/wine/commit/50026a0f, LGPL):
+     * decommit before taking the streaming lock. A streaming thread holds that lock while it waits in GetBuffer(),
+     * and only this wakes it if a stopped downstream filter still has the last buffer.
+     * env.MADEIRA_DMO_STOP_ORDER = 0: the lock first, as before. */
+    lock_first = GetEnvironmentVariableA("MADEIRA_DMO_STOP_ORDER", value, sizeof(value)) == 1 && value[0] == '0';
+    if (lock_first)
+        EnterCriticalSection(&filter->filter.stream_cs);
     for (i = 0; i < filter->source_count; ++i)
     {
         if (filter->sources[i].pin.pin.peer)
             IMemAllocator_Decommit(filter->sources[i].pin.pAllocator);
     }
 
+    if (!lock_first)
+        EnterCriticalSection(&filter->filter.stream_cs);
     IMediaObject_Flush(dmo);
     IMediaObject_FreeStreamingResources(dmo);
 

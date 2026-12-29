@@ -706,6 +706,8 @@ void create_sound(FACTCue *cue)
 
 			track->evtVolume = 0.0f;
 			track->evtPitch = 0.0f;
+			track->waveEvt = NULL; /* Madeira, xact-ended-wave: a track may play no wave */
+			track->waveEvtInst = NULL;
 
 			track->activeWave.wave = NULL;
 			track->activeWave.baseVolume = 0.0f;

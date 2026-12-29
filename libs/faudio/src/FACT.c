@@ -2674,6 +2674,62 @@ uint32_t FACTCue_Pause(FACTCue *pCue, int32_t fPause)
 	return FAUDIO_OK;
 }
 
+/* Madeira (2026-12-28), xact-ended-wave: what the track plays or, once that has ended, what it last played.
+ * env.MADEIRA_XACT_ENDED_WAVE = 0 asks the active wave only, as before. */
+static bool FACT_INTERNAL_GetTrackWaveProperties(
+	FACTCue *pCue,
+	const FACTTrackInstance *track,
+	FACTWaveInstanceProperties *pProperties
+) {
+	const FACTEvent *evt = track->waveEvt;
+	const char *off = FAudio_getenv("MADEIRA_XACT_ENDED_WAVE");
+	const char *wbName;
+	LinkedList *list;
+	uint16_t wave_index;
+	uint8_t wbIndex;
+
+	if (track->activeWave.wave != NULL || (off != NULL && off[0] == '0'))
+	{
+		FACTWave_GetProperties(track->activeWave.wave, pProperties);
+		return true;
+	}
+	if (evt == NULL)
+	{
+		return false;
+	}
+
+	if (evt->wave.isComplex)
+	{
+		if (track->waveEvtInst->valuei >= evt->wave.complex.wave_count)
+		{
+			return false;
+		}
+		wbIndex = evt->wave.complex.wavebanks[track->waveEvtInst->valuei];
+		wave_index = evt->wave.complex.wave_indices[track->waveEvtInst->valuei];
+	}
+	else
+	{
+		wbIndex = evt->wave.simple.wavebank;
+		wave_index = evt->wave.simple.wave_index;
+	}
+
+	wbName = pCue->parentBank->wavebankNames[wbIndex];
+	for (list = pCue->parentBank->parentEngine->wbList; list != NULL; list = list->next)
+	{
+		FACTWaveBank *wb = (FACTWaveBank*) list->entry;
+		if (FAudio_strcmp(wbName, wb->name) == 0)
+		{
+			if (wave_index >= wb->entryCount)
+			{
+				return false;
+			}
+			FACTWaveBank_GetWaveProperties(wb, wave_index, &pProperties->properties);
+			return pProperties->properties.format.nSamplesPerSec != 0;
+		}
+	}
+	return false;
+}
+
 uint32_t FACTCue_GetProperties(
 	FACTCue *pCue,
 	FACTCueInstanceProperties **ppProperties
@@ -2756,8 +2812,14 @@ uint32_t FACTCue_GetProperties(
 			FACTTrackProperties *track_props = &sndProps->arrTrackProperties[i];
 			FACTTrackInstance *track = &pCue->playingSound->tracks[i];
 
-			FAudio_assert(track->activeWave.wave);
-			FACTWave_GetProperties(track->activeWave.wave, &waveProps);
+			/* Madeira (2026-12-28), xact-ended-wave: a track whose wave has ended has no active wave while
+			 * the rest of the sound still plays. waveProps was then never filled in, and its sample rate of 0
+			 * stopped the game (Resident Evil 4, 2005). */
+			if (!FACT_INTERNAL_GetTrackWaveProperties(pCue, track, &waveProps))
+			{
+				/* Its wave bank is gone or it plays no wave: everything stays 0. */
+				continue;
+			}
 
 			track_props->duration = (waveProps.properties.durationInSamples * 1000)
 				/ waveProps.properties.format.nSamplesPerSec;

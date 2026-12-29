@@ -422,6 +422,8 @@ static HRESULT WINAPI dmo_ProcessOutput(IMediaObject *iface, DWORD flags,
         buffers[0].dwStatus = DMO_OUTPUT_DATA_BUFFERF_TIME;
     else if (testmode == 9)
         buffers[0].dwStatus = 0;
+    else if (testmode == 14)
+        buffers[0].dwStatus |= DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE;
 
     for (i = 0; i < 300; ++i)
         data[i] = 111 - i;
@@ -1144,6 +1146,8 @@ struct testfilter
 
     IMediaSample IMediaSample_iface;
     IMediaSample *wrapped_sample;
+
+    IMediaSample *held_sample;
 };
 
 static inline struct testfilter *impl_from_strmbase_filter(struct strmbase_filter *iface)
@@ -1298,6 +1302,13 @@ static HRESULT WINAPI testsink_Receive(struct strmbase_sink *iface, IMediaSample
 
     if (testmode == 13 && got_Receive > 1)
         WaitForSingleObject(filter->event, INFINITE);
+    if (testmode == 14)
+    {
+        /* Queue the sample, as the DirectSound renderer does. */
+        filter->held_sample = sample;
+        IMediaSample_AddRef(sample);
+        SetEvent(filter->event);
+    }
 
     return sink_receive_hr;
 }
@@ -1922,6 +1933,17 @@ static DWORD WINAPI receive_proc(void *arg)
     return 0;
 }
 
+static DWORD WINAPI receive_decommitted_proc(void *arg)
+{
+    struct receive_proc_arg *proc_arg = arg;
+    HRESULT hr;
+
+    hr = IMemInputPin_Receive(proc_arg->input_pin, proc_arg->sample);
+    ok(hr == VFW_E_TIMEOUT || hr == VFW_E_NOT_COMMITTED, "Receive returned %#lx.\n", hr);
+
+    return 0;
+}
+
 static DWORD WINAPI stop_filter_proc(void *arg)
 {
     IBaseFilter *filter = arg;
@@ -2130,8 +2152,35 @@ static void test_sample_processing(IMediaControl *control, IMemInputPin *input,
     hr = IMediaControl_Pause(control);
     ok(hr == S_OK, "Pause returned %#lx.\n", hr);
     got_ProcessInput = got_ProcessOutput = got_Receive = got_Discontinuity = 0;
+    CloseHandle(stop_thread);
+    CloseHandle(receive_thread);
 
+    /* Test stopping the filter while Receive() waits for an output buffer. The
+     * downstream filter holds the only one, and doesn't have to release it. */
+    ResetEvent(testsink->event);
+    testmode = 14;
+    receive_thread = CreateThread(NULL, 0, receive_decommitted_proc, &receive_proc_arg, 0, NULL);
+    ok(!!receive_thread, "CreateThread returned NULL thread.\n");
+    ret = WaitForSingleObject(testsink->event, 1000);
+    ok(ret == WAIT_OBJECT_0, "WaitForSingleObject returned %#lx.\n", ret);
+    ret = WaitForSingleObject(receive_thread, 200);
+    ok(ret == WAIT_TIMEOUT, "WaitForSingleObject returned %#lx.\n", ret);
+    stop_thread = CreateThread(NULL, 0, stop_filter_proc, dmo_filter, 0, NULL);
+    ok(!!stop_thread, "CreateThread returned NULL thread.\n");
+    ret = WaitForSingleObject(stop_thread, 1000);
+    ok(ret == WAIT_OBJECT_0, "WaitForSingleObject returned %#lx.\n", ret);
+    ret = WaitForSingleObject(receive_thread, 1000);
+    ok(ret == WAIT_OBJECT_0, "WaitForSingleObject returned %#lx.\n", ret);
     testmode = 0xdeadbeef;
+    IMediaSample_Release(testsink->held_sample);
+    testsink->held_sample = NULL;
+    WaitForSingleObject(receive_thread, INFINITE);
+    WaitForSingleObject(stop_thread, INFINITE);
+    hr = IMediaControl_Run(control);
+    ok(hr == S_OK, "Run returned %#lx.\n", hr);
+    hr = IMediaControl_Pause(control);
+    ok(hr == S_OK, "Pause returned %#lx.\n", hr);
+    got_ProcessInput = got_ProcessOutput = got_Receive = got_Discontinuity = 0;
 
     /* Test Receive if downstream Receive fails. */
     sink_receive_hr = E_FAIL;

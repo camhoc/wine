@@ -2510,6 +2510,14 @@ static NTSTATUS process_attach( LDR_DDAG_NODE *node, LPVOID lpReserved )
         }
         else
         {
+            /* madeira [dll-attach]: say which DLL refused and how, before the detach call below. A packed DLL
+             * (old bass.dll) that returned 0 can crash in that second call, and only that crash was in the log. */
+            if (status == STATUS_DLL_INIT_FAILED)
+                ERR( "[dll-attach] %s: its DllMain returned 0 (no exception), detaching it now\n",
+                     debugstr_w(wm->ldr.BaseDllName.Buffer) );
+            else
+                ERR( "[dll-attach] %s: exception %08lx in its DllMain, detaching it now\n",
+                     debugstr_w(wm->ldr.BaseDllName.Buffer), status );
             MODULE_InitDLL( wm, DLL_PROCESS_DETACH, lpReserved );
             call_ldr_notifications( LDR_DLL_NOTIFICATION_REASON_UNLOADED, &wm->ldr );
 
