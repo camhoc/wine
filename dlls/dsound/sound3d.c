@@ -220,6 +220,15 @@ void DSOUND_Calc3DBuffer(IDirectSoundBufferImpl *dsb)
 		{
 			dsb->volpan.lVolume = DSBVOLUME_MIN;
 			DSOUND_RecalcVolPan (&dsb->volpan);		
+			/* A buffer created in this state has never had its format
+			 * calculated: input_delay and mix_channels are still 0, so
+			 * the input tail allocated after this call would be
+			 * zero-size and later overrun by the mixer. */
+			if (!dsb->freqAdjustDen)
+			{
+				dsb->freq = dsb->ds3db_freq;
+				DSOUND_RecalcFormat(dsb);
+			}
 			/* i guess mixing here would be a waste of power */
 			return;
 		}
@@ -280,6 +289,11 @@ void DSOUND_Calc3DBuffer(IDirectSoundBufferImpl *dsb)
 	if (dsb->device->pwfx->nChannels == 1)
 	{
 		dsb->volpan.dwTotalAmpFactor[0] = ingain;
+		if (!dsb->freqAdjustDen)
+		{
+			dsb->freq = dsb->ds3db_freq;
+			DSOUND_RecalcFormat(dsb);
+		}
 		return;
 	}
 	

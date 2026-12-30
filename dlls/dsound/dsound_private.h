@@ -148,6 +148,7 @@ struct IDirectSoundBufferImpl
     DWORD                       freqAccNum;
     DWORD                       input_delay;
     float                      *input_tail;
+    DWORD                       input_tail_capacity; /* in floats */
     BOOL                        input_tail_valid;
     /* used for mixing */
     DWORD                       sec_mixpos;

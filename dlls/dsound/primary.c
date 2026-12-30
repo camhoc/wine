@@ -253,7 +253,8 @@ static HRESULT DSOUND_PrimaryOpen(DirectSoundDevice *device, WAVEFORMATEX *wfx, 
     }
 
     for (i = 0; i < device->nrofbuffers; i++) {
-        DWORD input_tail_size = dsb[i]->pwfx->nChannels * dsb[i]->input_delay * sizeof(float);
+        DWORD input_tail_size = max(max(dsb[i]->pwfx->nChannels,
+                (DWORD)dsb[i]->mix_channels) * dsb[i]->input_delay, 1) * sizeof(float);
 
         if ((input_tails[i] = malloc(input_tail_size)))
             continue;
@@ -275,7 +276,10 @@ static HRESULT DSOUND_PrimaryOpen(DirectSoundDevice *device, WAVEFORMATEX *wfx, 
     }
 
     for (i = 0; i < device->nrofbuffers; i++) {
+        free(dsb[i]->input_tail);
         dsb[i]->input_tail = input_tails[i];
+        dsb[i]->input_tail_capacity = max(dsb[i]->pwfx->nChannels,
+            (DWORD)dsb[i]->mix_channels) * dsb[i]->input_delay;
         dsb[i]->input_tail_valid = FALSE;
         ReleaseSRWLockExclusive(&dsb[i]->lock);
     }
