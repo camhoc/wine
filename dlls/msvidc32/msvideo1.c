@@ -365,7 +365,7 @@ CRAM_DecompressGetFormat( Msvideo1Context *info, LPBITMAPINFO in, LPBITMAPINFO o
 
     size = in->bmiHeader.biSize;
     if (in->bmiHeader.biBitCount <= 8)
-        size += in->bmiHeader.biClrUsed * sizeof(RGBQUAD);
+        size += (in->bmiHeader.biClrUsed ? in->bmiHeader.biClrUsed : 256) * sizeof(RGBQUAD);
 
     if (in->bmiHeader.biBitCount != 8 && in->bmiHeader.biBitCount != 16)
         return ICERR_BADFORMAT;

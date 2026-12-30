@@ -424,7 +424,7 @@ static HRESULT WINAPI IGetFrame_fnSetFormat(IGetFrame *iface,
   if (This->lpOutFormat->biSizeImage == 0 &&
       This->lpOutFormat->biCompression == BI_RGB) {
     This->lpOutFormat->biSizeImage =
-      DIBWIDTHBYTES(*This->lpOutFormat) * This->lpOutFormat->biHeight;
+      DIBWIDTHBYTES(*This->lpOutFormat) * abs(This->lpOutFormat->biHeight);
   }
 
   if (lpBits == NULL) {
