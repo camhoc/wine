@@ -352,6 +352,13 @@ void DSOUND_RecalcFormat(IDirectSoundBufferImpl *dsb)
 	pwfxe = (WAVEFORMATEXTENSIBLE *) dsb->pwfx;
 	dsb->freqAdjustNum = dsb->freq;
 	dsb->freqAdjustDen = dsb->device->pwfx->nSamplesPerSec;
+	if (!dsb->freqAdjustNum)
+		dsb->freqAdjustNum = dsb->pwfx->nSamplesPerSec ? dsb->pwfx->nSamplesPerSec : 1;
+	if (!dsb->freqAdjustDen)
+	{
+		WARN("invalid device sample rate, assuming %lu Hz\n", dsb->freqAdjustNum);
+		dsb->freqAdjustDen = dsb->freqAdjustNum;
+	}
 
 	if ((pwfxe->Format.wFormatTag == WAVE_FORMAT_IEEE_FLOAT) || ((pwfxe->Format.wFormatTag == WAVE_FORMAT_EXTENSIBLE)
 	    && (IsEqualGUID(&pwfxe->SubFormat, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT))))
@@ -848,6 +855,49 @@ static void resample(DWORD freq_adjust_num, DWORD freq_adjust_den, DWORD freq_ac
     }
 }
 
+/* The input tail is allocated when a buffer is created, duplicated or the
+ * primary format changes, but input_delay and mix_channels are recomputed by
+ * DSOUND_RecalcFormat() on other paths too. A 3D buffer whose first
+ * DSOUND_Calc3DBuffer() returns early (muted at max distance, or a mono
+ * device) is created with input_delay == 0, so its tail is a zero-size
+ * allocation; when a later recalculation sets a real input_delay, the mixer
+ * memcpy()s input_delay floats per channel into that allocation, writing
+ * float samples over the heap after it. Grow the tail to the size the mixer
+ * is about to use, and refuse to mix if that fails. */
+static BOOL dsound_ensure_input_tail(IDirectSoundBufferImpl *dsb)
+{
+    DWORD needed = dsb->mix_channels * dsb->input_delay;
+    float *tail;
+
+    if (dsb->input_tail && dsb->input_tail_capacity >= needed)
+        return TRUE;
+    if (!(tail = realloc(dsb->input_tail, max(needed, 1) * sizeof(float))))
+    {
+        WARN("failed to grow input tail to %lu floats\n", needed);
+        return FALSE;
+    }
+    dsb->input_tail = tail;
+    dsb->input_tail_capacity = needed;
+    dsb->input_tail_valid = FALSE;
+    return TRUE;
+}
+
+static BOOL dsound_ensure_cp_buffer(DirectSoundDevice *device, DWORD len)
+{
+    float *buffer;
+
+    if (device->cp_buffer && len <= device->cp_buffer_len)
+        return TRUE;
+    if (!(buffer = realloc(device->cp_buffer, len)))
+    {
+        WARN("failed to grow cp_buffer to %lu bytes\n", len);
+        return FALSE;
+    }
+    device->cp_buffer = buffer;
+    device->cp_buffer_len = len;
+    return TRUE;
+}
+
 static UINT cp_fields_resample(IDirectSoundBufferImpl *dsb, float *vols, float *mix_buffer,
         UINT count, DWORD *freqAccNum)
 {
@@ -903,13 +953,8 @@ static UINT cp_fields_resample(IDirectSoundBufferImpl *dsb, float *vols, float *
         return max_ipos;
     }
 
-    if (!dsb->device->cp_buffer) {
-        dsb->device->cp_buffer = malloc(len);
-        dsb->device->cp_buffer_len = len;
-    } else if (len > dsb->device->cp_buffer_len) {
-        dsb->device->cp_buffer = realloc(dsb->device->cp_buffer, len);
-        dsb->device->cp_buffer_len = len;
-    }
+    if (!dsound_ensure_input_tail(dsb) || !dsound_ensure_cp_buffer(dsb->device, len))
+        return max_ipos;
 
     intermediate = dsb->device->cp_buffer;
     output = intermediate + total_input * channels + FIR_WIDTH - 1;
@@ -987,13 +1032,8 @@ static UINT cp_fields_noresample(IDirectSoundBufferImpl *dsb, float *vols, float
         return count;
     }
 
-    if (!dsb->device->cp_buffer) {
-        dsb->device->cp_buffer = malloc(len);
-        dsb->device->cp_buffer_len = len;
-    } else if (len > dsb->device->cp_buffer_len) {
-        dsb->device->cp_buffer = realloc(dsb->device->cp_buffer, len);
-        dsb->device->cp_buffer_len = len;
-    }
+    if (!dsound_ensure_input_tail(dsb) || !dsound_ensure_cp_buffer(dsb->device, len))
+        return count;
 
     intermediate = dsb->device->cp_buffer;
 
@@ -1206,14 +1246,21 @@ static void DSOUND_MixToPrimary(DirectSoundDevice *device, float *mix_buffer, DW
 			 * non-zero when the buffer is made and never written again, so 0
 			 * here means the buffer's memory was freed or overwritten. Skip
 			 * it instead of dividing by zero in get_samples (Fallout: New
-			 * Vegas, DSOUND+0xeac5). Off: MADEIRA_DSOUND_ZERO_ALIGN_GUARD=0. */
-			if (madeira_dsound_zero_align_guard() && (!dsb->pwfx || !dsb->pwfx->nBlockAlign)) {
+			 * Vegas, DSOUND+0xeac5), and stop it so no other path keeps
+			 * using the damaged format. The other fields are validated at
+			 * creation the same way, so any inconsistency here is the same
+			 * corruption. Off: MADEIRA_DSOUND_ZERO_ALIGN_GUARD=0. */
+			if (madeira_dsound_zero_align_guard() && (!dsb->pwfx || !dsb->pwfx->nChannels ||
+			    !dsb->pwfx->nSamplesPerSec || dsb->pwfx->wBitsPerSample < 8 ||
+			    dsb->pwfx->wBitsPerSample % 8 ||
+			    dsb->pwfx->nBlockAlign != dsb->pwfx->nChannels * dsb->pwfx->wBitsPerSample / 8)) {
 				static LONG logged;
 				if (InterlockedIncrement(&logged) <= 8)
 					ERR("[dsound-guard] skip buffer %p: pwfx %p tag %#x ch %u rate %lu align %u bits %u buflen %lu freq %lu state %ld flags %#lx\n",
 					    dsb, dsb->pwfx, dsb->pwfx ? dsb->pwfx->wFormatTag : 0, dsb->pwfx ? dsb->pwfx->nChannels : 0,
 					    dsb->pwfx ? dsb->pwfx->nSamplesPerSec : 0, dsb->pwfx ? dsb->pwfx->nBlockAlign : 0,
 					    dsb->pwfx ? dsb->pwfx->wBitsPerSample : 0, dsb->buflen, dsb->freq, dsb->state, dsb->dsbd.dwFlags);
+				dsb->state = STATE_STOPPED;
 				continue;
 			}
 			TRACE("Checking %p, frames=%ld\n", dsb, frames);

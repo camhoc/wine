@@ -1148,7 +1148,9 @@ HRESULT secondarybuffer_create(DirectSoundDevice *device, const DSBUFFERDESC *ds
 		DSOUND_RecalcFormat(dsb);
 	}
 
-	dsb->input_tail = malloc(dsb->pwfx->nChannels * dsb->input_delay * sizeof(float));
+	dsb->input_tail_capacity = max(dsb->pwfx->nChannels, (DWORD)dsb->mix_channels) *
+		dsb->input_delay;
+	dsb->input_tail = malloc(max(dsb->input_tail_capacity, 1) * sizeof(float));
 	if(!dsb->input_tail) {
 		IDirectSoundBuffer8_Release(&dsb->IDirectSoundBuffer8_iface);
 		return DSERR_OUTOFMEMORY;
@@ -1228,6 +1230,7 @@ void secondarybuffer_destroy(IDirectSoundBufferImpl *This)
         This->notifies = NULL;
         This->nrofnotifies = 0;
         This->input_tail = NULL;
+        This->input_tail_capacity = 0;
         This->filters = NULL;
         This->num_filters = 0;
         This->state = STATE_STOPPED;
@@ -1276,7 +1279,7 @@ HRESULT IDirectSoundBufferImpl_Duplicate(
         return DSERR_OUTOFMEMORY;
     }
 
-    input_tail = malloc(pdsb->pwfx->nChannels * pdsb->input_delay * sizeof(float));
+    input_tail = malloc(max(pdsb->input_tail_capacity, 1) * sizeof(float));
     if (input_tail == NULL) {
         free(dsb);
         *ppdsb = NULL;
